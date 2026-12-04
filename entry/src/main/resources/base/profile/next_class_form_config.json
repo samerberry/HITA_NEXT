@@ -43,7 +43,7 @@
       "updateEnabled": true,
       "updateDuration": 1,
       "defaultDimension": "4*4",
-      "supportDimensions": ["2*4", "4*4", "6*4"]
+      "supportDimensions": ["2*2", "2*4", "4*4", "6*4"]
     }
   ]
 }

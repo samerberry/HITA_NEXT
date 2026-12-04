@@ -10,12 +10,13 @@ export const WIDGET_BG_MAX_SCALE: number = 4;
 /** 实测 2×2 卡片约 1:1，2×4 卡片约 2.15:1。 */
 export const WIDGET_BG_COMPACT_ASPECT: number = 1;
 export const WIDGET_BG_WIDE_ASPECT: number = 2.15;
-/** 系统服务卡片圆角资源的预览基准（vp）。 */
-export const WIDGET_CARD_CORNER_RADIUS: number = 24;
 export const WIDGET_BG_COMPACT_OUTPUT_W: number = 600;
 export const WIDGET_BG_COMPACT_OUTPUT_H: number = 600;
 export const WIDGET_BG_WIDE_OUTPUT_W: number = 1290;
 export const WIDGET_BG_WIDE_OUTPUT_H: number = 600;
+export const WIDGET_BG_TALL_OUTPUT_W: number = 800;
+export const WIDGET_BG_TALL_OUTPUT_H: number = 1200;
+export const WIDGET_BG_TALL_ASPECT: number = WIDGET_BG_TALL_OUTPUT_W / WIDGET_BG_TALL_OUTPUT_H;
 export const WIDGET_BG_DEFAULT_VEIL: number = 30;
 export const WIDGET_BG_MAX_VEIL: number = 80;
 
@@ -45,17 +46,62 @@ export class WidgetBackgroundBakeRegion {
   srcH: number = 0;
 }
 
+export class WidgetBackgroundLayout {
+  key: number;
+  frame: WidgetBackgroundFrame;
+  veil: number;
+
+  constructor(key: number, frame: WidgetBackgroundFrame, veil: number) {
+    this.key = key;
+    this.frame = frame;
+    this.veil = veil;
+  }
+}
+
 export class WidgetBackgroundState {
+  layouts: WidgetBackgroundLayout[] = [];
   revision: number = 0;
   source: string = '';
   sourceWidth: number = 0;
   sourceHeight: number = 0;
   veil: number = WIDGET_BG_DEFAULT_VEIL;
   compact: WidgetBackgroundFrame = new WidgetBackgroundFrame();
+  tall: WidgetBackgroundFrame = new WidgetBackgroundFrame();
   wide: WidgetBackgroundFrame = new WidgetBackgroundFrame();
 }
 
 export class WidgetBackgroundModel {
+  // Kind (course, study, week) and FormDimension together identify one desktop design.
+  static readonly layoutKeys: number[] = [2, 3, 12, 13, 14, 22, 23, 24, 27];
+
+  static layoutKey(formName: string, dimension: number): number {
+    const kind = ['LessonCountdownCard', 'NextClassCard', 'WeekTimetableCard'].indexOf(formName);
+    return kind * 10 + dimension;
+  }
+
+  static baseKey(key: number): number {
+    if (key % 10 === 7) return 27;
+    return key % 10 === 3 ? 3 : 2;
+  }
+
+  // Each variant gets its own frame, including on the first edit after an upgrade.
+  static layout(state: WidgetBackgroundState, key: number): WidgetBackgroundLayout {
+    const saved = state.layouts?.find((item: WidgetBackgroundLayout) => item.key === key);
+    const base = WidgetBackgroundModel.baseKey(key);
+    const previous = base === 27 ? state.tall : base === 3 ? state.wide : state.compact;
+    const veil = saved?.veil ?? state.veil;
+    return new WidgetBackgroundLayout(key, WidgetBackgroundModel.parseFrame(saved?.frame ?? previous),
+      Number.isFinite(veil) ? Math.max(0, Math.min(WIDGET_BG_MAX_VEIL, Math.round(veil))) : WIDGET_BG_DEFAULT_VEIL);
+  }
+
+  static overrides(state: WidgetBackgroundState): WidgetBackgroundLayout[] {
+    return (state.layouts ?? []).filter((item: WidgetBackgroundLayout) => {
+      const base = WidgetBackgroundModel.layout(state, WidgetBackgroundModel.baseKey(item.key));
+      return item.veil !== base.veil || item.frame.scale !== base.frame.scale ||
+        item.frame.x !== base.frame.x || item.frame.y !== base.frame.y;
+    });
+  }
+
   static frame(scale: number, x: number, y: number): WidgetBackgroundFrame {
     const frame = new WidgetBackgroundFrame();
     frame.scale = scale;
@@ -219,7 +265,11 @@ export class WidgetBackgroundModel {
       state.veil = Number.isFinite(value.veil) ?
         Math.min(WIDGET_BG_MAX_VEIL, Math.max(0, Math.round(value.veil))) : WIDGET_BG_DEFAULT_VEIL;
       state.compact = WidgetBackgroundModel.parseFrame(value.compact);
+      state.tall = WidgetBackgroundModel.parseFrame(value.tall);
       state.wide = WidgetBackgroundModel.parseFrame(value.wide);
+      if (Array.isArray(value.layouts)) {
+        state.layouts = WidgetBackgroundModel.layoutKeys.map((key: number) => WidgetBackgroundModel.layout(value, key));
+      }
       return state;
     } catch (_) {
       return undefined;

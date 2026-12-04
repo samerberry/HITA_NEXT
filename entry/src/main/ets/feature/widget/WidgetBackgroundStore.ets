@@ -12,10 +12,13 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   WIDGET_BG_COMPACT_OUTPUT_H,
   WIDGET_BG_COMPACT_OUTPUT_W,
+  WIDGET_BG_TALL_OUTPUT_H,
+  WIDGET_BG_TALL_OUTPUT_W,
   WIDGET_BG_WIDE_OUTPUT_H,
   WIDGET_BG_WIDE_OUTPUT_W,
   WidgetBackgroundBakeRegion,
   WidgetBackgroundFrame,
+  WidgetBackgroundLayout,
   WidgetBackgroundModel,
   WidgetBackgroundState
 } from './WidgetBackgroundModel';
@@ -37,6 +40,8 @@ export class WidgetBackgroundSource {
 export class WidgetBackgroundFiles {
   compactName: string = '';
   compactPath: string = '';
+  tallName: string = '';
+  tallPath: string = '';
   wideName: string = '';
   widePath: string = '';
 }
@@ -74,8 +79,8 @@ export class WidgetBackgroundStore {
     return 'file://' + path;
   }
 
-  /** 发布到卡片的两张烘焙图；文件缺失时返回 undefined，卡片显示默认白底。 */
-  static filesForPublish(context: common.Context): WidgetBackgroundFiles | undefined {
+  /** 发布到卡片的烘焙图；文件缺失时返回 undefined，卡片显示默认白底。 */
+  static filesForPublish(context: common.Context, formName: string = '', dimension: number = 0): WidgetBackgroundFiles | undefined {
     const state = WidgetBackgroundStore.load(context);
     if (state === undefined) {
       return undefined;
@@ -87,6 +92,24 @@ export class WidgetBackgroundStore {
     files.wideName = WidgetBackgroundModel.wideName(state.revision);
     files.widePath = dir + '/' + WidgetBackgroundStore.bakedFile('wide', state.revision);
     try {
+      const tallPath = dir + '/' + WidgetBackgroundStore.bakedFile('tall', state.revision);
+      if (fileIo.accessSync(tallPath)) {
+        files.tallPath = tallPath;
+        files.tallName = 'hita_bg_tall_' + state.revision;
+      }
+      const key = WidgetBackgroundModel.layoutKey(formName, dimension);
+      const override = WidgetBackgroundModel.overrides(state).find((item: WidgetBackgroundLayout) => item.key === key);
+      if (override !== undefined) {
+        const name = 'layout' + key.toString();
+        const path = dir + '/' + WidgetBackgroundStore.bakedFile(name, state.revision);
+        if (dimension === 3) {
+          files.widePath = path;
+          files.wideName = name + '_' + state.revision;
+        } else {
+          files.compactPath = path;
+          files.compactName = name + '_' + state.revision;
+        }
+      }
       return fileIo.accessSync(files.compactPath) && fileIo.accessSync(files.widePath) ? files : undefined;
     } catch (_) {
       return undefined;
@@ -118,21 +141,24 @@ export class WidgetBackgroundStore {
   }
 
   /**
-   * 保存取景并烘焙两种尺寸。sourcePath 可以是新草稿，也可以是已保存的源图。
+   * 保存取景并烘焙方形、横向和竖向三种比例。sourcePath 可以是新草稿，也可以是已保存的源图。
    * 新文件全部写好后才替换状态文件，失败时保留原背景。
    */
-  static async save(context: common.Context, sourcePath: string, sourceWidth: number, sourceHeight: number,
-    compact: WidgetBackgroundFrame, wide: WidgetBackgroundFrame, veil: number): Promise<WidgetBackgroundState> {
+  static async save(context: common.Context, sourcePath: string,
+    layouts: WidgetBackgroundLayout[]): Promise<WidgetBackgroundState> {
     const dir = WidgetBackgroundStore.dir(context);
     WidgetBackgroundStore.ensureDir(dir);
     const previous = WidgetBackgroundStore.load(context);
     const state = new WidgetBackgroundState();
     state.revision = Math.max(Date.now(), previous === undefined ? 0 : previous.revision + 1);
-    state.veil = veil;
-    state.compact = WidgetBackgroundModel.clamp(compact, sourceWidth, sourceHeight,
-      WIDGET_BG_COMPACT_OUTPUT_W, WIDGET_BG_COMPACT_OUTPUT_H);
-    state.wide = WidgetBackgroundModel.clamp(wide, sourceWidth, sourceHeight,
-      WIDGET_BG_WIDE_OUTPUT_W, WIDGET_BG_WIDE_OUTPUT_H);
+    state.layouts = layouts;
+    const compact = WidgetBackgroundModel.layout(state, 2);
+    const wide = WidgetBackgroundModel.layout(state, 3);
+    const tall = WidgetBackgroundModel.layout(state, 27);
+    state.compact = compact.frame;
+    state.wide = wide.frame;
+    state.tall = tall.frame;
+    state.veil = compact.veil;
     const created: string[] = [];
     try {
       if (previous !== undefined && sourcePath === WidgetBackgroundStore.sourcePath(context, previous)) {
@@ -147,13 +173,18 @@ export class WidgetBackgroundStore {
       const compactPath = dir + '/' + WidgetBackgroundStore.bakedFile('compact', state.revision);
       created.push(compactPath);
       const size = await WidgetBackgroundStore.bake(source, state.compact,
-        WIDGET_BG_COMPACT_OUTPUT_W, WIDGET_BG_COMPACT_OUTPUT_H, veil, compactPath);
+        WIDGET_BG_COMPACT_OUTPUT_W, WIDGET_BG_COMPACT_OUTPUT_H, compact.veil, compactPath);
       state.sourceWidth = size.width;
       state.sourceHeight = size.height;
       const widePath = dir + '/' + WidgetBackgroundStore.bakedFile('wide', state.revision);
       created.push(widePath);
       await WidgetBackgroundStore.bake(source, state.wide,
-        WIDGET_BG_WIDE_OUTPUT_W, WIDGET_BG_WIDE_OUTPUT_H, veil, widePath);
+        WIDGET_BG_WIDE_OUTPUT_W, WIDGET_BG_WIDE_OUTPUT_H, wide.veil, widePath);
+      const tallPath = dir + '/' + WidgetBackgroundStore.bakedFile('tall', state.revision);
+      created.push(tallPath);
+      await WidgetBackgroundStore.bake(source, state.tall, WIDGET_BG_TALL_OUTPUT_W, WIDGET_BG_TALL_OUTPUT_H, tall.veil, tallPath);
+      created.push(...WidgetBackgroundStore.overridePaths(dir, state));
+      await WidgetBackgroundStore.bakeOverrides(dir, state);
       WidgetBackgroundStore.writeState(dir, state);
     } catch (error) {
       for (const path of created) {
@@ -162,10 +193,26 @@ export class WidgetBackgroundStore {
       throw error as Error;
     }
     const keep: string[] = [STATE_FILE, state.source, WidgetBackgroundStore.bakedFile('compact', state.revision),
-      WidgetBackgroundStore.bakedFile('wide', state.revision)];
+      WidgetBackgroundStore.bakedFile('wide', state.revision), WidgetBackgroundStore.bakedFile('tall', state.revision)];
+    for (const path of WidgetBackgroundStore.overridePaths(dir, state)) keep.push(path.slice(dir.length + 1));
     WidgetBackgroundStore.prune(dir, keep);
     WidgetBackgroundStore.clearDrafts(context);
     return state;
+  }
+
+  static overridePaths(dir: string, state: WidgetBackgroundState): string[] {
+    return WidgetBackgroundModel.overrides(state).map((layout: WidgetBackgroundLayout) =>
+      dir + '/' + WidgetBackgroundStore.bakedFile('layout' + layout.key, state.revision));
+  }
+
+  static async bakeOverrides(dir: string, state: WidgetBackgroundState): Promise<void> {
+    for (const layout of WidgetBackgroundModel.overrides(state)) {
+      const wide = WidgetBackgroundModel.baseKey(layout.key) === 3;
+      await WidgetBackgroundStore.bake(dir + '/' + state.source, layout.frame,
+        wide ? WIDGET_BG_WIDE_OUTPUT_W : WIDGET_BG_COMPACT_OUTPUT_W,
+        wide ? WIDGET_BG_WIDE_OUTPUT_H : WIDGET_BG_COMPACT_OUTPUT_H, layout.veil,
+        dir + '/' + WidgetBackgroundStore.bakedFile('layout' + layout.key, state.revision));
+    }
   }
 
   static remove(context: common.Context): void {

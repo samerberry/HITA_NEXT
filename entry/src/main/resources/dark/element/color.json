@@ -2,6 +2,10 @@
   "color": [
     { "name": "hita_press_glow_edge", "value": "#00FFFFFF" },
     { "name": "widget_background", "value": "#101214" },
+    { "name": "widget_event_glass", "value": "#80303A46" },
+    { "name": "widget_glass_glint", "value": "#AB586C81" },
+    { "name": "widget_glass_tint", "value": "#79415F76" },
+    { "name": "widget_glass_edge", "value": "#52BCD7ED" },
     { "name": "widget_image_scrim", "value": "#CC101214" },
     { "name": "widget_ink", "value": "#ECEFF4" },
     { "name": "widget_muted", "value": "#BDC5D1" },

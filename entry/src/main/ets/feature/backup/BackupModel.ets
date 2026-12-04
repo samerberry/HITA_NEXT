@@ -1,7 +1,7 @@
 import { TimetableBackup } from '../../common/model/timetable/TimetableBackup';
 import { newId } from '../../common/model/timetable/TimetableModels';
 import { TimetableDisplayOptions } from '../timetable/data/TimetableDisplayOptions';
-import { WidgetBackgroundState } from '../widget/WidgetBackgroundModel';
+import { WidgetBackgroundModel, WidgetBackgroundState } from '../widget/WidgetBackgroundModel';
 import { LearningTask, LearningTaskRules } from '../../common/model/learning/LearningTask';
 
 export class BackupSettings {
@@ -35,7 +35,7 @@ export class BackupManifest {
 
 /** Portable metadata contains no filesystem paths or account preferences. Media follows it as byte streams. */
 export class BackupModel {
-  static readonly ROLES: string[] = ['poster', 'video', 'widgetSource', 'widgetCompact', 'widgetWide'];
+  static readonly ROLES: string[] = ['poster', 'video', 'widgetSource', 'widgetCompact', 'widgetWide', 'widgetTall'];
   static readonly MAX_MANIFEST: number = 16 * 1024 * 1024;
 
   static parse(raw: string): BackupManifest {
@@ -141,7 +141,7 @@ export class BackupModel {
       BackupModel.bool(s.display.eveningHint);
       BackupModel.integer(s.display.wallpaperMask, 0, 80);
       if (s.display.timeLineColor !== '' && !/^#[0-9a-fA-F]{6}$/.test(s.display.timeLineColor)) throw new Error();
-      BackupModel.array(value.assets, 5);
+      BackupModel.array(value.assets, BackupModel.ROLES.length);
       const roles = new Set<string>();
       for (const a of value.assets) {
         BackupModel.object(a);
@@ -160,13 +160,26 @@ export class BackupModel {
         BackupModel.integer(w.sourceHeight, 1, 1000000);
         BackupModel.integer(w.revision, 0, Number.MAX_SAFE_INTEGER);
         BackupModel.number(w.veil, 0, 80);
-        for (const frame of [w.compact, w.wide]) {
+        if (roles.has('widgetTall') && !w.tall) throw new Error();
+        const frames = [w.compact, w.wide];
+        if (w.tall !== undefined) frames.push(w.tall);
+        if (w.layouts !== undefined) {
+          BackupModel.array(w.layouts, WidgetBackgroundModel.layoutKeys.length);
+          const seen = new Set<number>();
+          for (const layout of w.layouts) {
+            if (!WidgetBackgroundModel.layoutKeys.includes(layout.key) || seen.has(layout.key)) throw new Error();
+            seen.add(layout.key);
+            BackupModel.number(layout.veil, 0, 80);
+            frames.push(layout.frame);
+          }
+        }
+        for (const frame of frames) {
           BackupModel.object(frame);
           BackupModel.number(frame.scale, 0.000001, 4);
           BackupModel.number(frame.x, 0, 1);
           BackupModel.number(frame.y, 0, 1);
         }
-      } else if (roles.has('widgetSource') || roles.has('widgetCompact') || roles.has('widgetWide')) throw new Error();
+      } else if (roles.has('widgetSource') || roles.has('widgetCompact') || roles.has('widgetWide') || roles.has('widgetTall')) throw new Error();
       return value;
     } catch (error) {
       if (error instanceof Error && error.message === 'VERSION') throw new Error('备份版本暂不支持，请更新应用后重试');
