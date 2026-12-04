@@ -368,7 +368,7 @@ test('timetable taps open detail for exams as well as classes', () => {
   assert.match(detail, /this\.event\.type === EasEventType\.EXAM \? '考试详情' : '课程详情'/);
   assert.match(detail, /this\.event\.type === EasEventType\.EXAM \? '考场' : '教室'/);
   assert.match(detail, /if \(this\.event\.type !== EasEventType\.EXAM\) \{[\s\S]*?'节次', this\.periodText\)/);
-  assert.match(detail, /'类型', '考试'/);
+  assert.match(detail, /'类型',\s*this\.event\.examSource\.length > 0 && this\.event\.teacher\.trim\(\)\.length > 0 \? this\.event\.teacher : '考试'/);
 });
 
 test('native card surfaces match legacy bounds and preserve all title and classroom positions', () => {

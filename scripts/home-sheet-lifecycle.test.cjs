@@ -82,6 +82,7 @@ function harness() {
       courseDeleteEffects = { resume() {}, pause() {} };
       finishCourseSheetDismissal() {}
       resetDockInteraction() {}
+      ${slice('  private stopTodayDeckAnimator()', '  private beginTodayDeckDrag(')}
       dockHandObserver = { stop() {} };
       startDockHandedness() {}
       getUIContext() { return context; }

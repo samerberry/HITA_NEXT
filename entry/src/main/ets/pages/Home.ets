@@ -2134,6 +2134,10 @@ struct Home {
     this.todayDeckAnimator = undefined;
   }
 
+  private todayDeckBackingLayers(): number {
+    return Math.min(2, Math.max(0, this.todayTaskDeck.length - 1));
+  }
+
   private resetTodayDeckMotion(): void {
     this.stopTodayDeckAnimator();
     this.todayDeckDragOrigin = 0;
@@ -3456,7 +3460,7 @@ struct Home {
         }
       }
       .width('100%')
-      .padding({ right: Math.min(2, this.todayTaskDeck.length - 1) * HitaDesign.spaceXs })
+      .padding({ right: this.todayDeckBackingLayers() * HitaDesign.spaceXs })
       .clip(true)
       .accessibilityDescription('左右滑动切换待办，当前第 ' + (this.todayTaskIndex + 1).toString() + ' 项')
       .gesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: HitaDesign.spaceXs })
@@ -3483,7 +3487,7 @@ struct Home {
       .scale({ x: 1, y: 1, centerX: '0%', centerY: '0%' })
       .transform3D(taskFlipProjection(slot - this.todayDeckDrag, this.getUIContext().vp2px(this.todayDeckWidth),
         this.getUIContext().vp2px(this.todayDeckHeight), this.getUIContext().vp2px(HitaDesign.spaceXs)))
-      .opacity(taskFlipOpacity(slot - this.todayDeckDrag, Math.min(2, this.todayTaskDeck.length - 1)))
+      .opacity(taskFlipOpacity(slot - this.todayDeckDrag, this.todayDeckBackingLayers()))
       .accessibilityLevel('no')
       .hitTestBehavior(HitTestMode.None);
   }
@@ -3508,7 +3512,7 @@ struct Home {
     .scale({ x: 1, y: 1, centerX: '0%', centerY: '0%' })
     .transform3D(taskFlipProjection(slot - this.todayDeckDrag, this.getUIContext().vp2px(this.todayDeckWidth),
       this.getUIContext().vp2px(this.todayDeckHeight), this.getUIContext().vp2px(HitaDesign.spaceXs)))
-    .opacity(taskFlipOpacity(slot - this.todayDeckDrag, Math.min(2, this.todayTaskDeck.length - 1)))
+    .opacity(taskFlipOpacity(slot - this.todayDeckDrag, this.todayDeckBackingLayers()))
     .hitTestBehavior(slot === 0 && !this.todayDeckMoving ? HitTestMode.Default : HitTestMode.None)
     .accessibilityLevel(slot === 0 ? 'auto' : 'no-hide-descendants');
   }

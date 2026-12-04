@@ -70,7 +70,7 @@ test('timetable detail uses an aligned color circle instead of the old back butt
   assert.match(home, /\.bindSheet\(\$\$this\.activeSheetVisible,[\s\S]*?dragBar: true/);
 });
 
-test('local and remote exam details use aligned color circles with live palette previews', () => {
+test('exam details align their color circles and preview edits on saved exams', () => {
   const page = read('pages/ExamPage.ets');
   assert.doesNotMatch(page, /教务返回|Text\('教务查询'\)/);
   assert.match(page, /Text\(this\.queryContext\)/);
@@ -78,8 +78,12 @@ test('local and remote exam details use aligned color circles with live palette 
   assert.equal((details.match(/Circle\(\)/g) || []).length, 2);
   assert.doesNotMatch(details, /HeaderBackButton|\.width\(7\)|\.height\(50\)/);
   assert.equal((details.match(/\.margin\(\{ left: DETAIL_TEXT_GAP \}\)/g) || []).length, 2);
-  assert.equal((details.match(/onPreview: \(color: number\) => \{ this\.examColorPreview = color; \}/g) || []).length, 2);
-  assert.equal((details.match(/this\.examColorEditing \? this\.examColorPreview/g) || []).length, 2);
+  const [saved, remote] = details.split('  private remoteDetailSheet(');
+  assert.match(saved, /this\.examColorEditing \? this\.examColorPreview : ExamPage\.examColor\(event\)/);
+  assert.match(saved, /onPreview: \(color: number\) => \{ this\.examColorPreview = color; \}/);
+  assert.match(saved, /await this\.saveExamColor\(event, color\)/);
+  assert.match(remote, /CirclePaintModifier\(ExamPage\.colorCss\(DEFAULT_EXAM_COLOR\)\)/);
+  assert.doesNotMatch(remote, /CourseColorEditor|examColorButton/);
   assert.match(read('feature/timetable/views/CourseDetailContent.ets'), /onPreview: \(color: number\) => \{ this\.courseColorPreview = color; \}/);
 });
 
@@ -91,7 +95,8 @@ test('login uses one app-return button and no overlapping system close control',
   assert.doesNotMatch(home, /showClose: this\.loginSheetOpen/);
   assert.equal((source.match(/HeaderBackButton\(\{/g) || []).length, 1);
   assert.match(source, /onBack: \(\) => this\.cancelLogin\(\)/);
-  assert.match(source, /private cancelLogin\(\): void \{\s*this\.loginController\.stop\(\);\s*this\.onCancel\(\);/);
+  assert.match(source, /private cancelLogin\(\): void \{\s*this\.deactivate\(\);\s*this\.onCancel\(\);/);
+  assert.match(source, /private deactivate\(\): void \{\s*if \(!this\.pageActive\) return;\s*this\.loginController\.stop\(\);/);
   assert.match(source, /private navigateWebBack\(\): void \{[\s\S]*?this\.webController\.backward\(\)/);
   assert.match(source, /\.enabled\(this\.canGoBack\)/);
   assert.match(source, /this\.webController\.refresh\(\)/);
@@ -99,10 +104,11 @@ test('login uses one app-return button and no overlapping system close control',
 
 test('sheet dismissal preserves the active content until onDisappear', () => {
   const home = read('pages/Home.ets');
-  const login = home.slice(home.indexOf('  activeSheet()'), home.indexOf('  pillNavigation()'));
-  assert.match(login, /onCancel: \(\) => \{\s*this\.closeActiveSheet\(\);/);
-  assert.doesNotMatch(login, /this\.loginSheetOpen = false/);
-  assert.match(home, /onDisappear: \(\) => \{[\s\S]*?this\.loginSheetOpen = false;[\s\S]*?this\.selectedCourse = undefined;/);
+  const login = home.slice(home.indexOf('  sessionSheet() {'), home.indexOf('  sessionAccountPanel() {'));
+  assert.match(login, /EasLoginPage\(\{[\s\S]*?onCancel: \(\) => this\.closeActiveSheet\(\)/);
+  const close = home.match(/private closeActiveSheet\(\): void \{([\s\S]*?)\n  \}/)[1];
+  assert.doesNotMatch(close, /this\.(sessionWebVisible|sessionSheetOpen|courseSheetOpen) = false|this\.selectedCourse = undefined/);
+  assert.match(home, /onDisappear: \(\) => \{[\s\S]*?this\.sessionWebVisible = false;[\s\S]*?this\.selectedCourse = undefined;/);
 });
 
 test('manager selection cancel and course editor cancel keep their behavior', () => {

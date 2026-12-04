@@ -6,6 +6,8 @@ import { HitaDesign } from '../common/theme/HitaDesign';
 import { HitaColors } from '../common/theme/HitaColors';
 import { STATUS_BAR_INSET_FALLBACK } from '../common/theme/StatusBarInset';
 import { HeaderBackButton } from '../common/components/HeaderBackButton';
+import { ImmersiveHeader } from '../common/components/ImmersiveHeader';
+import { CompatibleMaterialModifier } from '../common/theme/CompatibleMaterialModifier';
 import { HitaButton, HitaButtonVariant } from '../common/components/HitaButton';
 import { ClassReminderStore } from '../feature/timetable/data/ClassReminderStore';
 
@@ -256,10 +258,13 @@ struct CourseLivePreviewPage {
 
   build() {
     Column() {
-      Row({ space: HitaDesign.spaceSm }) {
-        HeaderBackButton({ onBack: (): void => this.getUIContext().getRouter().back() });
-        Text('课程实况窗预览').fontSize(HitaDesign.title).fontWeight(FontWeight.Medium).fontColor(HitaColors.onSurface);
-      }.width('100%').padding({ left: HitaDesign.inset, top: this.statusInset, bottom: HitaDesign.spaceSm });
+      ImmersiveHeader({ barHeight: HitaDesign.headerHeight }) {
+        Row({ space: HitaDesign.spaceSm }) {
+          HeaderBackButton({ onBack: (): void => this.getUIContext().getRouter().back() });
+          Text('课程实况窗预览').fontSize(HitaDesign.title).fontWeight(FontWeight.Medium)
+            .fontColor(CompatibleMaterialModifier.foreground(HitaColors.onSurface));
+        }.width('100%').height(HitaDesign.headerHeight).padding({ left: HitaDesign.inset, right: HitaDesign.inset });
+      }
       Scroll() {
         Column({ space: HitaDesign.spaceMd }) {
           Column({ space: HitaDesign.spaceMd }) {
@@ -288,6 +293,6 @@ struct CourseLivePreviewPage {
         }.width('100%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth }).alignItems(HorizontalAlign.Start)
         .padding(HitaDesign.inset);
       }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off);
-    }.width('100%').height('100%').backgroundColor($r('app.color.hita_page'));
+    }.width('100%').height('100%').padding({ top: this.statusInset }).backgroundColor($r('app.color.hita_page'));
   }
 }
