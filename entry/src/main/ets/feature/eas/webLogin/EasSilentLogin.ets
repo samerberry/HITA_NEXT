@@ -8,7 +8,7 @@ import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EasCampus, EasSession } from '../EasSession';
 import { EasWebLoginController } from './EasWebLoginController';
-import { EasCampusConfig, easWebLoginConfigFor, isWeihaiDirect } from './EasWebLoginConfig';
+import { EasCampusConfig, easWebLoginConfigFor, isDirectEasBase } from './EasWebLoginConfig';
 import { hostOf, ignoresLoginFormDuringRenewal, isCredentialPromptPage } from './EasWebLoginProbe';
 
 const TAG: string = 'HitaSilentLogin';
@@ -57,7 +57,7 @@ export class EasSilentLogin {
   private probeTimer: number = -1;
 
   constructor(campus: EasCampus, studentType: string, webBaseUrl: string = '') {
-    this.cfg = easWebLoginConfigFor(campus, studentType, isWeihaiDirect(webBaseUrl));
+    this.cfg = easWebLoginConfigFor(campus, studentType, isDirectEasBase(webBaseUrl));
   }
 
   /** 结果为新的网页登录会话；需要用户介入、出错或超时则为 undefined。 */
@@ -131,10 +131,9 @@ export class EasSilentLogin {
     this.probePrompt();
   }
 
-  /** 本部页面的重定向和片段导航只在最终加载回调里出现。 */
+  /** 从最终主框架回调补齐 ArkWeb 未报告的跳转。 */
   loadFinished(url: string): void {
-    if (this.done || (this.cfg.campus !== EasCampus.BENBU && this.cfg.campus !== EasCampus.WEIHAI) ||
-      url.length === 0) {
+    if (this.done || url.length === 0) {
       return;
     }
     try {

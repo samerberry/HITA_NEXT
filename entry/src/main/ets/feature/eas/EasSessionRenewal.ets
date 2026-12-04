@@ -10,6 +10,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EasCampus, EasSession } from './EasSession';
 import { EasSessionStore } from './EasSessionStore';
 import { EasApiClient } from './EasApiClient';
+import { tryRenewShenzhenHttp } from './webLogin/ShenzhenHttpRenewal';
 
 const TAG: string = 'HitaSessionRenewal';
 const DOMAIN: number = 0x0000;
@@ -86,11 +87,16 @@ export class EasSessionRenewal {
     const key: string = EasSessionRenewal.keyOf(expected);
     const store: EasSessionStore = EasSessionStore.getInstance();
     try {
-      const login: EasSession | undefined = await runner(expected.campus, expected.getStudentType(), expected.webBaseUrl);
-      if (login !== undefined) {
+      const login: EasSession | undefined = (await tryRenewShenzhenHttp(expected)) ??
+        (await runner(expected.campus, expected.getStudentType(), expected.webBaseUrl));
+      if (login !== undefined && (expected.campus !== EasCampus.SHENZHEN ||
+        expected.stuId.length === 0 || expected.stuId === login.stuId)) {
         const renewed: EasSession | undefined = EasSession.decode(expected.encode());
         if (renewed !== undefined) {
           renewed.adoptWebLogin(login);
+          if (renewed.campus === EasCampus.SHENZHEN && renewed.stuId.length === 0) {
+            renewed.stuId = login.stuId;
+          }
           if (await store.save(renewed, expected)) {
             hilog.info(DOMAIN, TAG, 'Silent renewal saved: campus=%{public}s', key);
             return renewed;

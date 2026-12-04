@@ -15,7 +15,8 @@ import { common } from '@kit.AbilityKit';
 import { EasSession } from '../EasSession';
 import { EasSessionStore } from '../EasSessionStore';
 import { EasWebLoginController } from './EasWebLoginController';
-import { easWebLoginConfigFor, EasCampusConfig, isWeihaiDirect } from './EasWebLoginConfig';
+import { easWebLoginConfigFor, EasCampusConfig, isDirectEasBase, secureShenzhenDirectUrl } from './EasWebLoginConfig';
+import { isAuthenticationPage, isMfaPage } from './EasWebLoginProbe';
 import { resolveEasLoginRoute } from './EasLoginRoute';
 import { HitaColors } from '../../../common/theme/HitaColors';
 import { HeaderBackButton } from '../../../common/components/HeaderBackButton';
@@ -66,7 +67,7 @@ export struct EasLoginPage {
     this.config = cfg;
     this.firstPageLoaded = false;
     this.campusDisplayName = cfg.displayName;
-    if (this.campusCode === 'WEIHAI') {
+    if (this.campusCode === 'WEIHAI' || this.campusCode === 'SHENZHEN') {
       const generation: number = this.callbackGeneration;
       resolveEasLoginRoute(campus, this.studentType).then((selected: EasCampusConfig) => {
         if (!this.pageActive || generation !== this.callbackGeneration) return;
@@ -151,7 +152,7 @@ export struct EasLoginPage {
       if (!this.pageActive) {
         return;
       }
-      if (this.fallbackToWeihaiVpn()) return;
+      if (this.fallbackToVpn()) return;
       this.webReady = true;
       this.recoveryPending = false;
       this.recoveryBusy = false;
@@ -159,8 +160,9 @@ export struct EasLoginPage {
     }, 20000);
   }
 
-  private fallbackToWeihaiVpn(): boolean {
-    if (this.config === undefined || !isWeihaiDirect(this.config.dataBaseUrl) ||
+  private fallbackToVpn(): boolean {
+    if (this.config === undefined || !isDirectEasBase(this.config.dataBaseUrl) ||
+      isAuthenticationPage(this.currentPageUrl) || isMfaPage(this.currentPageUrl) ||
       this.firstPageLoaded || this.recoveryBusy || this.recoveryPending) return false;
     const fallback: EasCampusConfig = easWebLoginConfigFor(this.config.campus, this.config.studentType);
     this.config = fallback;
@@ -194,8 +196,7 @@ export struct EasLoginPage {
   }
 
   private pageLoadFinished(url: string): void {
-    if ((this.campusCode !== 'BENBU' && this.campusCode !== 'WEIHAI') ||
-      !this.pageActive || this.loginCompleted || this.recoveryBusy || url.length === 0) {
+    if (!this.pageActive || this.loginCompleted || this.recoveryBusy || url.length === 0) {
       return;
     }
     // ArkWeb's final main-frame callback also covers redirects and fragment navigation.
@@ -451,6 +452,15 @@ export struct EasLoginPage {
             // 安卓版启用了多窗口；CAS/WebVPN 部分页面会通过新窗口继续认证。
             .multiWindowAccess(true)
             .allowWindowOpenMethod(true)
+            .onOverrideUrlLoading((request: WebResourceRequest): boolean => {
+              if (this.campusCode !== 'SHENZHEN' || !this.pageActive || this.loginCompleted || this.recoveryBusy ||
+                !request.isMainFrame()) return false;
+              const target: string = request.getRequestUrl();
+              const secure: string = secureShenzhenDirectUrl(target);
+              if (secure === target) return false;
+              this.webController.loadUrl(secure);
+              return true;
+            })
             .onWindowNew((event) => {
               if (!this.pageActive || this.loginCompleted || this.recoveryBusy) return;
               if (event && event.targetUrl && event.targetUrl.length > 0) {
@@ -466,7 +476,7 @@ export struct EasLoginPage {
               this.attachStarted = true;
               hilog.info(DOMAIN, TAG, 'Web controller attached, starting EAS login: %{public}s', this.initialUrl);
               this.loginController.attachWeb(this.webController);
-              this.loginController.start(this.campusCode, this.studentType);
+              this.loginController.start(this.campusCode, this.studentType, this.config);
               this.watchPageLoad(this.initialUrl);
             })
             .onPageBegin((event) => {
@@ -514,7 +524,7 @@ export struct EasLoginPage {
                   return;
                 }
                 if (event.request !== undefined && event.request.isMainFrame()) {
-                  if (this.fallbackToWeihaiVpn()) return;
+                  if (this.fallbackToVpn()) return;
                   this.clearPageLoadTimer();
                   if (this.recoveryPending) {
                     this.recoveryPending = false;

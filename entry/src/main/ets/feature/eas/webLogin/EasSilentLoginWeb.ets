@@ -6,6 +6,7 @@ import { BuilderNode, UIContext } from '@kit.ArkUI';
 import { EasCampus } from '../EasSession';
 import { EasSessionRenewal } from '../EasSessionRenewal';
 import { EasSilentLogin, EasSilentWebMount } from './EasSilentLogin';
+import { secureShenzhenDirectUrl } from './EasWebLoginConfig';
 
 /** 手机竖屏尺寸，让认证页脚本按正常视口布局。 */
 const SILENT_WEB_WIDTH: number = 390;
@@ -32,6 +33,14 @@ function silentLoginWeb(params: EasSilentWebParams) {
     .mixedMode(MixedMode.All)
     .multiWindowAccess(true)
     .allowWindowOpenMethod(true)
+    .onOverrideUrlLoading((request: WebResourceRequest): boolean => {
+      if (!request.isMainFrame()) return false;
+      const target: string = request.getRequestUrl();
+      const secure: string = secureShenzhenDirectUrl(target);
+      if (secure === target) return false;
+      params.login.windowNew(secure);
+      return true;
+    })
     .onWindowNew((event) => {
       params.login.windowNew(event !== undefined && event !== null && event.targetUrl ? event.targetUrl : '');
     })

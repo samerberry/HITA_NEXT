@@ -415,6 +415,16 @@ test('a Shenzhen redirect to the aTrust login entry is expiry; other redirects a
   }
 });
 
+test('the Shenzhen direct backend can explicitly require authentication via a redirect', () => {
+  const base = EasCampusUrls.SHENZHEN_DIRECT_BASE;
+  for (const location of ['/authentication/require', base + '/authentication/require',
+    'http://jw.hitsz.edu.cn/authentication/require', 'https://ids.hit.edu.cn/authserver/login']) {
+    assert.equal(isExpiredEasResponse({ ...redirect(location), shenzhenBase: base }), true);
+  }
+  assert.equal(isExpiredEasResponse(redirect('/authentication/require')), false);
+  assert.equal(isExpiredEasResponse({ ...redirect('https://other.example/authentication/require'), shenzhenBase: base }), false);
+});
+
 test('Shenzhen requests stop at the gateway login redirect and persist expiry instead of a 405', async () => {
   const previousStore = EasSessionStore.instance;
   const previousHttp = EasApiClient.doHttp;
@@ -443,14 +453,16 @@ test('other Shenzhen redirects are still followed, and other campuses follow red
       const saved = session(campus); await store.save(saved);
       const calls = [];
       EasApiClient.doHttp = async (url, method, header, body, timeout, useCache, follow) => {
-        calls.push(follow);
-        return follow === false ? redirect(EasCampusUrls.SHENZHEN_PROXY_BASE + '/Xsxk/query/1') :
+        calls.push([url, follow]);
+        return follow === false && url.endsWith('/fixture-business') ?
+          redirect(EasCampusUrls.SHENZHEN_PROXY_BASE + '/Xsxk/query/1') :
           response('<html>405 Not Allowed</html>', 405);
       };
       const result = await new EasApiClient().request(saved, easWebLoginConfigFor(campus, '1'),
         '/fixture-business', new EasApiClientOptions());
       assert.equal(result.statusCode, 405);
-      assert.deepEqual(calls, campus === Campus.SHENZHEN ? [false, true] : [true]);
+      assert.deepEqual(calls.map(([, follow]) => follow), campus === Campus.SHENZHEN ? [false, false] : [true]);
+      if (campus === Campus.SHENZHEN) assert.match(calls[1][0], /\/Xsxk\/query\/1$/);
       assert.equal((await store.load(campus)).loginExpired, false);
     }
   } finally { EasApiClient.doHttp = previousHttp; EasSessionStore.instance = previousStore; }
@@ -499,7 +511,7 @@ test('expiry evidence names the matched rule without tickets, and stays empty fo
 
 test('the client logs which rule marked a session expired, never its cookies', () => {
   const client = fs.readFileSync(path.join(root, 'feature/eas/EasApiClient.ets'), 'utf8');
-  const branch = client.slice(client.indexOf('const evidence: string = expiredEvidence(resp);'), client.indexOf('return resp;'));
+  const branch = client.slice(client.indexOf('if (evidence.length > 0)'), client.indexOf('return resp;'));
   assert.match(branch, /hilog\.info\(DOMAIN, TAG, 'Auth failure campus=%\{public\}s path=%\{public\}s status=%\{public\}d attempt=%\{public\}d evidence=%\{public\}s'/);
   assert.match(branch, /hilog\.warn\(DOMAIN, TAG, 'Marking session expired campus=%\{public\}s path=%\{public\}s evidence=%\{public\}s'[\s\S]*?markExpired\(session,\s*describeExpiredEvidence\(evidence\) \+ '（' \+ EasApiClient\.redirectTarget\(path\) \+ '）'\)/);
   assert.match(branch, /EasApiClient\.redirectTarget\(path\)/);

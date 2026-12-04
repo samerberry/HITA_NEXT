@@ -3,6 +3,7 @@ export interface EasSessionResponse {
   body: string;
   /** 未跟随重定向时的 Location 头。 */
   location?: string;
+  shenzhenBase?: string;
 }
 
 export enum EasSessionStatus {
@@ -56,6 +57,19 @@ export function isShenzhenGatewayLoginRedirect(response: EasSessionResponse): bo
     path.startsWith('/passport/');
 }
 
+export function isShenzhenTeachingLoginRedirect(response: EasSessionResponse, base: string): boolean {
+  if (response.statusCode < 300 || response.statusCode >= 400) return false;
+  const location: string = response.location?.trim() ?? '';
+  if (/^https:\/\/(?:ids\.hit\.edu\.cn|ids-hit-edu-cn-s\.hitsz\.edu\.cn)\/authserver\/login(?:[/?#]|$)/i.test(location)) {
+    return true;
+  }
+  const httpBase: string = base.replace(/^https:/, 'http:');
+  let path: string = location;
+  if (location.startsWith(base + '/')) path = location.substring(base.length);
+  if (location.startsWith(httpBase + '/')) path = location.substring(httpBase.length);
+  return /^\/(?:authentication\/require|session\/invalid|cas)(?:[/?#;]|$)/i.test(path);
+}
+
 /** A saved cookie is not proof of a live session; require an authentication failure from the server. */
 export function isExpiredEasResponse(response: EasSessionResponse): boolean {
   return expiredEvidence(response).length > 0;
@@ -103,7 +117,8 @@ export function expiredEvidence(response: EasSessionResponse): string {
   if (response.statusCode === 401) {
     return 'http-401';
   }
-  if (isShenzhenGatewayLoginRedirect(response)) {
+  if (isShenzhenGatewayLoginRedirect(response) ||
+    (response.shenzhenBase !== undefined && isShenzhenTeachingLoginRedirect(response, response.shenzhenBase))) {
     return 'gateway-redirect';
   }
   if (response.statusCode === 0 || response.statusCode >= 500) {

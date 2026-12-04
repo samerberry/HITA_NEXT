@@ -39,7 +39,7 @@ function setup() {
       static addIntelligentTrackingPreventionBypassingList() {}
     },
     WebCookieManager: {
-      fetchCookie: () => Promise.resolve(state.cookie),
+      fetchCookie: target => Promise.resolve(state.cookieFor?.(target) ?? state.cookie),
       putAcceptCookieEnabled() {}, putAcceptThirdPartyCookieEnabled() {},
       isThirdPartyCookieAllowed: () => true
     }
@@ -61,6 +61,7 @@ function setup() {
     const localRequire = name => {
       if (name === '@kit.ArkWeb') return { webview };
       if (name === '@kit.NetworkKit') return { http };
+      if (name === '@kit.ArkTS') return { url: { URL: Object.assign(URL, { parseURL: URL.parse }) } };
       if (name === '@kit.BasicServicesKit') return { deviceInfo: { apiAvailable: () => true, sdkApiVersion: 26 } };
       if (name === '@kit.PerformanceAnalysisKit') return { hilog: { info() {}, warn() {}, error() {} } };
       if (name.startsWith('@kit.')) return {};
@@ -285,6 +286,68 @@ test('a Shenzhen aTrust login redirect starts the hidden login and the retry use
   assert.equal(logins, 1);
   assert.deepEqual(sent, [[false, false], [true, false]]);
   assert.equal((await h.store.load(h.EasCampus.SHENZHEN)).loginExpired, false);
+});
+
+test('Shenzhen silently renews through the saved route, with origin-scoped browser cookies', async () => {
+  const h = setup();
+  const base = h.EasCampusUrls.SHENZHEN_DIRECT_BASE;
+  const cas = 'https://ids.hit.edu.cn/authserver/login';
+  const saved = h.session(h.EasCampus.SHENZHEN, 'old');
+  saved.webBaseUrl = base;
+  saved.stuId = 'student-fixture';
+  await h.store.save(saved);
+  renewalWith(h, async () => assert.fail('verified HTTP renewal should finish before ArkWeb is mounted'));
+  h.state.cookieFor = target => target.startsWith(base) ? 'SESSION=old' : 'SSO=browser-fixture';
+  const redirect = (location, cookies = '') => ({ ...response('', 302), location, cookies });
+  const hops = [];
+  h.EasApiClient.requestFirstHop = async (target, method, headers) => {
+    hops.push([target, headers.get('Cookie')]);
+    if (target === base + '/cas') return redirect(cas);
+    if (target === cas) return redirect('http://jw.hitsz.edu.cn/casLogin?ticket=fixture');
+    if (target === base + '/casLogin?ticket=fixture') {
+      return redirect('/authentication/main', 'SESSION=fresh; Path=/; Secure\npathOnly=private; Path=/casLogin');
+    }
+    return response('teaching shell');
+  };
+  h.EasApiClient.doHttp = async (target, method, headers) => {
+    if (headers.get('Cookie') !== 'SESSION=fresh') return redirect('/authentication/require');
+    if (target.endsWith('/user/me')) return response('{"yhdm":"student-fixture","rolecode":["01"]}');
+    if (target.endsWith('/component/querydangqianxnxq')) {
+      assert.equal(headers.get('RoleCode'), '01');
+      return response('{"data":{"XN":"2026-2027","XQ":"1"}}');
+    }
+    return response('fresh business result');
+  };
+  assert.equal((await h.request(new h.EasApiClient(), saved)).body, 'fresh business result');
+  assert.deepEqual(hops, [[base + '/cas', 'SESSION=old'], [cas, 'SSO=browser-fixture'],
+    [base + '/casLogin?ticket=fixture', 'SESSION=old'], [base + '/authentication/main', 'SESSION=fresh']]);
+  const latest = await h.store.load(saved.campus);
+  assert.equal(latest.webCookies.get('SESSION'), 'fresh');
+  assert.equal(latest.loginExpired, false);
+});
+
+test('Shenzhen hands an out-of-scope HTTP redirect to ArkWeb without sending any cookies to it', async () => {
+  const h = setup();
+  const base = h.EasCampusUrls.SHENZHEN_PROXY_BASE;
+  const saved = h.session(h.EasCampus.SHENZHEN, 'old');
+  saved.webBaseUrl = base;
+  saved.stuId = 'student-fixture';
+  await h.store.save(saved);
+  const hops = [];
+  h.EasApiClient.requestFirstHop = async target => {
+    hops.push(target);
+    return { ...response('', 302), location: 'https://other.example/login' };
+  };
+  renewalWith(h, async (campus, type, route) => {
+    assert.equal(route, base);
+    const fresh = h.session(campus, 'fresh');
+    fresh.stuId = saved.stuId;
+    fresh.webBaseUrl = route;
+    return fresh;
+  });
+  serveOnly(h, 'fresh');
+  assert.equal((await h.request(new h.EasApiClient(), saved)).statusCode, 200);
+  assert.deepEqual(hops, [base + '/cas']);
 });
 
 test('network, permission and unrecognized responses never start a hidden login', async () => {

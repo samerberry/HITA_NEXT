@@ -54,29 +54,46 @@ function setup(apiVersion = 26) {
     },
     WebStorage: { deleteAllData: () => state.resetStorage++ }
   };
+  const request = (url, options) => {
+    state.requests++;
+    state.httpCalls.push({ url, options });
+    const response = state.onHttp?.(url, options);
+    if (response !== undefined) return Promise.resolve(response);
+    if (url.includes('jwts-hit-edu-cn.vpn.hit.edu.cn') && url.includes('/kbcx/queryGrkb')) {
+      state.benbuRequests = (state.benbuRequests ?? 0) + 1;
+      state.benbuRequest = { url, options };
+      if (state.benbuResponse) return state.benbuResponse();
+    }
+    if (url.includes('/wengine-vpn/cookie')) {
+      state.exchanges++;
+      return state.httpResponse ? state.httpResponse() :
+        Promise.resolve({ responseCode: 200, result: 'JSESSIONID=inner-session' });
+    }
+    if (url.endsWith('hitsz.edu.cn/user/me')) {
+      return Promise.resolve({ responseCode: 200, result: '{"yhdm":"fixture","rolecode":["00"]}' });
+    }
+    if (url.includes('hitsz.edu.cn/component/querydangqianxnxq')) {
+      return Promise.resolve({ responseCode: 200, result: '{"XNXQ":"2026-20271"}' });
+    }
+    return Promise.resolve({
+      responseCode: state.verificationStatus ?? 200,
+      result: state.verificationBody ?? '<select name="xnxq"><option value="2026-20271">2026秋季</option></select>'
+    });
+  };
   const http = {
     RequestMethod: { GET: 'GET', POST: 'POST' }, HttpDataType: { STRING: 'STRING' },
-    createHttp: () => ({
-      request: (url, options) => {
-        state.requests++;
-        state.httpCalls.push({ url, options });
-        const response = state.onHttp?.(url, options);
-        if (response !== undefined) return Promise.resolve(response);
-        if (url.includes('jwts-hit-edu-cn.vpn.hit.edu.cn') && url.includes('/kbcx/queryGrkb')) {
-          state.benbuRequests = (state.benbuRequests ?? 0) + 1;
-          state.benbuRequest = { url, options };
-          if (state.benbuResponse) return state.benbuResponse();
-        }
-        if (url.includes('/wengine-vpn/cookie')) {
-          state.exchanges++;
-          return state.httpResponse ? state.httpResponse() :
-            Promise.resolve({ responseCode: 200, result: 'JSESSIONID=inner-session' });
-        }
-        return Promise.resolve({
-          responseCode: state.verificationStatus ?? 200,
-          result: state.verificationBody ?? '<select name="xnxq"><option value="2026-20271">2026秋季</option></select>'
-        });
-      }, destroy() {}
+    createHttp: () => ({ request, destroy() {} })
+  };
+  const rcp = {
+    Request: class {
+      constructor(url, method, headers) { Object.assign(this, { url, method, headers }); }
+    },
+    createSession: configuration => ({
+      fetch: async ({ url, method, headers }) => {
+        const result = await request(url, { method, header: headers,
+          autoRedirect: configuration.requestConfiguration.transfer.autoRedirect });
+        return { statusCode: result.responseCode, headers: result.header ?? {}, toString: () => result.result ?? '' };
+      }, close() {}
     })
   };
   function load(file) {
@@ -94,6 +111,7 @@ function setup(apiVersion = 26) {
     const localRequire = name => {
       if (name === '@kit.ArkWeb') return { webview };
       if (name === '@kit.NetworkKit') return { http };
+      if (name === '@kit.RemoteCommunicationKit') return { rcp };
       if (name === '@kit.BasicServicesKit') return { deviceInfo: { apiAvailable: () => apiVersion >= 26, sdkApiVersion: apiVersion } };
       if (name === '@kit.PerformanceAnalysisKit') return { hilog: { info() {}, warn() {}, error() {} } };
       if (name.startsWith('@kit.')) return {};
@@ -183,8 +201,43 @@ test('Weihai campus probe accepts a school redirect without sending cookies or f
   assert.equal(options.maxRedirects, 0);
   assert.equal(options.usingCache, false);
   await resolveEasLoginRoute('BENBU', '2');
-  await resolveEasLoginRoute('SHENZHEN', '1');
   assert.equal(h.state.httpCalls.length, 1);
+});
+
+test('Shenzhen probes the teaching host without credentials, falls back on timeout, and accepts a CAS redirect', async () => {
+  const h = setup();
+  const { resolveEasLoginRoute } = h.load('feature/eas/webLogin/EasLoginRoute.ets');
+  const direct = h.urls.SHENZHEN_DIRECT_BASE + '/authentication/main';
+  h.state.onHttp = () => ({ responseCode: 302, header: { Location: 'https://ids.hit.edu.cn/authserver/login' } });
+  assert.equal((await resolveEasLoginRoute('SHENZHEN', '1')).loginUrl, direct);
+  const [{ url, options }] = h.state.httpCalls;
+  assert.equal(url, direct);
+  assert.equal(options.method, 'GET');
+  assert.equal(options.autoRedirect, false);
+  assert.equal(options.header.Cookie, undefined);
+  h.state.onHttp = () => ({ responseCode: 200, result: '<title>Sign in to Wi-Fi</title>' });
+  assert.equal((await resolveEasLoginRoute('SHENZHEN', '1')).loginUrl, h.urls.SHENZHEN_JWTS);
+  h.state.onHttp = () => new Promise(() => {});
+  const pending = resolveEasLoginRoute('SHENZHEN', '1');
+  await h.tick(2000);
+  assert.equal((await pending).loginUrl, h.urls.SHENZHEN_JWTS);
+});
+
+test('Shenzhen falls back to WebVPN if direct loading stalls, and keeps CAS or MFA on its current route', async () => {
+  const h = setup();
+  h.state.onHttp = () => ({ responseCode: 302, header: { Location: 'http://jw.hitsz.edu.cn/authentication/require' } });
+  const direct = h.urls.SHENZHEN_DIRECT_BASE + '/authentication/main';
+  for (const loading of [direct, 'https://ids.hit.edu.cn/authserver/login', 'https://ids.hit.edu.cn/authserver/reAuthCheck/index']) {
+    const page = loginPage(h, 'SHENZHEN');
+    await flush();
+    assert.equal(page.initialUrl, direct);
+    page.watchPageLoad(loading);
+    await h.tick(20000);
+    const expected = loading === direct ? h.urls.SHENZHEN_PROXY_BASE : h.urls.SHENZHEN_DIRECT_BASE;
+    assert.equal(page.config.dataBaseUrl, expected);
+    deactivatePage(page);
+  }
+  assert.deepEqual(h.state.navigations.filter(url => url === h.urls.SHENZHEN_JWTS), [h.urls.SHENZHEN_JWTS]);
 });
 
 test('Weihai campus probe falls back to WebVPN on captive portal responses and on timeout', async () => {
@@ -389,7 +442,7 @@ for (const api of [23, 26]) {
         assert.doesNotMatch(script, /\.click\(|\.value\s*=|reAuthParams|querySelector.*input/);
       }
 
-      state.cookie = 'JSESSIONID=current; route=current-route; HIT=gateway; wengine_vpn_ticket_test=ticket';
+      state.cookie = 'JSESSIONID=current; route=current-route; HIT=gateway; wengine_vpn_ticket_test=ticket; SESSION=current';
       const destination = campus === 'BENBU' ? urls.BENBU_JWTS :
         campus === 'WEIHAI' ? urls.WEIHAI_JWTS : urls.SHENZHEN_DIRECT_BASE + '/student_index';
       await page(destination);
@@ -532,11 +585,31 @@ test('late cookie exchange responses cannot complete a cancelled or restarted lo
 test('the active EAS host takes precedence over stale cookies from another probe URL', async () => {
   const { ctrl, state, urls, page } = setup();
   state.fetchCookie = url => Promise.resolve(url.startsWith(urls.SHENZHEN_DIRECT_BASE) ?
-    'JSESSIONID=current; route=current-route' : 'JSESSIONID=stale; route=stale-route');
+    'JSESSIONID=current; route=current-route; SESSION=current' : 'JSESSIONID=stale; route=stale-route; SESSION=stale');
   ctrl.start('SHENZHEN', '1');
   await page(urls.SHENZHEN_DIRECT_BASE + '/student_index');
   assert.equal(state.finished.length, 1);
   assert.equal(state.finished[0].webCookies.get('JSESSIONID'), 'current');
+});
+
+test('Shenzhen does not complete if the term probe fails or if the user returns to CAS mid-probe', async () => {
+  const { ctrl, state, urls, page } = setup();
+  const main = urls.SHENZHEN_DIRECT_BASE + '/student_index';
+  state.cookie = 'SESSION=current';
+  state.onHttp = url => url.includes('querydangqianxnxq') ? { responseCode: 200, result: '{"code":200}' } : undefined;
+  ctrl.start('SHENZHEN', '1');
+  await page(main);
+  await flush();
+  assert.equal(state.finished.length, 0);
+  assert.match(state.errors.at(-1), /尚未就绪/);
+  let release;
+  state.onHttp = url => url.includes('querydangqianxnxq') ? new Promise(resolve => { release = resolve; }) : undefined;
+  await page(main);
+  await flush();
+  await page('https://ids.hit.edu.cn/authserver/login');
+  release({ responseCode: 200, result: '{"XN":"2026-2027","XQ":"1"}' });
+  await flush();
+  assert.equal(state.finished.length, 0);
 });
 
 test('Weihai reauthentication and unrelated sites cannot be success pages even with old cookies', () => {
@@ -552,13 +625,13 @@ test('Weihai reauthentication and unrelated sites cannot be success pages even w
   assert.equal(isWeihaiAuthenticatedPage(urls.WEIHAI_EAS_PREFIX + '/index', cookies), true);
 });
 
-function loginPage(harness) {
+function loginPage(harness, campus = 'WEIHAI') {
   const { EasLoginPage } = harness.load('feature/eas/webLogin/EasLoginPage.ets');
   const page = new EasLoginPage();
   page.getUIContext = () => ({ getHostContext: () => ({}), getPromptAction: () => ({
     showDialog: async () => ({ index: 0 })
   }) });
-  page.campusCode = 'WEIHAI';
+  page.campusCode = campus;
   page.aboutToAppear();
   return page;
 }

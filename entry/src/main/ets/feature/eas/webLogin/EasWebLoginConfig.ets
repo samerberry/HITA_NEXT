@@ -38,36 +38,6 @@ export class EasCampusUrls {
     'https://webvpn.hitwh.edu.cn/http/77726476706e69737468656265737421fae0558f693861446900c7a99c406d3667/loginCAS';
 }
 
-/** 深圳 Cookie 探针 URL（对应 WebLoginSuccessPolicy.shenzhenCookieProbeUrls）。 */
-function buildShenzhenCookieProbeUrls(proxyBaseUrl: string, directBaseUrl: string): string[] {
-  const paths: string[] = ['/authentication/main', '/student_index', '/user/me', '/'];
-  const rawBases: string[] = [proxyBaseUrl, directBaseUrl];
-  const bases: string[] = [];
-  const seen: Set<string> = new Set<string>();
-  for (let i = 0; i < rawBases.length; i++) {
-    const normalized: string = rawBases[i].replace(/\/+$/, '').toLowerCase();
-    if (!seen.has(normalized)) {
-      seen.add(normalized);
-      bases.push(rawBases[i]);
-    }
-  }
-  const out: string[] = [];
-  for (let i = 0; i < bases.length; i++) {
-    const base: string = bases[i].replace(/\/+$/, '');
-    for (let j = 0; j < paths.length; j++) {
-      out.push(base + paths[j]);
-    }
-  }
-  return out;
-}
-
-/**
- * 深圳登录基址选择：true=直连 jw.hitsz.edu.cn（适合非校园网，先验证浏览器可达性）；
- * false=代理 jw-hitsz-edu-cn.hitsz.edu.cn（校园网/代理场景，与原版 CampusUrls 一致）。
- * 抓包确认新版真实登录域名后可在此或 EasCampusUrls 调整。
- */
-export const SHENZHEN_LOGIN_VIA_DIRECT: boolean = false;
-
 /** 单校区 Web 登录配置（对应 CampusWebConfig + 登录所需扩展）。 */
 export class EasCampusConfig {
   readonly campus: EasCampus;
@@ -108,43 +78,58 @@ export function isWeihaiDirect(base: string): boolean {
   return base === EasCampusUrls.WEIHAI_DIRECT_BASE || base === EasCampusUrls.WEIHAI_GRADUATE_DIRECT_BASE;
 }
 
+export function isDirectEasBase(base: string): boolean {
+  return isWeihaiDirect(base) || base === EasCampusUrls.SHENZHEN_DIRECT_BASE;
+}
+
+export function shenzhenTeachingBase(url: string): string {
+  for (const base of [EasCampusUrls.SHENZHEN_DIRECT_BASE, EasCampusUrls.SHENZHEN_PROXY_BASE]) {
+    if (url === base || url.startsWith(base + '/')) return base;
+  }
+  return '';
+}
+
+export function secureShenzhenDirectUrl(url: string): string {
+  return /^http:\/\/jw\.hitsz\.edu\.cn\/(?:authentication\/require|casLogin)(?:[/?#;]|$)/i.test(url) ?
+    'https://' + url.substring('http://'.length) : url;
+}
+
 /** 按 校区×培养层次 取配置。 */
 export function easWebLoginConfigFor(campus: EasCampus, studentType: string,
-  weihaiDirect: boolean = false): EasCampusConfig {
+  direct: boolean = false): EasCampusConfig {
   if (campus === EasCampus.SHENZHEN) {
-    // 对齐安卓 CampusWebConfig(campus = SHENZHEN, loginUrl = SHENZHEN_JWTS, jwtsUrl = SHENZHEN_JWTS)
-    // 携带 /authentication/main 目标地址进入，确保网关正确定向并保留回跳地址
-    const szLogin: string = SHENZHEN_LOGIN_VIA_DIRECT ?
-      EasCampusUrls.SHENZHEN_DIRECT_BASE + '/authentication/main' : EasCampusUrls.SHENZHEN_JWTS;
+    const base: string = direct ? EasCampusUrls.SHENZHEN_DIRECT_BASE : EasCampusUrls.SHENZHEN_PROXY_BASE;
+    const target: string = base + '/authentication/main';
     const normalizedStudentType: string = studentType !== undefined && studentType !== null &&
       studentType.trim() === '2' ? '2' : '1';
     return new EasCampusConfig(
       EasCampus.SHENZHEN,
-      szLogin,
-      EasCampusUrls.SHENZHEN_JWTS,
-      buildShenzhenCookieProbeUrls(EasCampusUrls.SHENZHEN_PROXY_BASE, EasCampusUrls.SHENZHEN_DIRECT_BASE),
+      target,
+      target,
+      [target, base + '/student_index', base + '/user/me', base + '/'],
       normalizedStudentType,
-      ['jw.hitsz.edu.cn', 'jw-hitsz-edu-cn.hitsz.edu.cn'],
-      '深圳'
+      [base.substring('https://'.length)],
+      '深圳',
+      base
     );
   }
   if (campus === EasCampus.WEIHAI) {
     const graduate: boolean = studentType.trim() === '2';
     const base: string = graduate ?
-      (weihaiDirect ? EasCampusUrls.WEIHAI_GRADUATE_DIRECT_BASE : EasCampusUrls.WEIHAI_GRADUATE_VPN_BASE) :
-      (weihaiDirect ? EasCampusUrls.WEIHAI_DIRECT_BASE : EasCampusUrls.WEIHAI_EAS_PREFIX);
-    const target: string = graduate ? (weihaiDirect ? base + '/' : base + '/cas') : base + '/loginCAS';
+      (direct ? EasCampusUrls.WEIHAI_GRADUATE_DIRECT_BASE : EasCampusUrls.WEIHAI_GRADUATE_VPN_BASE) :
+      (direct ? EasCampusUrls.WEIHAI_DIRECT_BASE : EasCampusUrls.WEIHAI_EAS_PREFIX);
+    const target: string = graduate ? (direct ? base + '/' : base + '/cas') : base + '/loginCAS';
     const probes: string[] = graduate ? [base + '/user/me', base + '/authentication/main', base + '/student_index'] :
       [base + '/kbcx/queryGrkb', target, base + '/kjscx/queryJxlListBySjid', base + '/cjcx/queryQmcj'];
     probes.push(base + '/');
-    if (!weihaiDirect) probes.push(EasCampusUrls.WEIHAI_LOGIN);
+    if (!direct) probes.push(EasCampusUrls.WEIHAI_LOGIN);
     return new EasCampusConfig(
       EasCampus.WEIHAI,
-      weihaiDirect ? target : EasCampusUrls.WEIHAI_LOGIN,
+      direct ? target : EasCampusUrls.WEIHAI_LOGIN,
       target,
       probes,
       graduate ? '2' : '1',
-      [weihaiDirect ? (graduate ? 'yjsgl.hitwh.edu.cn' : 'jwts.hitwh.edu.cn') : 'webvpn.hitwh.edu.cn'],
+      [direct ? (graduate ? 'yjsgl.hitwh.edu.cn' : 'jwts.hitwh.edu.cn') : 'webvpn.hitwh.edu.cn'],
       graduate ? '威海（研究生）' : '威海',
       base
     );
