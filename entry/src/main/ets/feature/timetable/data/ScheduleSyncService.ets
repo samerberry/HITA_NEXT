@@ -6,8 +6,6 @@ import { CalendarReminderOptions, CalendarSyncStore } from './CalendarSyncStore'
 import { ClassReminderStore } from './ClassReminderStore';
 import { ClassReminderScheduler } from './ClassReminderScheduler';
 import { CalendarExportResult, TimetableCalendarExporter } from './TimetableCalendarExporter';
-import { TimetableSelectionStore } from './TimetableSelectionStore';
-import { TimetableResolver } from './TimetableResolver';
 import { LearningTaskReminders } from '../../learning/LearningTaskReminders';
 
 /** Serialize opt-in calendar reconciliation, including changes arriving during a sync. */
@@ -18,12 +16,14 @@ export class ScheduleSyncService {
   private static tick: number = -1;
   private static restorePaused: boolean = false;
   private static reminderWork: Promise<void> = Promise.resolve();
+  private static lastAgentRefresh: number = 0;
 
   static async pauseForRestore(): Promise<void> {
     ScheduleSyncService.restorePaused = true;
     clearTimeout(ScheduleSyncService.timer);
     await ScheduleSyncService.queue;
     await ScheduleSyncService.reminderWork.catch(() => {});
+    await ClassReminderScheduler.idle();
   }
 
   static resumeAfterRestore(): void {
@@ -35,7 +35,7 @@ export class ScheduleSyncService {
     ScheduleSyncService.context = context;
     ScheduleChangeSignal.subscribe('calendar-and-reminders', (): void => ScheduleSyncService.schedule());
     if (ScheduleSyncService.tick === -1) {
-      ScheduleSyncService.tick = setInterval((): void => { void ScheduleSyncService.refreshReminders().catch(() => {}); }, 15000);
+      ScheduleSyncService.tick = setInterval((): void => { void ScheduleSyncService.refreshReminders(true).catch(() => {}); }, 15000);
     }
     ScheduleSyncService.schedule();
   }
@@ -92,6 +92,7 @@ export class ScheduleSyncService {
         await store.setEnabled(timetable.id, false);
       }
       ScheduleSyncService.status(result.success ? '已同步至手机日历' : result.message);
+      if (result.success) await ClassReminderScheduler.sync(context);
     });
     ScheduleSyncService.schedule();
     return result;
@@ -105,6 +106,7 @@ export class ScheduleSyncService {
       await TimetableCalendarExporter.clearTimetable(context, timetableId);
       await store.setCoverage(timetableId, []);
       await store.setEnabled(timetableId, false);
+      await ClassReminderScheduler.sync(context);
       ScheduleSyncService.status('已关闭同步并移除该课表的同步日程');
     });
   }
@@ -146,26 +148,23 @@ export class ScheduleSyncService {
     });
   }
 
-  static refreshReminders(): Promise<void> {
+  static refreshReminders(periodic: boolean = false): Promise<void> {
     if (ScheduleSyncService.restorePaused) return Promise.resolve();
-    const work = ScheduleSyncService.reminderWork.catch(() => {}).then(() => ScheduleSyncService.refreshRemindersNow());
+    const work = ScheduleSyncService.reminderWork.catch(() => {}).then(() => ScheduleSyncService.refreshRemindersNow(periodic));
     ScheduleSyncService.reminderWork = work;
     return work;
   }
 
-  private static async refreshRemindersNow(): Promise<void> {
+  private static async refreshRemindersNow(periodic: boolean): Promise<void> {
     if (ScheduleSyncService.restorePaused) return;
     const context: common.UIAbilityContext | undefined = ScheduleSyncService.context;
     if (context === undefined) return;
-    const rdb: RdbHelper = RdbHelper.getInstance();
-    await rdb.init(context);
-    const selection: TimetableSelectionStore = TimetableSelectionStore.getInstance();
-    await selection.init(context);
-    const id: string = await selection.load();
-    let timetable: EasTimetable | undefined = id.length > 0 ? await rdb.getTimetableById(id, true) : undefined;
-    if (timetable === undefined) timetable = await TimetableResolver.getForDisplay(rdb);
-    await ClassReminderStore.getInstance().init(context);
-    await ClassReminderScheduler.sync(context, timetable === undefined ? [] : await rdb.getEventsOfTimetable(timetable.id, true));
+    await RdbHelper.getInstance().init(context);
+    // Learning tasks still tick in-process. Course/exam delivery belongs to the OS; only refill its finite queue.
+    if (!periodic || Math.abs(Date.now() - ScheduleSyncService.lastAgentRefresh) >= 60000) {
+      ScheduleSyncService.lastAgentRefresh = Date.now();
+      await ClassReminderScheduler.sync(context);
+    }
     await LearningTaskReminders.refresh(context).catch(() => {});
   }
 

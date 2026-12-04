@@ -74,6 +74,26 @@ function harness() {
   };
   const prefs = new Map();
   const published = [];
+  const agentRows = new Map();
+  const agentCalls = [];
+  const agent = {
+    ReminderType: { REMINDER_TYPE_CALENDAR: 2 }, ActionButtonType: { ACTION_BUTTON_TYPE_CLOSE: 0 },
+    async getAllValidReminders() {
+      if (state.agentReadError) throw state.agentReadError;
+      return [...agentRows].map(([reminderId, reminderReq]) => ({ reminderId, reminderReq }));
+    },
+    async publishReminder(request) {
+      if (state.agentError) throw state.agentError;
+      const id = ++state.lastAgentId;
+      agentRows.set(id, request); agentCalls.push(['publish', id]);
+      return id;
+    },
+    async cancelReminder(id) {
+      if (state.cancelError) throw state.cancelError;
+      agentCalls.push(['cancel', id]); agentRows.delete(id);
+    }
+  };
+  Object.assign(state, { lastAgentId: 0, api: 26, notifications: true });
   const statuses = new Map();
   global.AppStorage = { setOrCreate: (key, value) => statuses.set(key, value) };
   const cache = new Map();
@@ -90,12 +110,18 @@ function harness() {
         return { get: async (key, fallback) => values.has(key) ? values.get(key) : fallback,
           put: async (key, value) => values.set(key, value), flush: async () => {} };
       } } };
+      if (name === '@kit.BackgroundTasksKit') return { reminderAgentManager: agent };
+      if (name === '@kit.BasicServicesKit') return { deviceInfo: { apiAvailable: () => state.api >= 26 } };
       if (name === '@kit.NotificationKit') return { notificationManager: {
-        SlotType: { SOCIAL_COMMUNICATION: 1 }, ContentType: { NOTIFICATION_CONTENT_BASIC_TEXT: 0 },
+        isNotificationEnabled: async () => state.notifications,
+        SlotType: { SOCIAL_COMMUNICATION: 1, SERVICE_INFORMATION: 2, CONTENT_INFORMATION: 3 },
+        ContentType: { NOTIFICATION_CONTENT_BASIC_TEXT: 0 },
         addSlot: async () => {}, publish: async request => published.push(request)
       } };
       if (name === '@kit.CalendarKit') return { calendarManager: api };
-      if (name === '@kit.AbilityKit') return { abilityAccessCtrl: { createAtManager: () => ({
+      if (name === '@kit.AbilityKit') return { wantAgent: { OperationType: { START_ABILITY: 1 },
+        WantAgentFlags: { UPDATE_PRESENT_FLAG: 1 }, getWantAgent: async options => options },
+        abilityAccessCtrl: { createAtManager: () => ({
         async requestPermissionsFromUser(ctx, permissions) {
           state.permissionCalls++;
           assert.deepEqual(permissions, ['ohos.permission.READ_CALENDAR', 'ohos.permission.WRITE_CALENDAR']);
@@ -123,7 +149,7 @@ function harness() {
     fromNumber: 1, lastNumber: 2
   }, overrides);
   const run = (selected = timetable) => exporter.exportTimetable({}, selected);
-  return { state, course, timetable, run, exporter, makeCalendar, load, prefs, published, statuses };
+  return { state, course, timetable, run, exporter, makeCalendar, load, prefs, published, statuses, agentRows, agentCalls };
 }
 
 module.exports = { harness };

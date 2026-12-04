@@ -68,7 +68,7 @@ function harness() {
       await state.write();
     }
   }) };
-  const reminders = { sync: async (_ctx, events) => state.syncs.push(events.map(event => event.id)) };
+  const reminders = { sync: async () => state.syncs.push(page.timetableEvents.map(event => event.id)) };
   const page = new Function('course', 'nextWeek', 'exam', 'context', 'state', 'RdbHelper',
     'EasEventType', 'ClassReminderScheduler', '$r', 'TAB_TIMETABLE', 'TAB_TODAY', 'TIMETABLE_GRID_TOP_PADDING',
     'TIMETABLE_SLIDE_MS', 'NextClassWidgetService',

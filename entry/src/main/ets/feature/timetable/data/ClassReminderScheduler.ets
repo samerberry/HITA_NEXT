@@ -1,287 +1,244 @@
-import { CalendarSyncStore } from './CalendarSyncStore';
-import { ReminderEventSelection } from './ReminderEventSelection';
-/**
- * Class reminders fire via notificationManager while HITA is in foreground or
- * still running in the background. They are not registered with the system agent.
- */
 import { common, wantAgent } from '@kit.AbilityKit';
+import { reminderAgentManager } from '@kit.BackgroundTasksKit';
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { RdbHelper } from '../../../common/db/RdbHelper';
 import { EasEventItem, EasEventType } from '../../../common/model/timetable/TimetableModels';
 import { EasTimeTools } from '../../../common/util/EasTimeTools';
-import { ClassReminderPlan, ClassReminderStore } from './ClassReminderStore';
+import { CalendarSyncStore } from './CalendarSyncStore';
+import { AgentReservation, ClassReminderStore } from './ClassReminderStore';
+import { ReminderEventSelection } from './ReminderEventSelection';
+import { TimetableResolver } from './TimetableResolver';
+import { TimetableSelectionStore } from './TimetableSelectionStore';
 
-const SLOT: notificationManager.SlotType = notificationManager.SlotType.SOCIAL_COMMUNICATION;
-const DOMAIN: number = 0x0000;
-const TAG: string = 'ClassReminder';
+const GROUP: string = 'hita.timetable';
+const SLOT: notificationManager.SlotType = notificationManager.SlotType.SERVICE_INFORMATION;
+
+interface PlannedReminder {
+  event: EasEventItem;
+  key: string;
+  dueAt: number;
+  title: string;
+  revision: string;
+}
 
 export class ClassReminderSyncResult {
   scheduled: number = 0;
-  pendingClasses: number = 0;
-  duePublished: number = 0;
   nextFire: string = '';
   error: string = '';
 }
 
 export class ClassReminderScheduler {
-  private static dispatching: boolean = false;
-  private static syncSeq: number = 0;
-  private static slotReady: boolean = false;
+  private static queue: Promise<void> = Promise.resolve();
+
+  static idle(): Promise<void> { return ClassReminderScheduler.queue; }
 
   static async requestNotification(context: common.UIAbilityContext): Promise<boolean> {
     try {
       if (!(await notificationManager.isNotificationEnabled())) {
         await notificationManager.requestEnableNotification(context);
       }
-    } catch (e) {
-      ClassReminderScheduler.logError('requestEnableNotification', e);
-    }
-    await ClassReminderScheduler.ensureSlot();
-    try {
       return await notificationManager.isNotificationEnabled();
-    } catch (e) {
-      ClassReminderScheduler.logError('isNotificationEnabled', e);
-      return false;
-    }
+    } catch (_) { return false; }
   }
 
-  static async cancelAll(_context?: common.UIAbilityContext): Promise<void> {
-    const store: ClassReminderStore = ClassReminderStore.getInstance();
-    await store.clearNotified();
-    await store.savePlans([]);
-    await store.saveSignature('');
-  }
-
-  static async restore(context: common.UIAbilityContext): Promise<void> {
-    const store: ClassReminderStore = ClassReminderStore.getInstance();
-    if (!(await store.loadEnabled()) && !(await store.loadExamEnabled())) {
-      return;
-    }
-    await ClassReminderScheduler.ensureSlot();
-    const events: EasEventItem[] = ClassReminderScheduler.eventsFromPlans(await store.loadPlans());
-    if (events.length === 0) {
-      return;
-    }
-    await ClassReminderScheduler.dispatchDue(context, events);
-  }
-
-  static async sync(context: common.UIAbilityContext, events: EasEventItem[],
-    force: boolean = false): Promise<ClassReminderSyncResult> {
-    const result: ClassReminderSyncResult = new ClassReminderSyncResult();
-    const upcoming: EasEventItem[] = ClassReminderScheduler.upcomingClasses(events);
-    result.pendingClasses = upcoming.length;
-    result.scheduled = upcoming.length;
-    const store: ClassReminderStore = ClassReminderStore.getInstance();
-    const leadMinutes: number = await store.loadLeadMinutes();
-    const signature: string = leadMinutes.toString() + ':' + (await store.loadExamLeadMinutes()).toString() + ':' +
-      (await store.loadEnabled()).toString() + ':' + (await store.loadExamEnabled()).toString() + ':' +
-      ClassReminderScheduler.signatureOf(upcoming);
-    if (!force && signature.length > 0 && signature === await store.loadSignature()) {
-      result.duePublished = await ClassReminderScheduler.dispatchDue(context, upcoming);
-      if (upcoming.length > 0) {
-        result.nextFire = ClassReminderScheduler.nextFireText(upcoming[0], leadMinutes);
+  static sync(context: common.UIAbilityContext): Promise<ClassReminderSyncResult> {
+    const result = new ClassReminderSyncResult();
+    const work = ClassReminderScheduler.queue.then(async (): Promise<void> => {
+      try {
+        await ClassReminderScheduler.reconcile(context, result);
+      } catch (e) {
+        const code = (e as BusinessError).code;
+        hilog.error(0x0000, 'ClassReminder', 'agent reconciliation failed: %{public}s %{private}s',
+          String(code), (e as Error).message);
+        result.error = code === 201 ? '系统未授予代理提醒权限' :
+          (code === 1700001 ? '系统通知已关闭，请在设置中开启' :
+            (code === 1700002 ? '系统提醒名额已满，稍后将重试' : '系统提醒同步未完成，稍后将重试'));
       }
-      return result;
-    }
-    const seq: number = ++ClassReminderScheduler.syncSeq;
-    await ClassReminderScheduler.ensureSlot();
-    if (seq !== ClassReminderScheduler.syncSeq) {
-      return result;
-    }
-    await store.savePlans(ClassReminderScheduler.plansFromEvents(upcoming));
-    if (upcoming.length > 0) {
-      result.nextFire = ClassReminderScheduler.nextFireText(upcoming[0], leadMinutes);
-    }
-    result.duePublished = await ClassReminderScheduler.dispatchDue(context, upcoming);
-    if (seq === ClassReminderScheduler.syncSeq) {
-      await store.saveSignature(signature);
-    }
-    hilog.info(DOMAIN, TAG,
-      'sync pending=%{public}d due=%{public}d',
-      result.pendingClasses, result.duePublished);
-    return result;
+      AppStorage.setOrCreate('hita_timetable_reminder_error', result.error);
+    });
+    ClassReminderScheduler.queue = work.catch(() => {});
+    return work.then((): ClassReminderSyncResult => result);
   }
 
-  static async dispatchDue(context: common.UIAbilityContext, events: EasEventItem[]): Promise<number> {
-    if (ClassReminderScheduler.dispatching) return 0;
-    ClassReminderScheduler.dispatching = true;
-    try { return await ClassReminderScheduler.dispatch(context, events); }
-    finally { ClassReminderScheduler.dispatching = false; }
+  private static async plans(context: common.UIAbilityContext, store: ClassReminderStore,
+    classes: boolean, exams: boolean): Promise<PlannedReminder[]> {
+    if (!classes && !exams) return [];
+    const rdb = RdbHelper.getInstance();
+    await rdb.init(context);
+    const selection = TimetableSelectionStore.getInstance();
+    await selection.init(context);
+    const selected = await selection.load(true);
+    let table = selected.length > 0 ? await rdb.getTimetableById(selected, true) : undefined;
+    if (table === undefined) table = await TimetableResolver.getForDisplay(rdb, true);
+    if (table === undefined) return [];
+    const blocks = ReminderEventSelection.blocks(await rdb.getEventsOfTimetable(table.id, true));
+    const calendar = CalendarSyncStore.getInstance();
+    await calendar.init(context);
+    const covered = await calendar.coverageFor(table.id);
+    const legacy = await store.legacyNotified();
+    const classLead = await store.loadLeadMinutes(true);
+    const examLead = await store.loadExamLeadMinutes();
+    const plans: PlannedReminder[] = [];
+    for (const event of blocks) {
+      const exam = event.type === EasEventType.EXAM;
+      if ((exam ? !exams : !classes) || !Number.isFinite(event.from) || event.from <= Date.now()) continue;
+      const minutes = exam ? examLead : classLead;
+      if (covered.has(CalendarSyncStore.coverageKey(event.id, event.from, minutes))) continue;
+      const oldKey = event.id + ':' + event.from.toString();
+      const key = event.type + ':' + oldKey;
+      if (legacy.has(key) || (!exam && legacy.has(oldKey))) continue;
+      const dueAt = event.from - minutes * 60000;
+      const title = event.name && event.name !== 'NULL' ? event.name : (exam ? '考试提醒' : '课程提醒');
+      plans.push({ event, key, dueAt, title,
+        // Replace future reservations from older builds which used the quiet content slot.
+        revision: JSON.stringify([dueAt.toString(), title, event.place, EasTimeTools.printTime(event.from), SLOT.toString()]) });
+    }
+    return plans.sort((a: PlannedReminder, b: PlannedReminder): number => a.dueAt - b.dueAt || a.event.from - b.event.from);
   }
 
-  private static async dispatch(context: common.UIAbilityContext, events: EasEventItem[]): Promise<number> {
-    const store: ClassReminderStore = ClassReminderStore.getInstance();
-    const classes: boolean = await store.loadEnabled();
-    const exams: boolean = await store.loadExamEnabled();
-    if (!classes && !exams) return 0;
-    const classMinutes: number = await store.loadLeadMinutes();
-    const examMinutes: number = await store.loadExamLeadMinutes();
-    // Synced calendar alarms already cover their events. On a cold start this runs before the calendar sync
-    // opens its store, and an unopened store would report no coverage and send a second reminder.
-    await CalendarSyncStore.getInstance().init(context).catch(() => {});
-    const upcoming: EasEventItem[] = ClassReminderScheduler.upcomingClasses(events);
-    let published: number = 0;
-    for (let i: number = 0; i < upcoming.length; i++) {
-      const event: EasEventItem = upcoming[i];
-      const exam: boolean = event.type === EasEventType.EXAM;
-      if (exam ? !exams : !classes) continue;
-      const leadMinutes: number = exam ? examMinutes : classMinutes;
-      if (await CalendarSyncStore.getInstance().covers(event.timetableId, event.id, event.from, leadMinutes)) continue;
-      if (event.from - Date.now() > leadMinutes * 60000) {
-        continue;
-      }
-      const key: string = ClassReminderScheduler.notifyKey(event);
-      if (await store.hasNotified(key) || (event.type === EasEventType.CLASS &&
-        await store.hasNotified(event.id + ':' + event.from.toString()))) {
-        continue;
-      }
-      const text: [string, string] = ClassReminderScheduler.copyText(event);
-      const alertErr: string = await ClassReminderScheduler.publishAlert(text[0], text[1],
-        ClassReminderScheduler.hashId('alert:' + event.id + ':' + event.from.toString()), context, event);
-      if (alertErr.length === 0) {
-        await ClassReminderStore.getInstance().markNotified(key);
-        published++;
+  private static async reconcile(context: common.UIAbilityContext, result: ClassReminderSyncResult): Promise<void> {
+    const store = ClassReminderStore.getInstance();
+    await store.init(context);
+    const classes = await store.loadEnabled(true);
+    const exams = await store.loadExamEnabled();
+    const saved = await store.reservations();
+    if (!classes && !exams && saved.length === 0) return;
+    const plans = await ClassReminderScheduler.plans(context, store, classes, exams);
+    const active = await reminderAgentManager.getAllValidReminders();
+    const owned = active.filter((r: reminderAgentManager.ReminderInfo): boolean => r.reminderReq.groupId === GROUP);
+    const now = Date.now();
+    const enabledKeys = new Set<string>(plans.map((p: PlannedReminder): string => p.key));
+    const history = new Map<string, number>();
+    const liveTimes = new Map<string, number>();
+    // A dismissed notification disappears from the OS inventory. Keep its firing time until the event starts.
+    for (const row of saved) {
+      if (row.fireAt <= now && Number(row.key.substring(row.key.lastIndexOf(':') + 1)) > now) history.set(row.key, row.fireAt);
+    }
+    let displayed = 0;
+    for (const row of owned) {
+      const params = row.reminderReq.wantAgent?.parameters;
+      const key = String(params?.['hitaReminderKey'] ?? '');
+      const at = Number(params?.['hitaReminderFireAt']);
+      if (key.length > 0 && Number.isFinite(at)) liveTimes.set(key, at);
+      if (at <= now && enabledKeys.has(key)) {
+        history.set(key, at);
+        displayed++;
       }
     }
-    return published;
-  }
-
-  private static upcomingClasses(events: EasEventItem[]): EasEventItem[] {
-    return ReminderEventSelection.blocks(events).filter((event: EasEventItem): boolean => event.from > Date.now());
-  }
-
-  private static signatureOf(upcoming: EasEventItem[]): string {
-    let text: string = '';
-    for (let i: number = 0; i < upcoming.length; i++) {
-      text += JSON.stringify([upcoming[i].id, upcoming[i].from.toString(), upcoming[i].to.toString(),
-        upcoming[i].name, upcoming[i].place, upcoming[i].type]) + ';';
-    }
-    return text;
-  }
-
-  private static notifyKey(event: EasEventItem): string {
-    return event.type + ':' + event.id + ':' + event.from.toString();
-  }
-
-  private static copyText(event: EasEventItem): [string, string] {
-    const place: string = event.place.length > 0 ? event.place : '地点待定';
-    const title: string = event.name.length > 0 && event.name !== 'NULL' ? event.name : '课程提醒';
-    const minutes: number = Math.max(1, Math.ceil((event.from - Date.now()) / 60000));
-    const content: string = minutes.toString() + (event.type === EasEventType.EXAM ? '分钟后考试 · ' : '分钟后上课 · ') +
-      EasTimeTools.printTime(event.from) + ' · ' + place;
-    return [title, content];
-  }
-
-  private static plansFromEvents(events: EasEventItem[]): ClassReminderPlan[] {
-    const plans: ClassReminderPlan[] = [];
-    for (let i: number = 0; i < events.length; i++) {
-      const plan: ClassReminderPlan = new ClassReminderPlan();
-      plan.type = events[i].type;
-      plan.timetableId = events[i].timetableId;
-      plan.id = events[i].id;
-      plan.name = events[i].name;
-      plan.place = events[i].place;
-      plan.subjectId = events[i].subjectId;
-      plan.from = events[i].from;
-      plan.to = events[i].to;
-      plans.push(plan);
-    }
-    return plans;
-  }
-
-  private static eventsFromPlans(plans: ClassReminderPlan[]): EasEventItem[] {
-    const events: EasEventItem[] = [];
-    for (let i: number = 0; i < plans.length; i++) {
-      const event: EasEventItem = new EasEventItem();
-      event.id = plans[i].id;
-      event.type = plans[i].type === 'EXAM' ? EasEventType.EXAM : EasEventType.CLASS;
-      event.timetableId = plans[i].timetableId;
-      event.name = plans[i].name;
-      event.place = plans[i].place;
-      event.subjectId = plans[i].subjectId;
-      event.from = plans[i].from;
-      event.to = plans[i].to;
-      events.push(event);
-    }
-    return events;
-  }
-
-  private static async publishAlert(title: string, text: string, id: number,
-    context: common.UIAbilityContext, event: EasEventItem): Promise<string> {
-    await ClassReminderScheduler.ensureSlot();
+    const quota = deviceInfo.apiAvailable('26.0.0') ? 64 : 30;
+    const capacity = Math.max(0, quota - (active.length - owned.length) - displayed);
+    const unhandled = plans.filter((p: PlannedReminder): boolean => !history.has(p.key));
+    const due = unhandled.filter((p: PlannedReminder): boolean => p.dueAt <= now);
+    const window = unhandled.filter((p: PlannedReminder): boolean => p.dueAt > now).slice(0, capacity);
+    const wanted = new Map<string, PlannedReminder>();
+    window.forEach((p: PlannedReminder): void => { wanted.set(p.key, p); });
+    const pending = new Map<string, number>();
+    const notificationIds = new Set<number>();
+    active.forEach((r: reminderAgentManager.ReminderInfo): void => {
+      if (r.reminderReq.notificationId !== undefined) notificationIds.add(r.reminderReq.notificationId);
+    });
     try {
-      const request: notificationManager.NotificationRequest = {
-        id: id,
-        notificationSlotType: SLOT,
-        tapDismissed: true,
-        isAlertOnce: false,
-        content: {
-          notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
-          normal: {
-            title: title,
-            text: text
+      for (const row of owned) {
+        const params = row.reminderReq.wantAgent?.parameters;
+        const key = String(params?.['hitaReminderKey'] ?? '');
+        const at = Number(params?.['hitaReminderFireAt']);
+        if (at <= now && enabledKeys.has(key)) continue;
+        const plan = wanted.get(key);
+        if (plan && !pending.has(key) && params?.['hitaReminderRevision'] === plan.revision) {
+          pending.set(key, at);
+        } else {
+          try { await reminderAgentManager.cancelReminder(row.reminderId); }
+          catch (e) {
+            if ((e as BusinessError).code !== 1700003) throw new Error('取消系统提醒失败：' + (e as BusinessError).code);
           }
+          liveTimes.delete(key);
         }
-      };
-      if (context.abilityInfo !== undefined) {
-        request.wantAgent = await wantAgent.getWantAgent({
-          wants: [{ bundleName: context.abilityInfo.bundleName, abilityName: context.abilityInfo.name,
-            parameters: { hitaReminderEventId: event.id, hitaReminderTimetableId: event.timetableId } }],
-          operationType: wantAgent.OperationType.START_ABILITY,
-          requestCode: id,
-          wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
-        });
       }
-      await notificationManager.publish(request);
-      return '';
-    } catch (e) {
-      ClassReminderScheduler.logError('publishAlert ' + title, e);
-      return ClassReminderScheduler.errorText(e);
+      if (due.length > 0 || window.some((p: PlannedReminder): boolean => !pending.has(p.key))) {
+        if (!(await notificationManager.isNotificationEnabled())) {
+          result.error = '系统通知已关闭，请在设置中开启';
+          return;
+        }
+        await notificationManager.addSlot(SLOT);
+      }
+      // Calendar agents require a future date. An event first seen inside its lead window is already due.
+      for (const plan of due) {
+        if (plan.event.from <= Date.now() || history.has(plan.key)) continue;
+        await ClassReminderScheduler.publishDue(context, plan, notificationIds);
+        history.set(plan.key, Date.now());
+      }
+      for (const plan of window) {
+        let fireAt = pending.get(plan.key);
+        if (fireAt === undefined) {
+          fireAt = Math.ceil(plan.dueAt / 1000) * 1000;
+          if (fireAt <= Date.now()) continue;
+          const request = ClassReminderScheduler.request(context, plan, fireAt, notificationIds);
+          await reminderAgentManager.publishReminder(request);
+          pending.set(plan.key, fireAt);
+          liveTimes.set(plan.key, fireAt);
+        }
+        if (result.scheduled === 0) result.nextFire = EasTimeTools.printTime(fireAt);
+        result.scheduled++;
+      }
+    } finally {
+      liveTimes.forEach((at: number, key: string): void => { history.set(key, at); });
+      const rows: AgentReservation[] = [];
+      history.forEach((fireAt: number, key: string): void => { rows.push({ key, fireAt }); });
+      if (JSON.stringify(rows) !== JSON.stringify(saved)) await store.saveReservations(rows);
     }
   }
 
-  private static nextFireText(event: EasEventItem, leadMinutes: number): string {
-    const remindAt: number = event.from - leadMinutes * 60 * 1000;
-    const when: Date = new Date(remindAt > Date.now() ? remindAt : Date.now());
-    const hour: number = when.getHours();
-    const minute: number = when.getMinutes();
-    const hh: string = hour < 10 ? '0' + hour.toString() : hour.toString();
-    const mm: string = minute < 10 ? '0' + minute.toString() : minute.toString();
-    return hh + ':' + mm;
+  private static content(event: EasEventItem, at: number): string {
+    const minutes = Math.max(1, Math.ceil((event.from - at) / 60000));
+    return minutes.toString() + (event.type === EasEventType.EXAM ? '分钟后考试 · ' : '分钟后上课 · ') +
+      EasTimeTools.printTime(event.from) + ' · ' + (event.place || '地点待定');
   }
 
-  private static async ensureSlot(): Promise<void> {
-    if (ClassReminderScheduler.slotReady) {
-      return;
-    }
-    try {
-      await notificationManager.addSlot(SLOT);
-    } catch (e) {
-      ClassReminderScheduler.logError('addSlot', e);
-    }
-    ClassReminderScheduler.slotReady = true;
+  private static notificationId(key: string, notificationIds: Set<number>): number {
+    let hash = 0;
+    for (let i = 0; i < key.length; i++) hash = (hash * 31 + key.charCodeAt(i)) | 0;
+    let id = 2000 + Math.abs(hash) % 1000000000;
+    while (notificationIds.has(id)) id++;
+    notificationIds.add(id);
+    return id;
   }
 
-  private static hashId(id: string): number {
-    let hash: number = 0;
-    for (let i: number = 0; i < id.length; i++) {
-      hash = (hash * 31 + id.charCodeAt(i)) | 0;
-    }
-    const positive: number = hash < 0 ? -hash : hash;
-    return (positive % 1000000000) + 2000;
+  private static async publishDue(context: common.UIAbilityContext, plan: PlannedReminder,
+    ids: Set<number>): Promise<void> {
+    const event = plan.event;
+    const id = ClassReminderScheduler.notificationId(plan.key, ids);
+    const target = await wantAgent.getWantAgent({
+      wants: [{ bundleName: context.abilityInfo.bundleName, abilityName: context.abilityInfo.name,
+        parameters: { hitaReminderEventId: event.id, hitaReminderTimetableId: event.timetableId } }],
+      operationType: wantAgent.OperationType.START_ABILITY, requestCode: id,
+      wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+    });
+    await notificationManager.publish({ id, notificationSlotType: SLOT, tapDismissed: true, isAlertOnce: true,
+      autoDeletedTime: event.from, wantAgent: target, content: {
+        notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+        normal: { title: plan.title, text: ClassReminderScheduler.content(event, Date.now()) }
+      } });
   }
 
-  private static errorText(e: Object): string {
-    try {
-      const err: BusinessError = e as BusinessError;
-      return String(err.code) + ' ' + err.message;
-    } catch (ignored) {
-      return String(e);
-    }
-  }
-
-  private static logError(where: string, e: Object): void {
-    hilog.error(DOMAIN, TAG, '%{public}s %{public}s', where, ClassReminderScheduler.errorText(e));
+  private static request(context: common.UIAbilityContext, plan: PlannedReminder,
+    fireAt: number, notificationIds: Set<number>): reminderAgentManager.ReminderRequestCalendar {
+    const event = plan.event;
+    const d = new Date(fireAt);
+    const content = ClassReminderScheduler.content(event, fireAt);
+    return {
+      reminderType: reminderAgentManager.ReminderType.REMINDER_TYPE_CALENDAR,
+      dateTime: { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate(),
+        hour: d.getHours(), minute: d.getMinutes(), second: d.getSeconds() },
+      groupId: GROUP, notificationId: ClassReminderScheduler.notificationId(plan.key, notificationIds), slotType: SLOT,
+      // Zero selects the system notification tone and respects the user's service-slot settings.
+      ringDuration: 0, snoozeTimes: 0, tapDismissed: true, autoDeletedTime: event.from,
+      title: plan.title, content: content, expiredContent: content,
+      actionButton: [{ title: '关闭', type: reminderAgentManager.ActionButtonType.ACTION_BUTTON_TYPE_CLOSE }],
+      wantAgent: { pkgName: context.abilityInfo.bundleName, abilityName: context.abilityInfo.name,
+        parameters: { hitaReminderEventId: event.id, hitaReminderTimetableId: event.timetableId,
+          hitaReminderKey: plan.key, hitaReminderFireAt: fireAt, hitaReminderRevision: plan.revision } }
+    };
   }
 }
