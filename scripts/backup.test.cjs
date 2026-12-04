@@ -288,8 +288,8 @@ test('More places backup between portals and notices; its medium sheet keeps a s
   assert.ok(more.indexOf("'常用入口'") < more.indexOf("'备份与恢复'"));
   assert.ok(more.indexOf("'备份与恢复'") < more.indexOf("'公告'"));
   assert.equal((home.match(/'备份与恢复'/g) || []).length, 1);
-  assert.match(home, /height: this\.backupSheetOpen \? SheetSize\.MEDIUM/);
-  assert.match(home, /detents: this\.backupSheetOpen \? \[SheetSize\.MEDIUM, SheetSize\.LARGE\]/);
+  assert.match(home, /height: this\.backupSheetOpen \|\| this\.timetableEntry !== undefined \? SheetSize\.MEDIUM/);
+  assert.match(home, /detents: this\.backupSheetOpen \|\| this\.timetableEntry !== undefined \? \[SheetSize\.MEDIUM, SheetSize\.LARGE\]/);
   assert.match(home, /if \(!this\.backupBusy\) sheetDismiss\.dismiss\(\)/);
   assert.match(home, /onDisappear:[\s\S]*this\.backupSheetOpen = false/);
   assert.match(home, /BackupPanel\(\{[\s\S]*presentedAsSheet: true/);

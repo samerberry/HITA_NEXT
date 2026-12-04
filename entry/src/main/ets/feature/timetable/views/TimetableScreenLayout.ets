@@ -27,7 +27,16 @@ export function observeTimetableFoldMode(redraw: () => void): (() => void) | und
   try {
     if (!display.isFoldable()) return undefined;
     display.on('foldDisplayModeChange', redraw);
-    return () => { display.off('foldDisplayModeChange', redraw); };
+    try {
+      // A hinge can change posture while the same inner panel remains active.
+      display.on('foldStatusChange', redraw);
+    } catch (_) {
+      return () => { display.off('foldDisplayModeChange', redraw); };
+    }
+    return () => {
+      display.off('foldDisplayModeChange', redraw);
+      display.off('foldStatusChange', redraw);
+    };
   } catch (_) {
     return undefined;
   }

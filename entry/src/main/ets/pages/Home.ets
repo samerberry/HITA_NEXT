@@ -36,7 +36,7 @@ import { DOCK_HOLD_DELAY_MS, DockNavigationGuard } from '../common/util/DockNavi
 import { display as screenDisplay } from '@kit.ArkUI';
 import { DOCK_ITEM_COUNT, DOCK_HANDEDNESS_DURATION, DOCK_RAIL_INSET, DOCK_RAIL_THICKNESS, DOCK_SIDE_MARGIN, DOCK_WIDTH,
   DOCK_NAV_WIDTH, DOCK_LEGACY_NAV_WIDTH, DOCK_NATIVE_PADDING, DOCK_ACTION_START, DOCK_ACTION_SIZE,
-  DOCK_GUTTER_ACTION_EDGE, DOCK_RAIL_EXIT, DOCK_RAIL_MASK_WIDTH, DOCK_RAIL_MIN_TABLET_WIDTH, dockRailMode, dockRailOnRight, dockWideFoldScreen, dockSideOffset,
+  DOCK_GUTTER_ACTION_EDGE, DOCK_RAIL_EXIT, DOCK_RAIL_MASK_WIDTH, DOCK_RAIL_MIN_TABLET_WIDTH, FoldRailPanel, dockRailMode, dockRailOnRight, dockWideFoldScreen, dockSideOffset,
   DOCK_ACTION_EXIT, dockPhoneNavShift } from '../common/util/DockHandedness';
 import { AssistantDockButton } from '../feature/assistant/AssistantDockButton';
 import { DockRail } from '../common/components/DockRail';
@@ -77,6 +77,7 @@ import { NextClassWidgetService } from '../feature/widget/NextClassWidgetService
 import { WidgetBackgroundPage } from '../feature/widget/WidgetBackgroundPage';
 import { ImportTimetablePanel } from '../feature/timetable/views/ImportTimetablePanel';
 import { ExamPage } from './ExamPage';
+import { EventEditorForm } from './AddEventPage';
 import { BackupPanel } from '../feature/backup/BackupPanel';
 import { LearningTasksPanel } from '../feature/learning/LearningTasksPanel';
 import { taskFlipOpacity, taskFlipProjection, taskFlipRelease, taskFlipTarget } from '../feature/learning/TodayTaskFlip';
@@ -140,6 +141,12 @@ const TIMETABLE_FLING_VELOCITY: number = 400;
 const TIMETABLE_FLING_MIN_OFFSET: number = 12;
 const TAB_SWIPE_MS: number = 300;
 const TIMETABLE_SLIDE_MS: number = 220;
+
+interface TimetableEntryDraft {
+  type: EasEventType;
+  timetableId: string;
+  week: number;
+}
 
 interface TodayTimeRailOptions {
   color: ResourceColor;
@@ -296,6 +303,7 @@ struct Home {
   @State sessionDemoVisible: boolean = false;
   @State sessionWebVisible: boolean = false;
   @State courseSheetOpen: boolean = false;
+  @State private timetableEntry: TimetableEntryDraft | undefined = undefined;
   @State courseColorEditing: boolean = false;
   @State courseColorPreview: number = 0;
   @State selectedCourse: EasEventItem | undefined = undefined;
@@ -390,7 +398,7 @@ struct Home {
   /** 智感握姿：-1 左手、0 居中、1 右手。 */
   @State dockSide: number = 0;
   @State dockHandednessActive: boolean = false;
-  /** Edge the tri-fold rail is drawn on, and its slide while it changes edge through the offscreen. */
+  /** Only compact wide-fold rails can switch edges. */
   @State railRight: boolean = false;
   @State railShift: number = 0;
   private railGeneration: number = 0;
@@ -403,8 +411,7 @@ struct Home {
   private phoneDockWasActive: boolean = false;
   @State homeWidth: number = 0;
   @State homeHeight: number = 0;
-  /** Fully opened tri-fold or opened wide fold: the landscape rail follows the grip. */
-  private foldRailDevice: boolean = false;
+  @State private foldRailPanel: FoldRailPanel = FoldRailPanel.None;
   private dockHandObserver: HoldingHandObserver = new HoldingHandObserver();
   private moreScroller: Scroller = new Scroller();
   private timetableScroller: Scroller = new Scroller();
@@ -412,7 +419,10 @@ struct Home {
 
   async aboutToAppear(): Promise<void> {
     this.pageVisible = true;
-    this.stopObservingTimetableFold = observeTimetableFoldMode(() => this.drawTimetableNow());
+    this.stopObservingTimetableFold = observeTimetableFoldMode(() => {
+      this.syncDockLayout();
+      this.drawTimetableNow();
+    });
     ScheduleChangeSignal.subscribe(this.todayLearningSignalKey, () => {
       if (this.pageVisible) void this.refreshTodayLearningTasks();
     });
@@ -463,7 +473,7 @@ struct Home {
 
   async onPageShow(): Promise<void> {
     this.pageVisible = true;
-    this.startDockHandedness();
+    this.syncDockLayout();
     this.courseDeleteEffects.resume();
     this.updateHomeKeyboardAvoidMode();
     this.startClock();
@@ -1374,16 +1384,19 @@ struct Home {
 
   private railMode(): boolean {
     return dockRailMode(this.homeWidth, this.homeHeight - this.statusBarInset - this.navBarInset,
-      deviceInfo.deviceType === 'tablet', this.foldRailDevice);
+      deviceInfo.deviceType === 'tablet', this.foldRailPanel !== FoldRailPanel.None);
   }
 
-  /** Tablet rails stay on the left; only a fully opened tri-fold follows the grip. */
+  private fixedRightRail(): boolean {
+    return this.foldRailPanel === FoldRailPanel.LargeInner && this.railMode();
+  }
+
   private railFollowsHand(): boolean {
-    return this.railMode() && this.foldRailDevice;
+    return this.foldRailPanel === FoldRailPanel.CompactWide && this.railMode();
   }
 
   private railOnRight(): boolean {
-    return this.railFollowsHand() && this.railRight;
+    return this.fixedRightRail() || (this.railFollowsHand() && this.railRight);
   }
 
   /** Equal gutter on both edges in rail mode, so content stays put when the rail switches sides. */
@@ -1396,7 +1409,7 @@ struct Home {
    * controls sit in the side gutters instead of over the timetable.
    */
   private floatingActionsInGutter(): boolean {
-    if (!this.railFollowsHand()) return false;
+    if (this.foldRailPanel === FoldRailPanel.None || !this.railMode()) return false;
     const content: number = this.homeHeight - this.statusBarInset - this.navBarInset;
     const belowRail: number = (content - DOCK_WIDTH) / 2;
     // Both controls stacked (20 vp lift + 48 vp button + gap) must clear the rail with 8 vp to spare.
@@ -1408,29 +1421,34 @@ struct Home {
     return this.railMode() ? Math.max(0, this.homeWidth - this.railGutter() * 2) : '100%';
   }
 
-  private static readFoldRailDevice(): boolean {
+  private static readFoldRailPanel(): FoldRailPanel {
     try {
-      if (!screenDisplay.isFoldable()) return false;
+      if (!screenDisplay.isFoldable()) return FoldRailPanel.None;
       const status: screenDisplay.FoldStatus = screenDisplay.getFoldStatus();
-      if (status === screenDisplay.FoldStatus.FOLD_STATUS_EXPANDED_WITH_SECOND_EXPANDED) return true;
+      if (status === screenDisplay.FoldStatus.FOLD_STATUS_EXPANDED_WITH_SECOND_EXPANDED) return FoldRailPanel.LargeInner;
       if (status !== screenDisplay.FoldStatus.FOLD_STATUS_EXPANDED ||
         screenDisplay.getFoldDisplayMode() !== screenDisplay.FoldDisplayMode.FOLD_DISPLAY_MODE_FULL) {
-        return false;
+        return FoldRailPanel.None;
       }
       const screen: screenDisplay.Display = screenDisplay.getDefaultDisplaySync();
-      return dockWideFoldScreen(screen.width, screen.height);
+      if (!dockWideFoldScreen(screen.width, screen.height)) return FoldRailPanel.None;
+      const shortEdgeVp = Math.min(screen.width, screen.height) / screen.densityPixels;
+      return shortEdgeVp >= DOCK_RAIL_MIN_TABLET_WIDTH ? FoldRailPanel.LargeInner : FoldRailPanel.CompactWide;
     } catch (_) {
-      return false;
+      return FoldRailPanel.None;
     }
   }
 
   private onHomeArea(area: Area): void {
-    this.foldRailDevice = Home.readFoldRailDevice();
     this.homeWidth = Number(area.width);
     this.homeHeight = Number(area.height);
-    // Entering the tri-fold rail takes the current grip side without a slide.
+    this.syncDockLayout();
+  }
+
+  private syncDockLayout(): void {
+    this.foldRailPanel = Home.readFoldRailPanel();
     const following: boolean = this.railFollowsHand();
-    if (following && !this.railWasFollowing) {
+    if (following !== this.railWasFollowing) {
       this.railGeneration++;
       this.railRight = dockRailOnRight(this.dockSide);
       this.railShift = 0;
@@ -1611,25 +1629,19 @@ struct Home {
 
   private returningFromCourseEditor: boolean = false;
 
-  private openAddCourse(): void {
+  private openTimetableEntry(type: EasEventType): void {
     if (!this.canOpenSheet()) return;
     if (this.currentTimetable === undefined) {
-      this.getUIContext().getPromptAction().showToast({ message: '请先新建或导入课表，再添加课程' });
+      this.getUIContext().getPromptAction().showToast({ message: '请先新建或导入课表' });
       return;
     }
-    this.returningFromCourseEditor = true;
-    this.getUIContext().getRouter().pushUrl({
-      url: 'pages/AddEventPage',
-      params: { type: 'CLASS', timetableId: this.currentTimetable.id, week: this.timetableWeek.toString() }
-    }).catch(() => {
-      this.returningFromCourseEditor = false;
-      this.getUIContext().getPromptAction().showToast({ message: '无法打开添加课程，请重试' });
-    });
+    this.timetableEntry = { type, timetableId: this.currentTimetable.id, week: this.timetableWeek };
+    this.activeSheetVisible = true;
   }
 
   private canOpenSheet(): boolean {
     return !this.skippingCourse && this.pageVisible && !this.tabTransitionRunning && !this.activeSheetVisible &&
-      !this.sessionSheetOpen && !this.courseSheetOpen &&
+      !this.sessionSheetOpen && !this.courseSheetOpen && this.timetableEntry === undefined &&
       !this.calendarExportSheetOpen && !this.timetableDisplayOpen && !this.widgetBackgroundSheetOpen &&
       !this.importTimetableSheetOpen && !this.academicPanelOpen && !this.backupSheetOpen;
   }
@@ -2458,8 +2470,7 @@ struct Home {
 
   /** One grip offset keeps the separated navigation, assistant and light together. */
   private startDockHandedness(): void {
-    const needed: boolean = this.railMode() ? this.foldRailDevice : true;
-    if (!needed) {
+    if (this.homeWidth <= 0 || (this.railMode() && !this.railFollowsHand())) {
       this.dockHandObserver.stop();
       this.dockHandednessActive = false;
       this.dockSide = 0;
@@ -2536,7 +2547,7 @@ struct Home {
   private phoneDock(): boolean {
     // API 23 keeps the blended FrostedDock, whose four items share one inverted layer.
     return deviceInfo.apiAvailable('26.0.0') && deviceInfo.deviceType === 'phone' && !this.railMode() &&
-      !this.foldRailDevice && this.homeWidth > 0 && this.homeWidth < DOCK_RAIL_MIN_TABLET_WIDTH;
+      this.foldRailPanel === FoldRailPanel.None && this.homeWidth > 0 && this.homeWidth < DOCK_RAIL_MIN_TABLET_WIDTH;
   }
 
   /** Re-anchor the phone assistant without a slide when the layout or width changes. */
@@ -2778,16 +2789,17 @@ struct Home {
       this.selectedNav = index;
     })
     .bindSheet($$this.activeSheetVisible, this.activeSheet(), CompatibleSheetMaterial.options({
-      height: this.backupSheetOpen ? SheetSize.MEDIUM :
+      height: this.backupSheetOpen || this.timetableEntry !== undefined ? SheetSize.MEDIUM :
         this.widgetBackgroundSheetOpen || this.importTimetableSheetOpen || this.academicPanelOpen || this.sessionWebVisible ? SheetSize.LARGE :
         SheetSize.FIT_CONTENT,
-      // The first detent is the initial selection, so start expanded and allow collapsing to medium.
-      detents: this.backupSheetOpen ? [SheetSize.MEDIUM, SheetSize.LARGE] :
+      // The first detent sets the opening height.
+      detents: this.backupSheetOpen || this.timetableEntry !== undefined ? [SheetSize.MEDIUM, SheetSize.LARGE] :
         this.widgetBackgroundSheetOpen || this.importTimetableSheetOpen || this.academicPanelOpen || this.sessionWebVisible ?
         [SheetSize.LARGE, SheetSize.MEDIUM] : undefined,
-      scrollSizeMode: this.backupSheetOpen || this.widgetBackgroundSheetOpen || this.importTimetableSheetOpen || this.academicPanelOpen || this.sessionWebVisible ?
+      scrollSizeMode: this.timetableEntry !== undefined || this.backupSheetOpen || this.widgetBackgroundSheetOpen || this.importTimetableSheetOpen || this.academicPanelOpen || this.sessionWebVisible ?
         ScrollSizeMode.CONTINUOUS : undefined,
-      keyboardAvoidMode: this.sessionSheetOpen ? (this.sessionWebVisible ?
+      keyboardAvoidMode: this.timetableEntry !== undefined ? SheetKeyboardAvoidMode.TRANSLATE_AND_SCROLL :
+        this.sessionSheetOpen ? (this.sessionWebVisible ?
         SheetKeyboardAvoidMode.TRANSLATE_AND_SCROLL : SheetKeyboardAvoidMode.NONE) : undefined,
       dragBar: true,
       // Every sheet owns its header control; the system close bubble overlaps
@@ -2818,6 +2830,7 @@ struct Home {
         // Keep content and height stable until the dismissal animation finishes.
         this.activeSheetVisible = false;
         this.sessionSheetOpen = false;
+        this.timetableEntry = undefined;
         this.updateHomeKeyboardAvoidMode();
         this.sessionSheetLoading = false;
         this.localDataLoginTaps = 0;
@@ -2847,7 +2860,7 @@ struct Home {
           void this.refreshSummaries(true);
         }
       }
-    }, this.sessionSheetOpen || this.courseSheetOpen || this.timetableDisplayOpen ||
+    }, this.timetableEntry !== undefined || this.sessionSheetOpen || this.courseSheetOpen || this.timetableDisplayOpen ||
       this.calendarExportSheetOpen || this.widgetBackgroundSheetOpen || this.importTimetableSheetOpen ||
       this.academicPanelOpen || this.backupSheetOpen,
     !this.timetableDisplayOpen));
@@ -3046,8 +3059,20 @@ struct Home {
   @Builder
   activeSheet() {
     SheetContent({ fillHeight: this.widgetBackgroundSheetOpen || this.importTimetableSheetOpen ||
-      this.academicPanelOpen || this.backupSheetOpen || this.sessionWebVisible }) {
-      if (this.widgetBackgroundSheetOpen) {
+      this.academicPanelOpen || this.backupSheetOpen || this.sessionWebVisible || this.timetableEntry !== undefined }) {
+      if (this.timetableEntry !== undefined) {
+        EventEditorForm({
+          sheetMode: true,
+          initialType: this.timetableEntry.type,
+          targetTimetableId: this.timetableEntry.timetableId,
+          targetWeek: this.timetableEntry.week,
+          onCancel: () => this.closeActiveSheet(),
+          onSaved: () => {
+            this.closeActiveSheet();
+            void this.refreshSummaries(true);
+          }
+        }).width('100%').height('100%');
+      } else if (this.widgetBackgroundSheetOpen) {
         WidgetBackgroundPage({
           onBackgroundChanged: (enabled: boolean) => {
             this.widgetBackgroundSet = enabled;
@@ -3975,8 +4000,15 @@ struct Home {
             .attributeModifier(new CompatibleMaterialModifier(COLOR_NAV_ACTIVE))
             .flexShrink(0)
             .margin({ left: 8 })
-            .accessibilityText('添加课程')
-            .onClick(() => this.openAddCourse())
+            .accessibilityText('添加课程或考试')
+            .bindMenu([
+              { value: '添加课程', action: () => this.openTimetableEntry(EasEventType.CLASS) },
+              { value: '添加考试', action: () => this.openTimetableEntry(EasEventType.EXAM) }
+            ], {
+              placement: Placement.BottomRight,
+              transition: TransitionEffect.scale({ x: 0.2, y: 0.2,
+                centerX: '88%', centerY: 0 }).combine(TransitionEffect.OPACITY).animation({ duration: 180, curve: Curve.EaseOut })
+            })
 
             Button({ type: ButtonType.Circle }) {
               SymbolGlyph($r('sys.symbol.slider_horizontal_2'))
@@ -4039,6 +4071,7 @@ struct Home {
 
       TimetableFloatingActions({
         active: this.pageVisible && this.currentTab === TAB_TIMETABLE,
+        followGrip: !this.fixedRightRail(),
         eveningVisible: this.currentTimetable !== undefined && this.showEveningCourseHint,
         returnVisible: this.showReturnToCurrentWeek(),
         returnEnabled: !this.timetableAnimating,

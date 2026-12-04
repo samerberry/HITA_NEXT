@@ -44,11 +44,12 @@ export function dockRailMode(width: number, height: number, tablet: boolean, fol
   return foldRail || (tablet && width >= DOCK_RAIL_MIN_TABLET_WIDTH);
 }
 
-/** The rail has no centred position: it starts on the left and follows the hand. */
 /** Same depth as the bottom bar's 92 vp mask, measured from the rail's edge. */
 export const DOCK_RAIL_MASK_WIDTH: number = 92;
 /** An opened wide fold has a landscape inner screen; book-style folds open close to square. */
 export const DOCK_WIDE_FOLD_RATIO: number = 1.4;
+
+export enum FoldRailPanel { None, CompactWide, LargeInner }
 
 export function dockWideFoldScreen(width: number, height: number): boolean {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return false;

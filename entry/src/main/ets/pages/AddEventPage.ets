@@ -51,6 +51,7 @@ export struct EventEditorForm {
   @Prop eventId: string = '';
   @Prop targetTimetableId: string = '';
   @Prop initialType: string = '';
+  @Prop targetWeek: number = 0;
   @Prop sheetMode: boolean = false;
   @StorageProp('hita_nav_bar_vp') navBarInset: number = NAV_BAR_INSET_FALLBACK;
   onCancel: () => void = () => {};
@@ -143,9 +144,10 @@ export struct EventEditorForm {
   }
 
   private async loadEvent(): Promise<void> {
-    const params: Object | undefined = this.getUIContext().getRouter().getParams();
+    const params: Object | undefined = this.sheetMode ? undefined : this.getUIContext().getRouter().getParams();
     let id: string = this.eventId;
     this.timetableId = this.targetTimetableId;
+    this.initialWeek = this.targetWeek;
     let routeType: string = this.initialType;
     let offsetRaw: string = '';
     if (!this.sheetMode && params !== undefined && params !== null) {
@@ -593,7 +595,7 @@ export struct EventEditorForm {
   private pickEndTime(): void { this.pickTime(false); }
 
   private courseMaterialsEnabled(): boolean {
-    return this.typeIdx === 1 && CompatibleSheetMaterial.isEnabled();
+    return (this.typeIdx === 1 || (this.sheetMode && this.typeIdx === 2)) && CompatibleSheetMaterial.isEnabled();
   }
 
   private editorBackground(): ResourceColor {
@@ -1241,7 +1243,7 @@ export struct EventEditorForm {
       }
     }
     .width('100%').padding(HitaDesign.inset).borderRadius(HitaDesign.cardRadius)
-    .backgroundColor($r('app.color.hita_surface'))
+    .backgroundColor(this.courseCardColor())
   }
 
   @Builder

@@ -348,6 +348,29 @@ test('unknown grip cancels a pending relocation and teardown removes only its ow
   assert.deepEqual(h.sides, [true]);
 });
 
+test('entering the fixed right rail brings visible timetable controls back from the left and stops listening', () => {
+  const ui = read('feature/timetable/views/TimetableFloatingActions.ets');
+  const sync = ui.slice(ui.indexOf('  private sync()'), ui.indexOf('  private touch('));
+  const View = new Function(compile('class View {' + sync + '}') + ';return View;')();
+  const view = new View();
+  const h = motionHarness();
+  let notify;
+  Object.assign(view, { alive: true, active: true, followGrip: true, eveningVisible: true, returnVisible: true,
+    interactionBlocked: false, movement: h.movement,
+    observer: { start(callback) { notify = callback; }, stop() { notify = undefined; } } });
+  view.sync(); h.finish();
+  notify(true); h.finish(); h.finish();
+  assert.equal(h.renders.at(-1).side, -1);
+  view.followGrip = false;
+  view.sync(); h.finish(); h.finish();
+  assert.equal(notify, undefined);
+  assert.equal(h.renders.at(-1).side, 1);
+  assert.equal(h.renders.at(-1).returnMounted, true);
+  view.followGrip = true;
+  view.sync();
+  assert.equal(typeof notify, 'function');
+});
+
 test('UI wiring retains hidden controls, bounds both hit targets, and observes only visible page actions', () => {
   const ui = read('feature/timetable/views/TimetableFloatingActions.ets');
   const home = read('pages/Home.ets');
@@ -364,6 +387,7 @@ test('UI wiring retains hidden controls, bounds both hit targets, and observes o
   assert.ok(ui.includes('eveningMounted ? Visibility.Visible : Visibility.Hidden'));
   assert.ok(ui.includes('returnMounted ? Visibility.Visible : Visibility.Hidden'));
   assert.match(home, /active: this.pageVisible && this.currentTab === TAB_TIMETABLE/);
+  assert.match(home, /followGrip: !this\.fixedRightRail\(\)/);
   assert.ok(home.includes('interactionBlocked: this.tabTransitionRunning || this.timetableAnimating || this.activeSheetVisible'));
   assert.ok(home.includes('.onDidScroll(() => {'));
   assert.ok(home.includes('this.updateEveningCourseHint();'));

@@ -114,7 +114,8 @@ function harness() {
       if (name === '@kit.BasicServicesKit') return { deviceInfo: { apiAvailable: () => state.api >= 26 } };
       if (name === '@kit.NotificationKit') return { notificationManager: {
         isNotificationEnabled: async () => state.notifications,
-        SlotType: { SOCIAL_COMMUNICATION: 1, CONTENT_INFORMATION: 2 }, ContentType: { NOTIFICATION_CONTENT_BASIC_TEXT: 0 },
+        SlotType: { SOCIAL_COMMUNICATION: 1, SERVICE_INFORMATION: 2, CONTENT_INFORMATION: 3 },
+        ContentType: { NOTIFICATION_CONTENT_BASIC_TEXT: 0 },
         addSlot: async () => {}, publish: async request => published.push(request)
       } };
       if (name === '@kit.CalendarKit') return { calendarManager: api };

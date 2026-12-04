@@ -139,9 +139,9 @@ test('Home retains one sheet lifecycle for authentication, timetable and calenda
   const bindings = [...home.matchAll(/\.bindSheet\(\$\$this\.(\w+),/g)].map(match => match[1]);
   assert.deepEqual(bindings, ['activeSheetVisible', 'linkedTaskSheetVisible']);
   assert.match(home, /\.bindSheet\(\$\$this.activeSheetVisible, this.activeSheet\(\), CompatibleSheetMaterial.options\(\{/);
-  assert.match(home, /\}, this.sessionSheetOpen \|\| this.courseSheetOpen \|\| this.timetableDisplayOpen \|\|\s*this.calendarExportSheetOpen \|\| this.widgetBackgroundSheetOpen \|\| this.importTimetableSheetOpen \|\|\s*this.academicPanelOpen \|\| this.backupSheetOpen,\s*!this.timetableDisplayOpen\)\)/);
+  assert.match(home, /\}, this.timetableEntry !== undefined \|\| this.sessionSheetOpen \|\| this.courseSheetOpen \|\| this.timetableDisplayOpen \|\|\s*this.calendarExportSheetOpen \|\| this.widgetBackgroundSheetOpen \|\| this.importTimetableSheetOpen \|\|\s*this.academicPanelOpen \|\| this.backupSheetOpen,\s*!this.timetableDisplayOpen\)\)/);
   assert.match(home, /showClose: false/);
-  assert.match(home, /height: this.backupSheetOpen \? SheetSize.MEDIUM :\s*this.widgetBackgroundSheetOpen \|\| this.importTimetableSheetOpen \|\| this.academicPanelOpen \|\| this.sessionWebVisible \? SheetSize.LARGE :\s*SheetSize.FIT_CONTENT/);
+  assert.match(home, /height: this.backupSheetOpen \|\| this.timetableEntry !== undefined \? SheetSize.MEDIUM :\s*this.widgetBackgroundSheetOpen \|\| this.importTimetableSheetOpen \|\| this.academicPanelOpen \|\| this.sessionWebVisible \? SheetSize.LARGE :\s*SheetSize.FIT_CONTENT/);
   assert.match(home, /onWillDisappear: \(\) => \{\s*this.closeActiveSheet\(\)/);
   const detail = read('ets/pages/TimetableDetailPage.ets');
   assert.match(detail, /\.bindSheet\(\$\$this\.sheetVisible, this\.eventSheetContent\(\), CompatibleSheetMaterial.options\(\{/);

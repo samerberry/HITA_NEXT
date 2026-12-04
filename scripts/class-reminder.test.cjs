@@ -50,6 +50,8 @@ test('system receives one local calendar date per course block or exam, with cop
   assert.equal(exam.title, '期末考试'); assert.equal(exam.content, '45分钟后考试 · 14:23 · 格物楼202');
   assert.equal(course.content, '20分钟后上课 · 08:00 · A101');
   for (const [request, id] of [[course, 'c'], [exam, 'exam']]) {
+    assert.equal(request.slotType, 2, 'service reminders support banners and notification sound');
+    assert.equal(request.ringDuration, 0, 'use the system notification tone');
     assert.equal(request.wantAgent.pkgName, ctx.abilityInfo.bundleName);
     assert.equal(request.wantAgent.abilityName, 'EntryAbility');
     assert.equal(request.wantAgent.parameters.hitaReminderEventId, id);
@@ -58,6 +60,28 @@ test('system receives one local calendar date per course block or exam, with cop
   }
   assert.notEqual(course.notificationId, exam.notificationId);
   assert.equal(h.published.length, 0, 'no parallel in-process notifications');
+});
+
+test('an upgrade replaces future quiet reservations once and leaves fired notifications alone', async t => {
+  const h = await setup(t);
+  await h.store.saveEnabled(true); await h.store.saveExamEnabled(true);
+  h.state.events = [h.event('course', 20), h.event('exam', 240, { type: 'EXAM' })];
+  await h.sync();
+  const [courseId, examId] = h.agentRows.keys();
+  for (const request of h.reqs()) {
+    request.slotType = 3;
+    const params = request.wantAgent.parameters;
+    params.hitaReminderRevision = JSON.stringify(JSON.parse(params.hitaReminderRevision).slice(0, 4));
+  }
+  h.clock.mock.mockImplementation(() => h.start + 6 * minute);
+  await h.sync();
+  assert.deepEqual(h.agentCalls.slice(2).map(call => call[0]), ['cancel', 'publish']);
+  assert.equal(h.agentRows.get(courseId).slotType, 3);
+  assert.equal(h.agentRows.has(examId), false);
+  assert.equal(h.reqs()[1].slotType, 2);
+  await h.sync();
+  assert.equal(h.agentCalls.length, 4);
+  assert.equal(h.published.length, 0);
 });
 
 test('edits, switches, deletion and a calendar handoff change only affected system IDs', async t => {
@@ -102,6 +126,7 @@ test('past lead window fires once; dismissed and upgraded alerts do not reappear
   const from = h.state.events[0].from;
   h.prefs.get('hitanext_store').set('class_reminder_notified', 'CLASS:old:' + from + '|older:' + from);
   await h.sync(); assert.equal(h.agentRows.size, 0); assert.equal(h.published.length, 1);
+  assert.equal(h.published[0].notificationSlotType, 2);
   assert.match(h.published[0].content.normal.text, /5分钟后上课/);
   assert.equal(h.published[0].wantAgent.wants[0].parameters.hitaReminderEventId, 'new');
   await h.store.saveLeadMinutes(42); await h.sync(); assert.equal(h.published.length, 1);

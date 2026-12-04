@@ -13,7 +13,7 @@ import { TimetableResolver } from './TimetableResolver';
 import { TimetableSelectionStore } from './TimetableSelectionStore';
 
 const GROUP: string = 'hita.timetable';
-const SLOT: notificationManager.SlotType = notificationManager.SlotType.CONTENT_INFORMATION;
+const SLOT: notificationManager.SlotType = notificationManager.SlotType.SERVICE_INFORMATION;
 
 interface PlannedReminder {
   event: EasEventItem;
@@ -92,7 +92,8 @@ export class ClassReminderScheduler {
       const dueAt = event.from - minutes * 60000;
       const title = event.name && event.name !== 'NULL' ? event.name : (exam ? '考试提醒' : '课程提醒');
       plans.push({ event, key, dueAt, title,
-        revision: JSON.stringify([dueAt.toString(), title, event.place, EasTimeTools.printTime(event.from)]) });
+        // Replace future reservations from older builds which used the quiet content slot.
+        revision: JSON.stringify([dueAt.toString(), title, event.place, EasTimeTools.printTime(event.from), SLOT.toString()]) });
     }
     return plans.sort((a: PlannedReminder, b: PlannedReminder): number => a.dueAt - b.dueAt || a.event.from - b.event.from);
   }
@@ -231,6 +232,7 @@ export class ClassReminderScheduler {
       dateTime: { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate(),
         hour: d.getHours(), minute: d.getMinutes(), second: d.getSeconds() },
       groupId: GROUP, notificationId: ClassReminderScheduler.notificationId(plan.key, notificationIds), slotType: SLOT,
+      // Zero selects the system notification tone and respects the user's service-slot settings.
       ringDuration: 0, snoozeTimes: 0, tapDismissed: true, autoDeletedTime: event.from,
       title: plan.title, content: content, expiredContent: content,
       actionButton: [{ title: '关闭', type: reminderAgentManager.ActionButtonType.ACTION_BUTTON_TYPE_CLOSE }],

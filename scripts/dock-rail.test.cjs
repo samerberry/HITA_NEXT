@@ -36,7 +36,7 @@ test('rail mode: landscape tablets and fully unfolded tri-folds only, never phon
   assert.equal(dockRailMode(NaN, 900, true, true), false);
 });
 
-test('the rail starts on the left and moves only for a right-hand grip', () => {
+test('a grip-following compact rail starts on the left and moves for a right-hand grip', () => {
   assert.equal(geometry.dockRailOnRight(0), false);
   assert.equal(geometry.dockRailOnRight(-1), false);
   assert.equal(geometry.dockRailOnRight(1), true);
@@ -106,10 +106,7 @@ test('wiring: the rail replaces the bottom dock and every surface keeps clear of
   assert.match(home, /return this\.railMode\(\) \? this\.navBarInset : 64 \+ this\.navBarInset;/);
   assert.match(home, /FOLD_STATUS_EXPANDED_WITH_SECOND_EXPANDED/);
   assert.match(home, /deviceInfo\.deviceType === 'tablet'/);
-  // Tablets pin the rail left; only a fully opened tri-fold follows the grip.
-  assert.ok(home.includes('private railFollowsHand(): boolean {\n    return this.railMode() && this.foldRailDevice;'));
-  assert.ok(home.includes('return this.railFollowsHand() && this.railRight;'));
-  // Switching edges leaves through the current edge, swaps offscreen, then springs in like the floating controls.
+  // Compact wide panels retain their old handoff animation.
   assert.equal(geometry.DOCK_RAIL_EXIT, 16 + 56 + 16);
   const move = home.slice(home.indexOf('  private moveRailTo('), home.indexOf('  private dockOffset()'));
   assert.match(move, /curve: curves\.customCurve\(floatingActionExitProgress\),\s*onFinish: \(\) => \{\s*if \(generation !== this\.railGeneration\) return;\s*this\.railRight = right;\s*this\.railShift = right \? DOCK_RAIL_EXIT : -DOCK_RAIL_EXIT;\s*this\.springRailIn\(\);/);
@@ -118,7 +115,6 @@ test('wiring: the rail replaces the bottom dock and every surface keeps clear of
   assert.match(home, /if \(this\.railFollowsHand\(\)\) \{\s*this\.dockSide = side;\s*this\.moveRailTo\(side > 0\);\s*return;/);
   assert.ok(home.includes('.translate({ x: this.railShift, y: 0 })'));
   assert.ok(home.includes('x: this.railOnRight() ? this.homeWidth'));
-  assert.ok(home.includes('const needed: boolean = this.railMode() ? this.foldRailDevice : true;'));
   // Gutters are symmetric and side-independent, so content never shifts with the rail.
   assert.ok(home.includes('private railGutter(): number {\n    return this.railMode() ? DOCK_RAIL_INSET : 0;'));
   assert.ok(!home.includes('railInset('));
@@ -170,18 +166,33 @@ test('fold rails: fully opened tri-folds and opened wide folds, not book-style d
   assert.equal(geometry.dockWideFoldScreen(0, 0), false);
   assert.equal(geometry.dockWideFoldScreen(NaN, 1000), false);
   const home = read('pages/Home.ets');
-  const read_ = home.slice(home.indexOf('  private static readFoldRailDevice()'), home.indexOf('  private onHomeArea('));
-  assert.ok(read_.includes('FOLD_STATUS_EXPANDED_WITH_SECOND_EXPANDED) return true;'));
-  assert.ok(read_.includes('screenDisplay.FoldStatus.FOLD_STATUS_EXPANDED'));
-  assert.ok(read_.includes('FoldDisplayMode.FOLD_DISPLAY_MODE_FULL'));
-  assert.ok(read_.includes('return dockWideFoldScreen(screen.width, screen.height);'));
-  assert.ok(home.includes('this.foldRailDevice = Home.readFoldRailDevice();'));
+  const readPanel = home.slice(home.indexOf('  private static readFoldRailPanel()'), home.indexOf('  private onHomeArea('));
+  const display = { FoldStatus: { FOLD_STATUS_EXPANDED: 1, FOLD_STATUS_EXPANDED_WITH_SECOND_EXPANDED: 5 },
+    FoldDisplayMode: { FOLD_DISPLAY_MODE_FULL: 1 }, isFoldable: () => true };
+  const compiled = ts.transpileModule('class Home {' + readPanel + '}', {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 }
+  }).outputText;
+  const Page = new Function('screenDisplay', ...Object.keys(geometry), compiled + ';return Home;')(
+    display, ...Object.values(geometry));
+  const { None, LargeInner, CompactWide } = geometry.FoldRailPanel;
+  for (const [status, mode, short, long, density, expected] of [
+    [5, 5, 2232, 3184, 3, LargeInner], [1, 1, 1828, 2584, 2.75, LargeInner],
+    [1, 1, 1320, 2120, 3, CompactWide], [1, 1, 2048, 2232, 2.875, None],
+    [2, 2, 1264, 1848, 2.75, None], [3, 1, 1828, 2584, 2.75, None]
+  ]) {
+    display.getFoldStatus = () => status;
+    display.getFoldDisplayMode = () => mode;
+    for (const [width, height] of [[short, long], [long, short]]) {
+      display.getDefaultDisplaySync = () => ({ width, height, densityPixels: density });
+      assert.equal(Page.readFoldRailPanel(), expected);
+    }
+  }
 });
 
 test('landscape tri-fold rails move the evening / return buttons into the side gutter', () => {
   assert.equal(geometry.DOCK_GUTTER_ACTION_EDGE, 16 + 28 - 24);
   const home = read('pages/Home.ets');
-  assert.ok(home.includes('if (!this.railFollowsHand()) return false;'));
+  assert.ok(home.includes('if (this.foldRailPanel === FoldRailPanel.None || !this.railMode()) return false;'));
   assert.ok(home.includes('return belowRail >= 20 + 48 + FLOATING_ACTION_GAP + 8;'));
   assert.ok(home.includes('leftInset: this.floatingActionsInGutter() ? 0 : this.railGutter(),'));
   assert.ok(home.includes('edgeMargin: this.floatingActionsInGutter() ? DOCK_GUTTER_ACTION_EDGE : 18,'));

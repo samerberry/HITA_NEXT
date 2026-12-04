@@ -20,6 +20,7 @@ class FloatingActionFrameCallback extends FrameCallback {
 @Component
 export struct TimetableFloatingActions {
   @Prop @Watch('sync') active: boolean = false;
+  @Prop @Watch('sync') followGrip: boolean = true;
   @Prop @Watch('sync') eveningVisible: boolean = false;
   @Prop @Watch('sync') returnVisible: boolean = false;
   @Prop @Watch('sync') interactionBlocked: boolean = false;
@@ -77,10 +78,11 @@ export struct TimetableFloatingActions {
   private sync(): void {
     if (!this.alive) return;
     this.movement.update(this.active, this.eveningVisible, this.returnVisible, this.interactionBlocked);
-    if (this.active && (this.eveningVisible || this.returnVisible)) {
+    if (this.followGrip && this.active && (this.eveningVisible || this.returnVisible)) {
       this.observer.start((left: boolean) => this.movement.setSide(left));
     } else {
       this.observer.stop();
+      if (!this.followGrip) this.movement.setSide(false);
     }
   }
 
