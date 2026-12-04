@@ -1,6 +1,7 @@
 {
   "src": [
     "pages/Home",
+    "pages/CourseLivePreviewPage",
     "pages/CampusSkillConfirmPage",
     "pages/StudyOperationConfirmPage",
     "pages/NewsPage",

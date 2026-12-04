@@ -322,6 +322,7 @@ struct Home {
   @State reminderMaterialHeight: number = 231;
   @State widgetMaterialHeight: number = 122;
   @State reminderLeadMinutes: number = 15;
+  @StorageLink('hita_timetable_reminder_error') reminderSyncError: string = '';
   @State timetableEvents: EasEventItem[] = [];
   @State timetableWeek: number = 1;
   // Week paging follows the Android timetable: drag the page with the finger,
@@ -796,10 +797,6 @@ struct Home {
     this.drawTimetableNow();
     NextClassWidgetService.scheduleRefresh();
     this.calendarSyncEnabled = display !== undefined && await CalendarSyncStore.getInstance().enabled(display.id);
-    if (this.classReminderEnabled || this.examReminderEnabled) {
-      const host: common.UIAbilityContext = ctx as common.UIAbilityContext;
-      await ClassReminderScheduler.sync(host, allEvents);
-    }
   }
 
   private classReminderSubtitle(): string {
@@ -862,8 +859,8 @@ struct Home {
       await ClassReminderStore.getInstance().saveExamLeadMinutes(minutes);
       this.examReminderLeadMinutes = minutes;
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      await ClassReminderScheduler.sync(ctx, this.timetableEvents);
-      this.getUIContext().getPromptAction().showToast({ message: '已更新考试提醒时间' });
+      const result = await ClassReminderScheduler.sync(ctx);
+      this.getUIContext().getPromptAction().showToast({ message: result.error || '已更新考试提醒时间' });
     } catch (_) { this.getUIContext().getPromptAction().showToast({ message: '提醒时间保存失败，请重试' }); }
     finally { this.reminderBusy = false; }
   }
@@ -878,7 +875,8 @@ struct Home {
       }
       await ClassReminderStore.getInstance().saveExamEnabled(enabled);
       this.examReminderEnabled = enabled;
-      await ClassReminderScheduler.sync(ctx, this.timetableEvents);
+      const result = await ClassReminderScheduler.sync(ctx);
+      if (result.error) this.getUIContext().getPromptAction().showToast({ message: result.error });
     } catch (_) { this.getUIContext().getPromptAction().showToast({ message: '考试提醒设置失败，请重试' }); }
     finally { this.reminderBusy = false; }
   }
@@ -909,7 +907,11 @@ struct Home {
       if (this.classReminderEnabled) {
         const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
         // Preserve notification history when changing the lead time: don't alert twice for one class.
-        await ClassReminderScheduler.sync(ctx, this.timetableEvents);
+        const result = await ClassReminderScheduler.sync(ctx);
+        if (result.error) {
+          this.getUIContext().getPromptAction().showToast({ message: result.error });
+          return;
+        }
       }
       this.getUIContext().getPromptAction().showToast({ message: '已设置为上课前 ' + minutes.toString() + ' 分钟提醒' });
     } catch (_) {
@@ -929,8 +931,8 @@ struct Home {
       if (!on) {
         await ClassReminderStore.getInstance().saveEnabled(false);
         this.classReminderEnabled = false;
-        await ClassReminderScheduler.sync(ctx, this.timetableEvents);
-        this.getUIContext().getPromptAction().showToast({ message: '已关闭课程提醒' });
+        const result = await ClassReminderScheduler.sync(ctx);
+        this.getUIContext().getPromptAction().showToast({ message: result.error || '已关闭课程提醒' });
         return;
       }
       const allowed: boolean = await ClassReminderScheduler.requestNotification(ctx);
@@ -942,10 +944,10 @@ struct Home {
       }
       await ClassReminderStore.getInstance().saveEnabled(true);
       this.classReminderEnabled = true;
-      const result: ClassReminderSyncResult = await ClassReminderScheduler.sync(ctx, this.timetableEvents, true);
-      const whenText: string = result.pendingClasses > 0 && result.nextFire.length > 0 ?
+      const result: ClassReminderSyncResult = await ClassReminderScheduler.sync(ctx);
+      const whenText: string = result.nextFire.length > 0 ?
         '，下一次约 ' + result.nextFire : '';
-      this.getUIContext().getPromptAction().showToast({ message: '已开启课程提醒' + whenText });
+      this.getUIContext().getPromptAction().showToast({ message: result.error || '已开启课程提醒' + whenText });
     } catch (_) {
       this.getUIContext().getPromptAction().showToast({ message: '课程提醒设置未完成，请重试' });
     } finally {
@@ -1155,7 +1157,7 @@ struct Home {
         if (this.classReminderEnabled) {
           try {
             const host: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-            await ClassReminderScheduler.sync(host, this.timetableEvents);
+            await ClassReminderScheduler.sync(host);
           } catch (_) {
             console.warn('Failed to update class reminders after skipping a lesson');
           }
@@ -4504,7 +4506,7 @@ struct Home {
         if (this.classReminderEnabled || this.examReminderEnabled) {
           try {
             const host: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-            await ClassReminderScheduler.sync(host, this.timetableEvents);
+            await ClassReminderScheduler.sync(host);
           } catch (_) {
             console.warn('Failed to update reminders after deleting an exam');
           }
@@ -4880,7 +4882,7 @@ struct Home {
                   .fontColor(CompatibleSheetMaterial.isEnabled() ? CompatibleMaterialModifier.foreground(COLOR_TEXT_PRIMARY) :
                     COLOR_TEXT_PRIMARY)
                   .maxLines(1);
-                Text('应用在前台或后台运行时会通知。')
+                Text(this.reminderSyncError || '系统按时提醒，无需保持应用运行。')
                   .fontSize(HitaDesign.caption)
                   .fontColor(COLOR_TEXT_SECONDARY)
                   .margin({ top: 4 })
@@ -4966,6 +4968,11 @@ struct Home {
           }
         })
         }
+        HitaListRow({ symbol: $r('sys.symbol.bell'), title: '课程实况窗预览', divider: true,
+          onTap: (): void => {
+            this.getUIContext().getRouter().pushUrl({ url: 'pages/CourseLivePreviewPage',
+              params: { leadMinutes: this.reminderLeadMinutes } });
+          } });
         }
         .width('100%')
         .transition(TransitionEffect.OPACITY);

@@ -47,6 +47,14 @@ export class CalendarSyncStore {
     await this.store.flush();
   }
 
+  async coverageFor(timetableId: string): Promise<Set<string>> {
+    if (this.store === undefined) throw new Error('Calendar settings unavailable');
+    if (!(await this.enabled(timetableId))) return new Set<string>();
+    const keys: string[] = JSON.parse(String(await this.store.get('coverage:' + timetableId, '[]'))) as string[];
+    if (!Array.isArray(keys)) throw new Error('Invalid calendar reminder coverage');
+    return new Set<string>(keys);
+  }
+
   async covers(timetableId: string, id: string, from: number, minutes: number): Promise<boolean> {
     try {
       if (this.store === undefined || !(await this.enabled(timetableId))) return false;

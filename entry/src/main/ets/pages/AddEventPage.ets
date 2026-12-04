@@ -300,7 +300,7 @@ export struct EventEditorForm {
   private usesPeriods(): boolean { return this.typeIdx === 1 && this.timeMode === 1; }
 
   private clockMinutes(start: boolean): number {
-    if (this.typeIdx === 1 && this.editId.length === 0 &&
+    if ((this.typeIdx === 1 || this.typeIdx === 2) && this.editId.length === 0 &&
       !(start ? this.startTimeChosen : this.endTimeChosen)) return -1;
     return start ? this.hour * 60 + this.minute : this.endHour * 60 + this.endMinute;
   }
@@ -555,20 +555,20 @@ export struct EventEditorForm {
   }
 
   private pickTime(start: boolean): void {
+    // An empty field needs a wheel position, but only confirming the picker sets its time.
+    const selected = this.clockMinutes(start);
+    const other = this.clockMinutes(!start);
+    const now = new Date();
+    const cursor = selected >= 0 ? selected : (other >= 0 ? other : now.getHours() * 60 + now.getMinutes());
     if (this.typeIdx !== 1) {
       this.getUIContext().showTimePickerDialog({
-        selected: new Date(2000, 0, 1, start ? this.hour : this.endHour, start ? this.minute : this.endMinute),
+        selected: new Date(2000, 0, 1, Math.floor(cursor / 60), cursor % 60),
         useMilitaryTime: true,
         onAccept: (value: TimePickerResult) => { this.acceptTime(start, value.hour, value.minute); }
       });
       return;
     }
     this.timePicker?.close();
-    // The wheel needs a cursor even when the field is empty; only 确定 commits it.
-    const selected = this.clockMinutes(start);
-    const other = this.clockMinutes(!start);
-    const now = new Date();
-    const cursor = selected >= 0 ? selected : (other >= 0 ? other : now.getHours() * 60 + now.getMinutes());
     const material: SystemUiMaterial | undefined = CompatiblePickerMaterial.dialogMaterial(true);
     // ArkUI only lowers the custom dialog builder inside a direct options literal.
     this.timePicker = new CustomDialogController({

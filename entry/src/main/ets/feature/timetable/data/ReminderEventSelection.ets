@@ -1,7 +1,7 @@
 import { EasEventItem, EasEventType } from '../../../common/model/timetable/TimetableModels';
 import { CourseBatchEdit } from '../CourseBatchEdit';
 
-/** Share block grouping between calendar alarms and in-process notifications. */
+/** Calendar alarms and agent reminders use the same first occurrence of a course block. */
 export class ReminderEventSelection {
   static blocks(events: EasEventItem[]): EasEventItem[] {
     const sorted: EasEventItem[] = events.filter((event: EasEventItem): boolean =>

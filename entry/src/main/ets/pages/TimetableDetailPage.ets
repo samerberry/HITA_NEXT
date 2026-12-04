@@ -27,7 +27,6 @@ import { HitaColors } from '../common/theme/HitaColors';
 import { HitaTag, HitaTagTone } from '../common/components/HitaTag';
 import { DOW_FULL, EasTimeTools } from '../common/util/EasTimeTools';
 import { EventEditorForm } from './AddEventPage';
-import { ClassReminderStore } from '../feature/timetable/data/ClassReminderStore';
 import { ClassReminderScheduler } from '../feature/timetable/data/ClassReminderScheduler';
 
 const HEADER_HEIGHT: number = 64;
@@ -262,12 +261,8 @@ struct TimetableDetailPage {
   }
 
   private async resyncReminders(): Promise<void> {
-    const enabled: boolean = await ClassReminderStore.getInstance().loadEnabled();
-    if (!enabled) {
-      return;
-    }
     const host: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    await ClassReminderScheduler.sync(host, this.eventRows, true);
+    await ClassReminderScheduler.sync(host);
   }
 
   private openEventDetail(event: EasEventItem): void {

@@ -1,143 +1,152 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const test = require('node:test');
-const ts = require('typescript');
-const values = new Map();
-const published = [];
-const prefs = { get: async (key, fallback) => values.has(key) ? values.get(key) : fallback,
-  put: async (key, value) => values.set(key, value), flush: async () => {} };
-const notifications = { SlotType: { SOCIAL_COMMUNICATION: 1 }, ContentType: { NOTIFICATION_CONTENT_BASIC_TEXT: 0 },
-  addSlot: async () => {}, publish: async request => published.push(request) };
-const cache = new Map();
-const agents = [];
-const root = path.resolve(__dirname, '../entry/src/main/ets');
-global.$r = name => name;
-function load(file) {
-  file = path.resolve(root, file);
-  if (cache.has(file)) return cache.get(file).exports;
-  const mod = { exports: {} }; cache.set(file, mod);
-  const req = name => {
-    if (name === '@kit.ArkData') return { preferences: { getPreferences: async () => prefs } };
-    if (name === '@kit.NotificationKit') return { notificationManager: notifications };
-    if (name === '@kit.AbilityKit') return { wantAgent: {
-      OperationType: { START_ABILITY: 1 }, WantAgentFlags: { UPDATE_PRESENT_FLAG: 1 },
-      getWantAgent: async options => { agents.push(options); return options; }
-    } };
-    if (name === '@kit.PerformanceAnalysisKit') return { hilog: { info() {}, warn() {}, error() {} } };
-    if (name.startsWith('@kit.')) return {};
-    return load(path.resolve(path.dirname(file), name + '.ets'));
-  };
-  const js = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
-  }).outputText;
-  new Function('require', 'module', 'exports', js)(req, mod, mod.exports);
-  return mod.exports;
+const { harness } = require('./helpers/calendar-sync-harness.cjs');
+
+const minute = 60000;
+const ctx = { abilityInfo: { bundleName: 'cn.berry.hitanext', name: 'EntryAbility' } };
+async function setup(t) {
+  const h = harness();
+  const { ClassReminderScheduler: scheduler } = h.load('feature/timetable/data/ClassReminderScheduler.ets');
+  const { ClassReminderStore: Store } = h.load('feature/timetable/data/ClassReminderStore.ets');
+  const { CalendarSyncStore: Calendar } = h.load('feature/timetable/data/CalendarSyncStore.ets');
+  const store = Store.getInstance();
+  await store.init(ctx);
+  const start = new Date(2026, 11, 3, 6, 0, 0).getTime();
+  const clock = t.mock.method(Date, 'now', () => start);
+  const event = (id, minutes, extra = {}) => h.course({ id, from: start + minutes * minute,
+    to: start + (minutes + 45) * minute, ...extra });
+  const sync = () => scheduler.sync(ctx);
+  const reqs = () => [...h.agentRows.values()];
+  return { ...h, store, Store, Calendar, start, clock, event, sync, reqs };
 }
-const { ClassReminderStore } = load('feature/timetable/data/ClassReminderStore.ets');
-const { ClassReminderScheduler: scheduler } = load('feature/timetable/data/ClassReminderScheduler.ets');
-const { EasEventItem, EasEventType } = load('common/model/timetable/TimetableModels.ets');
-const store = ClassReminderStore.getInstance();
-test('existing settings default to 15; custom values persist and reject invalid input', async () => {
-  values.clear(); await store.init({});
-  assert.equal(await store.loadLeadMinutes(), 15);
-  for (const value of [1, 37, 120]) {
-    await store.saveLeadMinutes(value); assert.equal(await store.loadLeadMinutes(), value);
+
+test('existing independent switches and 1-120 minute settings survive reopening', async t => {
+  const h = await setup(t);
+  assert.deepEqual(await Promise.all([h.store.loadEnabled(), h.store.loadExamEnabled(),
+    h.store.loadLeadMinutes(), h.store.loadExamLeadMinutes()]), [false, false, 15, 60]);
+  for (const minutes of [1, 37, 120]) await h.store.saveLeadMinutes(minutes);
+  await h.store.saveExamLeadMinutes(45);
+  for (const v of [0, -1, 121, NaN, 2.5]) {
+    await assert.rejects(h.store.saveLeadMinutes(v)); await assert.rejects(h.store.saveExamLeadMinutes(v));
   }
-  const reopened = new ClassReminderStore(); await reopened.init({});
-  assert.equal(await reopened.loadLeadMinutes(), 120);
-  for (const value of [0, -1, 121, NaN, 2.5]) await assert.rejects(store.saveLeadMinutes(value));
-  assert.equal(await store.loadLeadMinutes(), 120);
-  values.set('class_reminder_lead_minutes', 'bad'); assert.equal(await store.loadLeadMinutes(), 15);
-});
-test('custom time changes notification boundary and schedule; disabling and repeated edits do not duplicate', async () => {
-  values.clear(); published.length = 0; await store.init({}); await store.saveEnabled(true);
-  const event = Object.assign(new EasEventItem(), { id: 'lesson', type: EasEventType.CLASS,
-    name: '测试课程', place: '301', from: Date.now() + 30 * 60000, to: Date.now() + 90 * 60000 });
-  await store.saveLeadMinutes(15);
-  assert.equal(await scheduler.dispatchDue({}, [event]), 0);
-  await scheduler.sync({}, [event]); const before = await store.loadSignature();
-  await store.saveLeadMinutes(45);
-  await scheduler.sync({}, [event]);
-  assert.notEqual(await store.loadSignature(), before);
-  assert.equal(published.length, 1);
-  assert.match(published[0].content.normal.text, /30分钟后上课/);
-  await store.saveLeadMinutes(60); await scheduler.sync({}, [event]);
-  assert.equal(published.length, 1);
-  await store.saveEnabled(false); await scheduler.cancelAll({});
-  assert.equal(await scheduler.dispatchDue({}, [event]), 0);
-  assert.equal(await store.loadLeadMinutes(), 60);
+  const reopened = new h.Store(); await reopened.init(ctx);
+  assert.equal(await reopened.loadLeadMinutes(), 120); assert.equal(await reopened.loadExamLeadMinutes(), 45);
+  h.prefs.get('hitanext_store').set('class_reminder_lead_minutes', 'bad');
+  assert.equal(await h.store.loadLeadMinutes(), 15);
 });
 
-test('exam switch and lead time work independently and notifications link to the exact occurrence', async () => {
-  values.clear(); published.length = 0; agents.length = 0;
-  await store.init({});
-  assert.equal(await store.loadExamEnabled(), false);
-  assert.equal(await store.loadExamLeadMinutes(), 60);
-  await store.saveExamEnabled(true);
-  const exam = Object.assign(new EasEventItem(), { id: 'exam', type: EasEventType.EXAM,
-    timetableId: 'term', name: 'Exam', place: '301', from: Date.now() + 45 * 60000, to: Date.now() + 90 * 60000 });
-  const course = Object.assign(new EasEventItem(), { ...exam, id: 'course', type: EasEventType.CLASS });
-  const context = { abilityInfo: { bundleName: 'hita.next', name: 'EntryAbility' } };
-  await Promise.all([scheduler.dispatchDue(context, [exam, course]), scheduler.dispatchDue(context, [exam, course])]);
-  assert.equal(published.length, 1);
-  assert.match(published[0].content.normal.text, /分钟后考试/);
-  assert.deepEqual(agents[0].wants[0].parameters, { hitaReminderEventId: 'exam', hitaReminderTimetableId: 'term' });
-  await store.saveExamLeadMinutes(120);
-  await scheduler.sync(context, [exam, course], true);
-  assert.equal(published.length, 1, 'force sync and changed lead time must retain notification history');
-  await store.saveExamEnabled(false);
-  assert.equal(await scheduler.dispatchDue(context, [exam]), 0);
+test('system receives one local calendar date per course block or exam, with copy, action and exact destination', async t => {
+  const h = await setup(t);
+  await h.store.saveEnabled(true); await h.store.saveExamEnabled(true);
+  await h.store.saveLeadMinutes(20); await h.store.saveExamLeadMinutes(45);
+  h.state.events = [h.event('c', 120, { subjectId: 's' }), h.event('c2', 175, { subjectId: 's' }),
+    h.event('exam', 503, { type: 'EXAM', name: '期末考试', place: '格物楼202' })];
+  await Promise.all([h.sync(), h.sync()]);
+  const [course, exam] = h.reqs();
+  assert.equal(h.agentCalls.length, 2);
+  assert.equal(course.reminderType, 2);
+  assert.deepEqual(course.dateTime, { year: 2026, month: 12, day: 3, hour: 7, minute: 40, second: 0 });
+  assert.deepEqual(exam.dateTime, { year: 2026, month: 12, day: 3, hour: 13, minute: 38, second: 0 });
+  assert.equal(exam.title, '期末考试'); assert.equal(exam.content, '45分钟后考试 · 14:23 · 格物楼202');
+  assert.equal(course.content, '20分钟后上课 · 08:00 · A101');
+  for (const [request, id] of [[course, 'c'], [exam, 'exam']]) {
+    assert.equal(request.wantAgent.pkgName, ctx.abilityInfo.bundleName);
+    assert.equal(request.wantAgent.abilityName, 'EntryAbility');
+    assert.equal(request.wantAgent.parameters.hitaReminderEventId, id);
+    assert.equal(request.wantAgent.parameters.hitaReminderTimetableId, h.timetable.id);
+    assert.equal(request.actionButton[0].type, 0);
+  }
+  assert.notEqual(course.notificationId, exam.notificationId);
+  assert.equal(h.published.length, 0, 'no parallel in-process notifications');
 });
 
-test('calendar coverage suppresses only successfully synced alarms; changed times use app fallback', async () => {
-  values.clear(); published.length = 0;
-  await store.init({}); await store.saveEnabled(true);
-  const { CalendarSyncStore } = load('feature/timetable/data/CalendarSyncStore.ets');
-  const calendar = CalendarSyncStore.getInstance(); await calendar.init({});
-  await calendar.setEnabled('term', true);
-  const event = Object.assign(new EasEventItem(), { id: 'lesson', type: EasEventType.CLASS,
-    timetableId: 'term', from: Date.now() + 5 * 60000, to: Date.now() + 60 * 60000 });
-  await calendar.setCoverage('term', [CalendarSyncStore.coverageKey(event.id, event.from, 15)]);
-  assert.equal(await scheduler.dispatchDue({}, [event]), 0);
-  event.from += 60000;
-  assert.equal(await scheduler.dispatchDue({}, [event]), 1);
-  assert.equal(published.length, 1);
+test('edits, switches, deletion and a calendar handoff change only affected system IDs', async t => {
+  const h = await setup(t);
+  await h.store.saveEnabled(true); await h.store.saveExamEnabled(true);
+  h.state.events = [h.event('course', 120), h.event('exam', 220, { type: 'EXAM' })];
+  const calendar = h.Calendar.getInstance(); await calendar.init(ctx);
+  await h.sync();
+  const [courseId, examId] = h.agentRows.keys();
+  h.state.events[0].place = 'B202'; await h.store.saveLeadMinutes(25);
+  await h.sync();
+  assert.equal(h.agentRows.has(courseId), false); assert.equal(h.agentRows.has(examId), true);
+  assert.ok(h.reqs().some(r => r.content === '25分钟后上课 · 08:00 · B202'));
+  await calendar.setEnabled(h.timetable.id, true);
+  await calendar.setCoverage(h.timetable.id, [h.Calendar.coverageKey('course', h.state.events[0].from, 25)]);
+  await h.sync(); assert.deepEqual([...h.agentRows.keys()], [examId]);
+  h.state.events[0].from += minute; await h.sync(); assert.equal(h.agentRows.size, 2);
+  await h.store.saveExamEnabled(false); await h.sync();
+  assert.deepEqual(h.reqs().map(r => r.wantAgent.parameters.hitaReminderEventId), ['course']);
+  h.state.events = []; await h.sync(); assert.equal(h.agentRows.size, 0);
 });
 
-test('upgrading preserves notification history from previous releases', async () => {
-  values.clear(); published.length = 0;
-  await store.init({}); await store.saveEnabled(true);
-  const event = Object.assign(new EasEventItem(), { id: 'old', type: EasEventType.CLASS,
-    from: Date.now() + 5 * 60000, to: Date.now() + 60 * 60000 });
-  await store.markNotified(event.id + ':' + event.from);
-  assert.equal(await scheduler.dispatchDue({}, [event]), 0);
+test('reads authoritative selection; read errors preserve existing alarms and success retries', async t => {
+  const h = await setup(t); await h.store.saveEnabled(true);
+  const other = { ...h.timetable, id: 'other' }; h.state.timetables.set(other.id, other);
+  h.state.events = [h.event('a', 120), h.event('b', 150, { timetableId: other.id })];
+  await h.sync(); const [firstId] = h.agentRows.keys();
+  h.prefs.get('hitanext_store').set('active_timetable_id', other.id);
+  h.state.failDbEvents = true; assert.ok((await h.sync()).error); assert.ok(h.agentRows.has(firstId));
+  h.state.failDbEvents = false; h.state.cancelError = { code: 401 };
+  assert.ok((await h.sync()).error); assert.ok(h.agentRows.has(firstId));
+  h.state.cancelError = undefined; await h.sync();
+  assert.deepEqual(h.reqs().map(r => r.wantAgent.parameters.hitaReminderEventId), ['b']);
+  await h.store.saveEnabled(false); h.state.cancelError = { code: 401 };
+  assert.ok((await h.sync()).error);
+  h.state.cancelError = undefined; await h.sync(); assert.equal(h.agentRows.size, 0);
 });
 
-test('a cold start reads calendar coverage before sending its own reminder', async () => {
-  values.clear(); published.length = 0;
-  await store.init({}); await store.saveEnabled(true);
-  const { CalendarSyncStore } = load('feature/timetable/data/CalendarSyncStore.ets');
-  const event = Object.assign(new EasEventItem(), { id: 'synced', type: EasEventType.CLASS,
-    timetableId: 'term', from: Date.now() + 5 * 60000, to: Date.now() + 60 * 60000 });
-  values.set('timetables', JSON.stringify(['term']));
-  values.set('coverage:term', JSON.stringify([CalendarSyncStore.coverageKey(event.id, event.from, 15)]));
-  const previous = CalendarSyncStore.getInstance();
-  CalendarSyncStore.instance = new CalendarSyncStore();
-  try {
-    assert.equal(await scheduler.dispatchDue({}, [event]), 0);
-    assert.equal(published.length, 0);
-  } finally { CalendarSyncStore.instance = previous; }
+test('past lead window fires once; dismissed and upgraded alerts do not reappear or consume unbounded history', async t => {
+  const h = await setup(t); await h.store.saveEnabled(true);
+  h.state.events = ['old', 'older', 'new'].map(id => h.event(id, 5));
+  const from = h.state.events[0].from;
+  h.prefs.get('hitanext_store').set('class_reminder_notified', 'CLASS:old:' + from + '|older:' + from);
+  await h.sync(); assert.equal(h.agentRows.size, 0); assert.equal(h.published.length, 1);
+  assert.match(h.published[0].content.normal.text, /5分钟后上课/);
+  assert.equal(h.published[0].wantAgent.wants[0].parameters.hitaReminderEventId, 'new');
+  await h.store.saveLeadMinutes(42); await h.sync(); assert.equal(h.published.length, 1);
+  h.clock.mock.mockImplementation(() => from + 1);
+  await h.sync(); assert.deepEqual(await h.store.reservations(), []);
 });
 
-test('notification history forgets classes that started days ago', async () => {
-  values.clear(); await store.init({});
-  const old = Date.now() - 3 * 86400000, recent = Date.now() - 3600000, next = Date.now() + 600000;
-  await store.markNotified('0:old:' + old);
-  await store.markNotified('legacy:' + old);
-  await store.markNotified('0:recent:' + recent);
-  await store.markNotified('0:next:' + next);
-  assert.deepEqual(values.get('class_reminder_notified').split('|'), ['0:recent:' + recent, '0:next:' + next]);
-  assert.equal(await store.hasNotified('0:next:' + next), true);
-  assert.equal(await store.hasNotified('0:old:' + old), false);
+test('a fired agent never competes with catch-up, including after dismissal and a lead-time edit', async t => {
+  const h = await setup(t); await h.store.saveEnabled(true);
+  h.state.events = [h.event('a', 80)]; await h.sync();
+  const at = h.reqs()[0].wantAgent.parameters.hitaReminderFireAt;
+  h.clock.mock.mockImplementation(() => at + 1000);
+  await h.sync(); assert.equal(h.agentCalls.length, 1); assert.equal(h.published.length, 0);
+  h.agentRows.clear(); await h.store.saveLeadMinutes(120); await h.sync();
+  assert.equal(h.published.length, 0); assert.equal(h.agentCalls.length, 1);
+});
+
+test('OS inventory recovers missing local records and missing future agents without duplicates', async t => {
+  const h = await setup(t); await h.store.saveEnabled(true);
+  h.state.events = [h.event('a', 120)]; await h.sync();
+  await h.store.saveReservations([]); await h.sync(); assert.equal(h.agentCalls.length, 1);
+  h.agentRows.clear(); await h.sync(); assert.equal(h.agentRows.size, 1); assert.equal(h.agentCalls.length, 2);
+});
+
+test('respects OS quota by fire time, reserves other features’ slots and refills when slots free up', async t => {
+  const h = await setup(t); await h.store.saveEnabled(true); await h.store.saveExamEnabled(true);
+  h.state.api = 23;
+  h.agentRows.set(1000, { groupId: 'other-feature', notificationId: 1 });
+  h.state.events = Array.from({ length: 80 }, (_, i) => h.event('c' + i, 180 + i));
+  h.state.events.push(h.event('exam', 240, { type: 'EXAM' }));
+  await h.sync(); assert.equal(h.agentRows.size, 30); assert.ok(h.agentRows.has(1000));
+  assert.ok(h.reqs().some(r => r.wantAgent?.parameters.hitaReminderEventId === 'exam'));
+  assert.ok(!h.reqs().some(r => r.wantAgent?.parameters.hitaReminderEventId === 'c28'));
+  h.state.events.shift(); await h.sync();
+  assert.ok(h.reqs().some(r => r.wantAgent?.parameters.hitaReminderEventId === 'c28'));
+  h.state.api = 26; await h.sync(); assert.equal(h.agentRows.size, 64);
+  await h.store.saveEnabled(false); await h.store.saveExamEnabled(false); await h.sync();
+  assert.deepEqual([...h.agentRows.keys()], [1000]);
+});
+
+test('permission denial and system publish failures never report successful registration and can recover', async t => {
+  const h = await setup(t); await h.store.saveEnabled(true); h.state.events = [h.event('a', 80)];
+  h.state.notifications = false; assert.match((await h.sync()).error, /通知已关闭/);
+  h.state.notifications = true; h.state.agentError = { code: 201 };
+  let result = await h.sync(); assert.match(result.error, /权限/); assert.equal(result.scheduled, 0);
+  h.state.agentError = { code: 1700002 }; assert.match((await h.sync()).error, /名额/);
+  h.state.agentError = undefined; result = await h.sync(); assert.equal(result.error, ''); assert.equal(result.scheduled, 1);
 });

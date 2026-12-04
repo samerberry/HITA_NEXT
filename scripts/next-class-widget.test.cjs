@@ -491,6 +491,8 @@ test('registers each card in the intended order and keeps the countdown timer', 
   const [config, study] = forms;
   assert.deepEqual(forms.map(form => form.name), ['LessonCountdownCard', 'NextClassCard', 'WeekTimetableCard']);
   assert.deepEqual(forms.filter(form => form.isDefault).map(form => form.name), ['LessonCountdownCard']);
+  assert.equal(study.src, config.src);
+  assert.ok(forms.every(form => form.colorMode === 'auto'));
   assert.deepEqual(config.supportDimensions, ['2*2', '2*4']);
   assert.deepEqual(study.supportDimensions, ['2*2', '2*4', '4*4']);
   assert.equal(config.isDynamic, true);
