@@ -3,14 +3,12 @@ import { reminderAgentManager } from '@kit.BackgroundTasksKit';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { RdbHelper } from '../../../common/db/RdbHelper';
 import { EasEventItem, EasEventType } from '../../../common/model/timetable/TimetableModels';
 import { EasTimeTools } from '../../../common/util/EasTimeTools';
-import { CalendarSyncStore } from './CalendarSyncStore';
+import { CalendarReminderOptions, CalendarSyncStore } from './CalendarSyncStore';
 import { AgentReservation, ClassReminderStore } from './ClassReminderStore';
-import { ReminderEventSelection } from './ReminderEventSelection';
-import { TimetableResolver } from './TimetableResolver';
-import { TimetableSelectionStore } from './TimetableSelectionStore';
+import { ReminderLiveScheduler } from './ReminderLiveScheduler';
+import { selectedReminderBlocks } from './SelectedReminderBlocks';
 
 const GROUP: string = 'hita.timetable';
 const SLOT: notificationManager.SlotType = notificationManager.SlotType.SERVICE_INFORMATION;
@@ -63,28 +61,17 @@ export class ClassReminderScheduler {
   }
 
   private static async plans(context: common.UIAbilityContext, store: ClassReminderStore,
-    classes: boolean, exams: boolean): Promise<PlannedReminder[]> {
-    if (!classes && !exams) return [];
-    const rdb = RdbHelper.getInstance();
-    await rdb.init(context);
-    const selection = TimetableSelectionStore.getInstance();
-    await selection.init(context);
-    const selected = await selection.load(true);
-    let table = selected.length > 0 ? await rdb.getTimetableById(selected, true) : undefined;
-    if (table === undefined) table = await TimetableResolver.getForDisplay(rdb, true);
-    if (table === undefined) return [];
-    const blocks = ReminderEventSelection.blocks(await rdb.getEventsOfTimetable(table.id, true));
+    options: CalendarReminderOptions, blocks: EasEventItem[]): Promise<PlannedReminder[]> {
+    if (blocks.length === 0) return [];
     const calendar = CalendarSyncStore.getInstance();
     await calendar.init(context);
-    const covered = await calendar.coverageFor(table.id);
+    const covered = await calendar.coverageFor(blocks[0].timetableId);
     const legacy = await store.legacyNotified();
-    const classLead = await store.loadLeadMinutes(true);
-    const examLead = await store.loadExamLeadMinutes();
     const plans: PlannedReminder[] = [];
     for (const event of blocks) {
       const exam = event.type === EasEventType.EXAM;
-      if ((exam ? !exams : !classes) || !Number.isFinite(event.from) || event.from <= Date.now()) continue;
-      const minutes = exam ? examLead : classLead;
+      if ((exam ? !options.exams : !options.classes) || !Number.isFinite(event.from) || event.from <= Date.now()) continue;
+      const minutes = exam ? options.examMinutes : options.classMinutes;
       if (covered.has(CalendarSyncStore.coverageKey(event.id, event.from, minutes))) continue;
       const oldKey = event.id + ':' + event.from.toString();
       const key = event.type + ':' + oldKey;
@@ -101,11 +88,12 @@ export class ClassReminderScheduler {
   private static async reconcile(context: common.UIAbilityContext, result: ClassReminderSyncResult): Promise<void> {
     const store = ClassReminderStore.getInstance();
     await store.init(context);
-    const classes = await store.loadEnabled(true);
-    const exams = await store.loadExamEnabled();
+    const options = await store.options();
+    const blocks: EasEventItem[] = options.classes || options.exams ? await selectedReminderBlocks(context) : [];
+    await ReminderLiveScheduler.sync(context, blocks, options);
     const saved = await store.reservations();
-    if (!classes && !exams && saved.length === 0) return;
-    const plans = await ClassReminderScheduler.plans(context, store, classes, exams);
+    if (!options.classes && !options.exams && saved.length === 0) return;
+    const plans = await ClassReminderScheduler.plans(context, store, options, blocks);
     const active = await reminderAgentManager.getAllValidReminders();
     const owned = active.filter((r: reminderAgentManager.ReminderInfo): boolean => r.reminderReq.groupId === GROUP);
     const now = Date.now();

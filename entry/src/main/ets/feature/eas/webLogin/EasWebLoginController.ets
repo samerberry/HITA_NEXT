@@ -21,7 +21,8 @@ import {
   EasCampusUrls,
   easWebLoginConfigFor,
   EasUserAgent,
-  isWeihaiDirect
+  isWeihaiDirect,
+  shenzhenTeachingBase
 } from './EasWebLoginConfig';
 import {
   hasRequiredCookiesFor,
@@ -34,6 +35,7 @@ import {
   isIvpnRedirectPage,
   isMfaPage,
   isPortalHomePage,
+  isShenzhenTeachingPage,
   isShenzhenProxyJwPage,
   isSuccessPageFor,
   isTrustPortalPage,
@@ -43,6 +45,7 @@ import {
   reauthenticationUrl
 } from './EasWebLoginProbe';
 import { EasApiClient, EasApiResponse, EasHttpMethod } from '../EasApiClient';
+import { verifyShenzhenWebSession } from './ShenzhenWebSession';
 import { EasLegacyTimetableParser } from '../data/EasLegacyTimetableParser';
 
 const TAG: string = 'HitaLogin';
@@ -322,7 +325,7 @@ export class EasWebLoginController {
       // 2.3 视口尺寸适配（对齐 Android applyWorkarounds）
       if (isTrustPortalPage(url)) {
         this.applyTrustPortalViewportFix(wc);
-      } else if (isShenzhenProxyJwPage(url)) {
+      } else if (shenzhenTeachingBase(url).length > 0) {
         this.applyShenzhenJwDesktopViewportFix(wc);
         this.scheduleShenzhenAutoAdvance(wc, url);
       }
@@ -360,6 +363,17 @@ export class EasWebLoginController {
       }
       return;
     }
+    if (this.cfg.campus === EasCampus.SHENZHEN) {
+      if (isShenzhenTeachingPage(url) && pathOf(url) !== '/') {
+        this.autoOpeningJwts = false;
+        if (!isBlank(cookies.get('SESSION'))) {
+          this.handleSuccessPage(url, cookies);
+        } else if (pathOf(url).includes('student_index')) {
+          this.startCookiePolling();
+        }
+      }
+      return;
+    }
     if (this.cfg.campus !== EasCampus.WEIHAI && isSuccessPageFor(url, cookies, this.cfg.campus, this.cfg.studentType) &&
       hasRequiredCookiesFor(cookies, url, this.cfg.campus, this.cfg.studentType)) {
       hilog.info(DOMAIN, TAG, 'Success page detected: %{public}s', logUrl(url));
@@ -370,7 +384,6 @@ export class EasWebLoginController {
 
     if (this.autoOpeningJwts) {
       const isTargetHost: boolean = hostOf(url).indexOf('jwts') >= 0 ||
-        (this.cfg.campus === EasCampus.SHENZHEN && isShenzhenProxyJwPage(url)) ||
         (this.cfg.campus === EasCampus.WEIHAI && (url.indexOf('/http/') >= 0 || hostOf(url) === 'webvpn.hitwh.edu.cn'));
       if (isTargetHost) {
         this.autoOpeningJwts = false;
@@ -381,10 +394,7 @@ export class EasWebLoginController {
 
     // 针对各校区教务系统页面，开启 Cookie 轮询
     // 注意：不在认证/登录页面上启动轮询
-    if (this.cfg.campus === EasCampus.SHENZHEN && isShenzhenProxyJwPage(url) &&
-      !isAuthenticationPage(url) && pathOf(url).indexOf('/authentication/') < 0) {
-      this.startCookiePolling();
-    } else if ((this.cfg.campus === EasCampus.BENBU && isBenbuEasPage(url, this.cfg.studentType)) ||
+    if ((this.cfg.campus === EasCampus.BENBU && isBenbuEasPage(url, this.cfg.studentType)) ||
       isJwtsPage(url, this.cfg.campus, this.cfg.studentType)) {
       hilog.info(DOMAIN, TAG, 'JWTS login page detected, starting cookie polling');
       this.startCookiePolling();
@@ -422,7 +432,7 @@ export class EasWebLoginController {
     const host: string = hostOf(url);
     const proxyHost: string = hostOf(EasCampusUrls.SHENZHEN_PROXY_BASE);
     const needsDesktopUserAgent: boolean =
-      host === proxyHost || host === 'trust.hitsz.edu.cn';
+      host === proxyHost || host === hostOf(EasCampusUrls.SHENZHEN_DIRECT_BASE) || host === 'trust.hitsz.edu.cn';
     const generation: number = this.navigationGeneration;
 
     if (!needsDesktopUserAgent && this.shenzhenDesktopUaApplied) {
@@ -701,8 +711,12 @@ export class EasWebLoginController {
       return;
     }
 
-    // A stale cookie jar is not proof that the current authentication has finished.
-    if (this.cfg.campus !== EasCampus.WEIHAI && hasRequiredCookiesFor(cookies, url, this.cfg.campus, this.cfg.studentType) &&
+    if (this.cfg.campus === EasCampus.SHENZHEN) {
+      if (!isBlank(cookies.get('SESSION')) && isShenzhenTeachingPage(url)) {
+        this.handleSuccessPage(url, cookies);
+        return;
+      }
+    } else if (this.cfg.campus !== EasCampus.WEIHAI && hasRequiredCookiesFor(cookies, url, this.cfg.campus, this.cfg.studentType) &&
       isSuccessPageFor(url, cookies, this.cfg.campus, this.cfg.studentType)) {
       hilog.info(DOMAIN, TAG, 'Required cookies acquired during polling!');
       this.handleSuccessPage(url, cookies);
@@ -730,6 +744,12 @@ export class EasWebLoginController {
     }
     this.completing = true;
     this.stopCookiePolling();
+
+    if (this.cfg.campus === EasCampus.SHENZHEN) {
+      this.setPhase(EasLoginPhase.SUCCESS_PROBE, '正在验证深圳教务会话…');
+      this.verifyShenzhenCookies(cookies, url, this.loginGeneration, this.navigationGeneration);
+      return;
+    }
 
     if (this.cfg.campus === EasCampus.BENBU && this.cfg.studentType !== '2') {
       // 本部本科：先经 jwts 桥接取得 sjjx 实验教学会话，再走 EELAB token
@@ -759,6 +779,20 @@ export class EasWebLoginController {
 
     this.setPhase(EasLoginPhase.SUCCESS_PROBE, '登录成功，正在采集会话…');
     this.finish(cookies, url, '');
+  }
+
+  private async verifyShenzhenCookies(cookies: Map<string, string>, url: string,
+    generation: number, navigation: number): Promise<void> {
+    const account: string = await verifyShenzhenWebSession(shenzhenTeachingBase(url), cookies);
+    if (this.finished || generation !== this.loginGeneration || navigation !== this.navigationGeneration) return;
+    if (account.length > 0) {
+      this.session.stuId = account;
+      this.finish(cookies, url, '');
+      return;
+    }
+    this.completing = false;
+    this.setPhase(EasLoginPhase.ERROR, '深圳教务会话验证未完成');
+    this.setError('深圳教务会话尚未就绪。请完成网页中的认证步骤，然后刷新重试');
   }
 
   private async verifyBenbuCookies(cookies: Map<string, string>, url: string): Promise<void> {
@@ -997,6 +1031,19 @@ export class EasWebLoginController {
     if (this.cfg === undefined) {
       return out;
     }
+    if (this.cfg.campus === EasCampus.SHENZHEN) {
+      const base: string = shenzhenTeachingBase(url);
+      if (base.length === 0) return out;
+      // Read the cookies ArkWeb would actually send to the two business endpoints.
+      const probes: string[] = [base + '/user/me', base + '/component/querydangqianxnxq'];
+      const headers: string[] = await Promise.all(probes.map((probe: string): Promise<string> =>
+        EasWebLoginController.tryFetchCookieWithPartitioned(probe, url)));
+      const termCookies: Map<string, string> = parseCookiesHeader(headers[1]);
+      parseCookiesHeader(headers[0]).forEach((value: string, key: string) => {
+        if (termCookies.get(key) === value) out.set(key, value);
+      });
+      return out;
+    }
     // Prefer the current page over old cookies from another EAS host or path.
     const urls: string[] = url.startsWith('http') && (this.cfg.campus !== EasCampus.WEIHAI ||
       this.isWeihaiTeachingPage(url)) ? [url] : [];
@@ -1030,12 +1077,7 @@ export class EasWebLoginController {
     if (this.cfg.campus === EasCampus.WEIHAI) {
       s.webBaseUrl = this.cfg.dataBaseUrl;
     } else if (this.cfg.campus === EasCampus.SHENZHEN) {
-      const host: string = hostOf(url);
-      if (host === 'jw.hitsz.edu.cn') {
-        s.webBaseUrl = EasCampusUrls.SHENZHEN_DIRECT_BASE.replace(/\/+$/, '');
-      } else {
-        s.webBaseUrl = EasCampusUrls.SHENZHEN_PROXY_BASE.replace(/\/+$/, '');
-      }
+      s.webBaseUrl = shenzhenTeachingBase(url);
     }
     if (eelabToken.length > 0) {
       s.electronicExpToken = eelabToken;

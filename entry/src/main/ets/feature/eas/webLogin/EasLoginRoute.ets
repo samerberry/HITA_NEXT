@@ -6,11 +6,11 @@ const CAMPUS_PROBE_TIMEOUT_MS: number = 2000;
 
 export async function resolveEasLoginRoute(campus: EasCampus, studentType: string): Promise<EasCampusConfig> {
   const fallback: EasCampusConfig = easWebLoginConfigFor(campus, studentType);
-  if (campus !== EasCampus.WEIHAI) return fallback;
+  if (campus !== EasCampus.WEIHAI && campus !== EasCampus.SHENZHEN) return fallback;
 
   const direct: EasCampusConfig = easWebLoginConfigFor(campus, studentType, true);
   const headers: Map<string, string> = new Map<string, string>();
-  if (studentType === '2') headers.set('User-Agent', EasUserAgent.SHENZHEN_DESKTOP);
+  if (campus === EasCampus.SHENZHEN || studentType === '2') headers.set('User-Agent', EasUserAgent.SHENZHEN_DESKTOP);
   let timer: number = -1;
   try {
     const timeout = new Promise<EasApiResponse>((resolve) => {
@@ -26,7 +26,8 @@ export async function resolveEasLoginRoute(campus: EasCampus, studentType: strin
       const location: string = response.location.trim();
       const schoolRedirect: boolean = /^(?:https?:)?\/\/ids\.hit(?:wh)?\.edu\.cn(?::\d+)?\/authserver\//i.test(location);
       const localRedirect: boolean = /^\/(?![\/\\])/.test(location) ||
-        location.startsWith(direct.dataBaseUrl + '/');
+        location.startsWith(direct.dataBaseUrl + '/') ||
+        (campus === EasCampus.SHENZHEN && location.startsWith(direct.dataBaseUrl.replace(/^https:/, 'http:') + '/'));
       if (schoolRedirect || localRedirect) return direct;
     }
     if (response.statusCode === 200 &&

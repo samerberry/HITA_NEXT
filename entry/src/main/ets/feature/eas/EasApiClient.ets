@@ -8,12 +8,14 @@
  * 请求路径由 EasDataProvider 配置。
  */
 import { http } from '@kit.NetworkKit';
+import { rcp } from '@kit.RemoteCommunicationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { EasCampusConfig, EasCampusUrls, EasUserAgent, isWeihaiDirect,
+import { EasCampusConfig, EasCampusUrls, EasUserAgent, isWeihaiDirect, shenzhenTeachingBase,
   weihaiDataBaseUrl } from './webLogin/EasWebLoginConfig';
 import { EasCampus, EasSession } from './EasSession';
 import { EasSessionStore } from './EasSessionStore';
-import { describeExpiredEvidence, EasSessionResponse, expiredEvidence, isShenzhenGatewayLoginRedirect } from './EasSessionStatus';
+import { describeExpiredEvidence, EasSessionResponse, expiredEvidence,
+  isShenzhenGatewayLoginRedirect, isShenzhenTeachingLoginRedirect } from './EasSessionStatus';
 
 const TAG: string = 'HitaEasApi';
 const DOMAIN: number = 0x0000;
@@ -28,6 +30,7 @@ export class EasApiResponse implements EasSessionResponse {
   body: string = '';
   cookies: string = '';
   location: string = '';
+  shenzhenBase?: string;
 }
 
 export class EasApiClientOptions {
@@ -109,19 +112,24 @@ export class EasApiClient {
       }
       // 重登后的重试不能读缓存，否则可能拿回刚才那张失效页，把新会话又标成过期。
       const useCache: boolean = options.useCache && i === 0;
-      // 深圳 aTrust 网关失效时的重定向只能在第一跳识别；其他重定向照常跟随。
+      // 深圳的登录重定向必须在首跳识别，携带教务 Cookie 的请求只继续跟随同源跳转。
       const gatewayChecked: boolean = session.campus === EasCampus.SHENZHEN;
       let resp: EasApiResponse = await EasApiClient.doHttp(url, options.method, header, options.body,
         options.timeoutMs, useCache, options.followRedirects && !gatewayChecked && !directWeihai);
       if (gatewayChecked && resp.statusCode >= 300 && resp.statusCode < 400) {
-        const gatewayLogin: boolean = isShenzhenGatewayLoginRedirect(resp);
+        const gatewayLogin: boolean = isShenzhenGatewayLoginRedirect(resp) ||
+          isShenzhenTeachingLoginRedirect(resp, base);
         hilog.info(DOMAIN, TAG, 'Shenzhen redirect status=%{public}d gatewayLogin=%{public}s target=%{public}s',
           resp.statusCode, String(gatewayLogin), EasApiClient.redirectTarget(resp.location));
-        if (!gatewayLogin && options.followRedirects) {
-          resp = await EasApiClient.doHttp(url, options.method, header, options.body,
-            options.timeoutMs, useCache, true);
+        const target: string = /^\/(?![\/\\])/.test(resp.location) ? base + resp.location : resp.location;
+        if (!gatewayLogin && options.followRedirects && shenzhenTeachingBase(target) === base) {
+          const switchToGet: boolean = resp.statusCode === 303 ||
+            ((resp.statusCode === 301 || resp.statusCode === 302) && options.method === EasHttpMethod.POST);
+          resp = await EasApiClient.doHttp(target, switchToGet ? EasHttpMethod.GET : options.method,
+            header, switchToGet ? '' : options.body, options.timeoutMs, useCache, false);
         }
       }
+      if (gatewayChecked) resp.shenzhenBase = base;
       const evidence: string = expiredEvidence(resp);
       if (evidence.length > 0) {
         hilog.info(DOMAIN, TAG, 'Auth failure campus=%{public}s path=%{public}s status=%{public}d attempt=%{public}d evidence=%{public}s',
@@ -142,8 +150,9 @@ export class EasApiClient {
 
   /** 威海按培养层次及已登录线路访问；历史威海本科会话默认走 WebVPN。 */
   private dataBaseUrl(session: EasSession, cfg: EasCampusConfig): string {
-    if (session.campus.toString() === 'SHENZHEN' && session.webBaseUrl.length > 0) {
-      return session.webBaseUrl;
+    if (session.campus === EasCampus.SHENZHEN) {
+      return session.webBaseUrl === EasCampusUrls.SHENZHEN_DIRECT_BASE ?
+        EasCampusUrls.SHENZHEN_DIRECT_BASE : EasCampusUrls.SHENZHEN_PROXY_BASE;
     }
     if (session.campus.toString() === 'WEIHAI') {
       return weihaiDataBaseUrl(session);
@@ -181,6 +190,11 @@ export class EasApiClient {
 
   static async doHttp(url: string, method: EasHttpMethod, header: Map<string, string>, body: string,
     timeoutMs: number, useCache: boolean = true, followRedirects: boolean = true): Promise<EasApiResponse> {
+    if (!followRedirects && shenzhenTeachingBase(url).length > 0) {
+      const firstHopHeaders: Map<string, string> = new Map<string, string>(header);
+      if (!useCache) firstHopHeaders.set('Cache-Control', 'no-cache, no-store');
+      return EasApiClient.requestFirstHop(url, method, firstHopHeaders, body, timeoutMs);
+    }
     const httpRequest: http.HttpRequest = http.createHttp();
     const opts: http.HttpRequestOptions = {
       method: method === EasHttpMethod.POST ? http.RequestMethod.POST : http.RequestMethod.GET,
@@ -212,18 +226,42 @@ export class EasApiClient {
     }
   }
 
+  // Network Kit reports a redirect-limit error if maxRedirects is zero. Use the actual first response here.
+  static async requestFirstHop(url: string, method: EasHttpMethod, header: Map<string, string>, body: string,
+    timeoutMs: number): Promise<EasApiResponse> {
+    const out: EasApiResponse = new EasApiResponse();
+    let session: rcp.Session | undefined;
+    try {
+      session = rcp.createSession({
+        requestConfiguration: { transfer: { autoRedirect: false, timeout: { connectMs: timeoutMs, transferMs: timeoutMs } } }
+      });
+      const headers: rcp.RequestHeaders = EasApiClient.headerToObject(header);
+      const resp: rcp.Response = await session.fetch(new rcp.Request(url, method, headers,
+        body.length > 0 ? body : undefined));
+      out.statusCode = resp.statusCode;
+      out.body = resp.toString() ?? '';
+      out.cookies = EasApiClient.responseHeader(resp.headers, 'set-cookie');
+      out.location = EasApiClient.responseHeader(resp.headers, 'location');
+    } catch (_) {
+      // The caller handles a missing response as a transport failure.
+    } finally {
+      session?.close();
+    }
+    return out;
+  }
+
   private static responseHeader(header: Object, name: string): string {
     if (header === undefined || header === null) return '';
     const fields: Record<string, string | string[]> = header as Record<string, string | string[]>;
     for (const key of Object.keys(fields)) {
       if (key.toLowerCase() !== name) continue;
       const value: string | string[] = fields[key];
-      return Array.isArray(value) ? (value as string[]).join('\n') : String(value);
+      return Array.isArray(value) ? (value as string[]).join('\n') : (value ?? '');
     }
     return '';
   }
 
-  private static headerToObject(header: Map<string, string>): Object {
+  private static headerToObject(header: Map<string, string>): Record<string, string> {
     const o: Record<string, string> = {};
     header.forEach((value: string, key: string) => {
       o[key] = value;

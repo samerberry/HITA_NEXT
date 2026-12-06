@@ -5,6 +5,7 @@ import { ScheduleChangeSignal } from '../../../common/util/ScheduleChangeSignal'
 import { CalendarReminderOptions, CalendarSyncStore } from './CalendarSyncStore';
 import { ClassReminderStore } from './ClassReminderStore';
 import { ClassReminderScheduler } from './ClassReminderScheduler';
+import { ReminderLiveScheduler } from './ReminderLiveScheduler';
 import { CalendarExportResult, TimetableCalendarExporter } from './TimetableCalendarExporter';
 import { LearningTaskReminders } from '../../learning/LearningTaskReminders';
 
@@ -20,6 +21,7 @@ export class ScheduleSyncService {
 
   static async pauseForRestore(): Promise<void> {
     ScheduleSyncService.restorePaused = true;
+    await ReminderLiveScheduler.pause();
     clearTimeout(ScheduleSyncService.timer);
     await ScheduleSyncService.queue;
     await ScheduleSyncService.reminderWork.catch(() => {});
@@ -27,11 +29,13 @@ export class ScheduleSyncService {
   }
 
   static resumeAfterRestore(): void {
+    ReminderLiveScheduler.resume();
     ScheduleSyncService.restorePaused = false;
     ScheduleSyncService.schedule();
   }
 
   static attach(context: common.UIAbilityContext): void {
+    ReminderLiveScheduler.attach();
     ScheduleSyncService.context = context;
     ScheduleChangeSignal.subscribe('calendar-and-reminders', (): void => ScheduleSyncService.schedule());
     if (ScheduleSyncService.tick === -1) {
@@ -41,6 +45,7 @@ export class ScheduleSyncService {
   }
 
   static detach(): void {
+    ReminderLiveScheduler.detach();
     clearTimeout(ScheduleSyncService.timer);
     clearInterval(ScheduleSyncService.tick);
     ScheduleSyncService.timer = -1;
@@ -67,12 +72,7 @@ export class ScheduleSyncService {
   static async options(context: common.Context): Promise<CalendarReminderOptions> {
     const store: ClassReminderStore = ClassReminderStore.getInstance();
     await store.init(context);
-    const options: CalendarReminderOptions = new CalendarReminderOptions();
-    options.classes = await store.loadEnabled(true);
-    options.exams = await store.loadExamEnabled();
-    options.classMinutes = await store.loadLeadMinutes(true);
-    options.examMinutes = await store.loadExamLeadMinutes();
-    return options;
+    return store.options();
   }
 
   static async enable(context: common.UIAbilityContext, timetable: EasTimetable): Promise<CalendarExportResult> {

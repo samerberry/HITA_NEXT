@@ -1,5 +1,6 @@
 {
   "color": [
+    { "name": "hita_live_capsule", "value": "#000000" },
     { "name": "hita_press_glow_edge", "value": "#00FFFFFF" },
     { "name": "widget_background", "value": "#FFFFFF" },
     { "name": "widget_event_glass", "value": "#A8FFFFFF" },

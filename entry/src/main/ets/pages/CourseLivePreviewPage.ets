@@ -1,5 +1,6 @@
 import { liveViewManager } from '@kit.LiveViewKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
+import { pushService } from '@kit.PushKit';
 import { common, wantAgent } from '@kit.AbilityKit';
 import { display } from '@kit.ArkUI';
 import { HitaDesign } from '../common/theme/HitaDesign';
@@ -10,9 +11,9 @@ import { ImmersiveHeader } from '../common/components/ImmersiveHeader';
 import { CompatibleMaterialModifier } from '../common/theme/CompatibleMaterialModifier';
 import { HitaButton, HitaButtonVariant } from '../common/components/HitaButton';
 import { ClassReminderStore } from '../feature/timetable/data/ClassReminderStore';
+import { LivePhase as Phase, TimetableLiveCard } from '../feature/timetable/data/TimetableLiveCard';
 
 interface PreviewParams { leadMinutes?: number; }
-enum Phase { Before, During, After }
 enum Surface { Capsule, Card, Detail }
 const SAMPLE_CLASSROOM = '正心楼 301 教室（东侧入口）';
 const CLASS_START_MINUTE = 8 * 60;
@@ -31,14 +32,17 @@ struct CourseLivePreviewPage {
   @State private stage: Phase = Phase.Before;
   @State private surface: Surface = Surface.Capsule;
   @State private lead: number = 15;
-  @State private remainingMinutes: number = CLASS_END_MINUTE - CLASS_START_MINUTE;
+  @State private remainingMs: number = 15 * MINUTE_MS;
   @State private cutoutWidth: number = 0;
   @State private busy: boolean = false;
   @State private systemActive: boolean = false;
   @State private feedback: string = '';
+  @State private showDeviceSetup: boolean = false;
+  @State private gettingToken: boolean = false;
+  @State private tokenFeedback: string = '';
   private sequence: number = 0;
   private closing: boolean = false;
-  private classEndsAt: number = 0;
+  private classStartsAt: number = 0;
   private minuteTimer: number = -1;
   private readonly liveId: number = 18764012;
 
@@ -48,6 +52,8 @@ struct CourseLivePreviewPage {
     if (params && params.leadMinutes !== undefined && ClassReminderStore.validLeadMinutes(params.leadMinutes)) {
       this.lead = params.leadMinutes;
     }
+    this.classStartsAt = Date.now() + this.lead * MINUTE_MS;
+    this.refreshCountdown();
   }
 
   private async readCutoutWidth(): Promise<void> {
@@ -74,7 +80,7 @@ struct CourseLivePreviewPage {
   }
 
   onPageShow(): void {
-    if (this.stage === Phase.During) this.refreshCountdown();
+    if (this.classStartsAt > 0) this.refreshCountdown();
   }
 
   private clearMinuteTimer(): void {
@@ -84,52 +90,44 @@ struct CourseLivePreviewPage {
 
   private refreshCountdown(): void {
     this.clearMinuteTimer();
-    if (this.closing || this.stage !== Phase.During) return;
+    if (this.closing || this.stage === Phase.After) return;
     if (this.busy) {
       this.minuteTimer = setTimeout(() => this.refreshCountdown(), 1000);
       return;
     }
-    const leftMs = this.classEndsAt - Date.now();
-    if (leftMs <= 0) {
+    const now = Date.now();
+    const end = this.classStartsAt + (CLASS_END_MINUTE - CLASS_START_MINUTE) * MINUTE_MS;
+    if (now >= end) {
       this.select(Phase.After);
       return;
     }
-    const minutes = Math.ceil(leftMs / MINUTE_MS);
-    if (this.remainingMinutes !== minutes) {
-      this.remainingMinutes = minutes;
-      if (this.systemActive) void this.publish(Phase.During);
-    }
-    this.minuteTimer = setTimeout(() => this.refreshCountdown(), leftMs - (minutes - 1) * MINUTE_MS);
+    const stage = now < this.classStartsAt ? Phase.Before : Phase.During;
+    const remaining = (stage === Phase.Before ? this.classStartsAt : end) - now;
+    const changed = this.stage !== stage || Math.ceil(this.remainingMs / MINUTE_MS) !== Math.ceil(remaining / MINUTE_MS);
+    this.stage = stage;
+    this.remainingMs = remaining;
+    if (changed && this.systemActive) void this.publish(stage);
+    const unit = stage === Phase.Before ? 1000 : MINUTE_MS;
+    this.minuteTimer = setTimeout(() => this.refreshCountdown(), (remaining - 1) % unit + 1);
   }
 
   private time(): string {
-    if (this.stage === Phase.Before) return clockText(CLASS_START_MINUTE - this.lead);
-    if (this.stage === Phase.During) return clockText(CLASS_END_MINUTE - this.remainingMinutes);
+    const minutes = Math.ceil(this.remainingMs / MINUTE_MS);
+    if (this.stage === Phase.Before) return clockText(CLASS_START_MINUTE - minutes);
+    if (this.stage === Phase.During) return clockText(CLASS_END_MINUTE - minutes);
     return clockText(CLASS_END_MINUTE);
   }
 
-  private capsuleTitle(stage: Phase): string {
-    if (stage === Phase.During) return '上课中';
-    return stage === Phase.Before ? this.lead.toString() + '分钟后' : '下课';
-  }
-
-  private capsuleContent(stage: Phase): string {
-    if (stage === Phase.During) return '剩余' + this.remainingMinutes.toString() + '分钟';
-    return stage === Phase.Before ? SAMPLE_CLASSROOM : clockText(CLASS_END_MINUTE);
-  }
-
-  private title(stage: Phase): string {
-    return ['即将上课', '上课中', '本节结束'][stage] + ' · 高等数学';
-  }
-
-  private subtitle(stage: Phase): string {
-    return SAMPLE_CLASSROOM + ' · ' +
-      (stage === Phase.Before ? clockText(CLASS_START_MINUTE) + ' 上课' : clockText(CLASS_END_MINUTE) + ' 下课');
+  private card(stage: Phase, remaining: number = this.remainingMs): TimetableLiveCard {
+    return new TimetableLiveCard(stage, false, '高等数学', SAMPLE_CLASSROOM,
+      clockText(CLASS_START_MINUTE), clockText(CLASS_END_MINUTE), remaining);
   }
 
   private async publish(stage: Phase): Promise<void> {
     if (this.busy) return;
     this.busy = true;
+    this.showDeviceSetup = false;
+    this.tokenFeedback = '';
     try {
       const ending = stage === Phase.After;
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -138,21 +136,10 @@ struct CourseLivePreviewPage {
         operationType: wantAgent.OperationType.START_ABILITY, requestCode: this.liveId,
         wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
       });
-      const capsule: liveViewManager.TextCapsule = {
-        type: liveViewManager.CapsuleType.CAPSULE_TYPE_TEXT, status: ending ? -1 : 1,
-        icon: 'course_live_icon.png',
-        backgroundColor: '#' + (context.resourceManager.getColorSync(HitaColors.primaryFill.id) >>> 0)
-          .toString(16).padStart(8, '0'),
-        title: this.capsuleTitle(stage),
-        content: this.capsuleContent(stage),
-        isContentDisplayed: true
-      };
-      const payload: liveViewManager.LiveView = {
-        id: this.liveId, event: 'SCHEDULE', sequence: ++this.sequence, isMute: true,
-        liveViewData: { primary: { clickAction: action, title: this.title(stage),
-          layoutData: { layoutType: liveViewManager.LayoutType.LAYOUT_TYPE_DEFAULT },
-          content: [{ text: this.subtitle(stage) }], keepTime: 0 }, capsule: capsule }
-      };
+      const end = this.classStartsAt + (CLASS_END_MINUTE - CLASS_START_MINUTE) * MINUTE_MS;
+      const remaining = (stage === Phase.Before ? this.classStartsAt : end) - Date.now();
+      const payload = this.card(stage, remaining).liveView(context, action, this.liveId);
+      payload.sequence = ++this.sequence;
       let result: liveViewManager.LiveViewResult;
       if (ending) {
         result = await liveViewManager.stopLiveView(payload);
@@ -177,7 +164,13 @@ struct CourseLivePreviewPage {
     } catch (error) {
       const code = (error as BusinessError).code;
       console.warn('CourseLivePreview: ' + String(code) + ' ' + (error as BusinessError).message);
-      if (code === 1003500005) this.feedback = '当前应用尚未开通实况窗调测权益。';
+      if (code === 1003500005) {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        this.showDeviceSetup = context.applicationInfo.debug;
+        this.feedback = this.showDeviceSetup ?
+          '这台设备的实况窗权益尚未生效（1003500005）。请在开发者中心「推送服务 → 配置 → 实况窗 → 调测设备管理」添加本机 Push Token，满 24 小时后重试。' :
+          '系统尚未放行课程提醒的实况窗权益（1003500005）。';
+      }
       else if (code === 1003500004) this.feedback = '此设备上的应用实况窗开关已关闭。';
       else if (code === 401) this.feedback = '系统未接受这节课的实况窗参数（401）。';
       else this.feedback = '系统实况窗未能完成操作（' + String(code) + '）。';
@@ -187,13 +180,33 @@ struct CourseLivePreviewPage {
     }
   }
 
+  private async copyDeviceToken(): Promise<void> {
+    if (this.gettingToken || !this.showDeviceSetup) return;
+    this.gettingToken = true;
+    this.tokenFeedback = '';
+    try {
+      const token = await pushService.getToken();
+      if (!token) {
+        this.tokenFeedback = '推送服务没有返回本机 Token，请检查项目是否已开通推送服务。';
+        return;
+      }
+      await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, token));
+      this.tokenFeedback = '本机 Push Token 已复制，可粘贴到调测设备管理。';
+    } catch (error) {
+      this.tokenFeedback = '未能复制 Push Token（' + String((error as BusinessError).code) +
+        '）。请确认项目已开通推送服务并检查网络。';
+    } finally {
+      this.gettingToken = false;
+    }
+  }
+
   private select(stage: Phase): void {
     if (this.busy || stage === this.stage) return;
     this.stage = stage;
     this.clearMinuteTimer();
-    if (stage === Phase.During) {
-      this.remainingMinutes = CLASS_END_MINUTE - CLASS_START_MINUTE;
-      this.classEndsAt = Date.now() + this.remainingMinutes * MINUTE_MS;
+    if (stage !== Phase.After) {
+      this.classStartsAt = Date.now() + (stage === Phase.Before ? this.lead * MINUTE_MS : 0);
+      this.remainingMs = (stage === Phase.Before ? this.lead : CLASS_END_MINUTE - CLASS_START_MINUTE) * MINUTE_MS;
       this.refreshCountdown();
     }
     if (this.surface === Surface.Detail) this.surface = Surface.Card;
@@ -209,33 +222,33 @@ struct CourseLivePreviewPage {
         Row({ space: HitaDesign.space2xs }) {
           Image($r('app.media.app_icon')).width(HitaDesign.iconMd).height(HitaDesign.iconMd)
             .borderRadius(HitaDesign.radiusMd);
-          Text(this.capsuleTitle(this.stage)).fontSize(HitaDesign.caption).fontWeight(FontWeight.Medium)
+          Text(this.card(this.stage).capsuleTitle).fontSize(HitaDesign.caption).fontWeight(FontWeight.Medium)
             .minFontSize(HitaDesign.label).maxFontSize(HitaDesign.caption)
             .maxLines(1).layoutWeight(1).fontColor(HitaColors.onPrimary);
         }.layoutWeight(1);
         Blank().width(Math.max(HitaDesign.spaceXs, this.cutoutWidth)).flexShrink(0);
         if (this.stage === Phase.Before) {
-          Text(this.capsuleContent(this.stage)).fontSize(HitaDesign.caption).fontColor(HitaColors.onPrimary)
+          Text(this.card(this.stage).capsuleContent).fontSize(HitaDesign.caption).fontColor(HitaColors.onPrimary)
             .maxLines(1).layoutWeight(1).textAlign(TextAlign.Center).textOverflow({ overflow: TextOverflow.MARQUEE })
             .marqueeOptions({ start: true, loop: 2 });
         } else {
-          Text(this.capsuleContent(this.stage)).fontSize(HitaDesign.caption).fontColor(HitaColors.onPrimary)
+          Text(this.card(this.stage).capsuleContent).fontSize(HitaDesign.caption).fontColor(HitaColors.onPrimary)
             .minFontSize(HitaDesign.label).maxFontSize(HitaDesign.caption)
             .maxLines(1).layoutWeight(1).textAlign(TextAlign.Center);
         }
       }.width('100%').constraintSize({ maxWidth: PREVIEW_CAPSULE_MAX_WIDTH })
       .padding({ left: HitaDesign.spaceXs, right: HitaDesign.spaceXs, top: HitaDesign.space2xs,
-        bottom: HitaDesign.space2xs }).borderRadius(HitaDesign.heroRadius).backgroundColor(Color.Black)
-      .accessibilityText(this.capsuleTitle(this.stage) + '，' + this.capsuleContent(this.stage) + '，展开卡片')
+        bottom: HitaDesign.space2xs }).borderRadius(HitaDesign.heroRadius).backgroundColor(HitaColors.liveCapsule)
+      .accessibilityText(this.card(this.stage).capsuleTitle + '，' + this.card(this.stage).capsuleContent + '，展开卡片')
       .onClick(() => { this.surface = Surface.Card; });
     } else if (this.surface === Surface.Card) {
       Row({ space: HitaDesign.spaceSm }) {
         Image($r('app.media.app_icon')).width(HitaDesign.listIconSize).height(HitaDesign.listIconSize)
           .borderRadius(HitaDesign.radiusLg);
         Column({ space: HitaDesign.space2xs }) {
-          Text(this.title(this.stage)).fontSize(HitaDesign.body).fontWeight(FontWeight.Medium)
+          Text(this.card(this.stage).title).fontSize(HitaDesign.body).fontWeight(FontWeight.Medium)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor(HitaColors.onSurface);
-          Text(this.subtitle(this.stage)).fontSize(HitaDesign.caption).maxLines(1)
+          Text(this.card(this.stage).subtitle).fontSize(HitaDesign.caption).maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor(HitaColors.onSurfaceVariant);
         }.layoutWeight(1).alignItems(HorizontalAlign.Start);
       }.width('100%').padding(HitaDesign.inset).backgroundColor($r('app.color.hita_surface'))
@@ -289,6 +302,13 @@ struct CourseLivePreviewPage {
             onTap: (): void => { void this.publish(this.systemActive ? Phase.After : this.stage); } });
           if (this.feedback.length > 0) {
             Text(this.feedback).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant);
+          }
+          if (this.showDeviceSetup) {
+            HitaButton({ label: '复制本机 Push Token', variant: HitaButtonVariant.SECONDARY,
+              disabled: this.gettingToken || this.busy, onTap: (): void => { void this.copyDeviceToken(); } });
+            if (this.tokenFeedback) {
+              Text(this.tokenFeedback).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant);
+            }
           }
         }.width('100%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth }).alignItems(HorizontalAlign.Start)
         .padding(HitaDesign.inset);

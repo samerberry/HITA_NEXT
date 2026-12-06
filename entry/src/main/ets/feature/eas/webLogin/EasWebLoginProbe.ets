@@ -230,6 +230,10 @@ export function hasRequiredCookiesFor(cookies: Map<string, string>, url: string,
  * authentication/require，且 (path 空或'/'或含 authentication/main|student_index|user/me|
  * xszykb|xsxk) 且具深圳 Web 会话 Cookie（L46-158）。 */
 export function isShenzhenAuthenticatedPage(url: string, cookies: Map<string, string>): boolean {
+  return isShenzhenTeachingPage(url) && hasShenzhenWebSessionCookies(cookies);
+}
+
+export function isShenzhenTeachingPage(url: string): boolean {
   const host: string = hostOf(url);
   if (host !== 'jw.hitsz.edu.cn' && host !== 'jw-hitsz-edu-cn.hitsz.edu.cn') {
     return false;
@@ -239,10 +243,9 @@ export function isShenzhenAuthenticatedPage(url: string, cookies: Map<string, st
     path.indexOf('authentication/require') >= 0) {
     return false;
   }
-  const authedPath: boolean = path.length === 0 || path === '/' ||
+  return path.length === 0 || path === '/' ||
     path.indexOf('authentication/main') >= 0 || path.indexOf('student_index') >= 0 ||
     path.indexOf('user/me') >= 0 || path.indexOf('xszykb') >= 0 || path.indexOf('xsxk') >= 0;
-  return authedPath && hasShenzhenWebSessionCookies(cookies);
 }
 
 /**

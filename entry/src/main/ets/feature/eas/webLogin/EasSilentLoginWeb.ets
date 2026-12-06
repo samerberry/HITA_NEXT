@@ -32,6 +32,9 @@ function silentLoginWeb(params: EasSilentWebParams) {
     .mixedMode(MixedMode.All)
     .multiWindowAccess(true)
     .allowWindowOpenMethod(true)
+    .onOverrideUrlLoading((request: WebResourceRequest): boolean => {
+      return request.isMainFrame() && params.login.redirectInsecureShenzhenPage(request.getRequestUrl());
+    })
     .onWindowNew((event) => {
       params.login.windowNew(event !== undefined && event !== null && event.targetUrl ? event.targetUrl : '');
     })
