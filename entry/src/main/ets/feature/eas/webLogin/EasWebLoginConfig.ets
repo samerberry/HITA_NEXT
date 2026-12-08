@@ -18,6 +18,7 @@ export class EasCampusUrls {
   static readonly BENBU_BASE: string = 'http://i-hit-edu-cn.vpn.hit.edu.cn:1080';
   static readonly JWTS_BASE: string = 'http://jwts-hit-edu-cn.vpn.hit.edu.cn:1080';
   static readonly GRADUATE_BASE: string = 'http://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080';
+  static readonly GRADUATE_COURSE_BASE: string = 'http://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080';
   static readonly EELABINFO_URL: string = 'http://eelabinfo-hit-edu-cn.vpn.hit.edu.cn:1080';
   /** 实验教学管理系统（sjjx）：经 jwts 的 /loginsysj/loginSygl 桥接后使用 */
   static readonly SJJX_BASE: string = 'http://sjjx-hit-edu-cn.vpn.hit.edu.cn:1080';
