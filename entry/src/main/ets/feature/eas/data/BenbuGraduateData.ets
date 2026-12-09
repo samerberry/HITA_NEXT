@@ -2,7 +2,7 @@ import { EasTimePeriodInDay } from '../../../common/model/timetable/TimetableMod
 import { BenbuExperimentService } from '../BenbuExperimentService';
 import { EasApiClient, EasApiClientOptions, EasApiResponse, EasHttpMethod, EasUserAgentFallback } from '../EasApiClient';
 import { EasCampus, EasSession } from '../EasSession';
-import { isExpiredEasResponse } from '../EasSessionStatus';
+import { benbuGraduateRedirectEvidence, isExpiredEasResponse } from '../EasSessionStatus';
 import { EasCourseItem, EasCourseScoreItem, EasTermItem } from '../model/EasModels';
 import { easWebLoginConfigFor, EasCampusUrls } from '../webLogin/EasWebLoginConfig';
 import { EasLegacyTimetableParser } from './EasLegacyTimetableParser';
@@ -12,7 +12,6 @@ const COURSE_ORIGIN: string = EasCampusUrls.GRADUATE_COURSE_BASE;
 const TIMETABLE_ENTRY: string = '/yjsgl/outInterface/grkb';
 const GRADE_ENTRY: string = '/yjsgl/outInterface/cjcx';
 const GRADE_PAGE: string = '/xscjb/queryXscjbByXh';
-const PROFILE: string = '/yjsgl/common/getXsJbxx?sf_request_type=ajax';
 const DAYS: string[] = ['MON', 'TUES', 'WED', 'THUR', 'FRI', 'SAT', 'SUN'];
 const SEASONS: string[] = ['秋', '春', '夏', '冬'];
 const ORDINALS: string[] = ['一', '二', '三', '四'];
@@ -29,6 +28,7 @@ export class BenbuGraduateScores {
 }
 
 export class BenbuGraduateData {
+  static readonly PROFILE_PATH: string = '/yjsgl/common/getXsJbxx?sf_request_type=ajax';
   private readonly api: EasApiClient;
 
   constructor(api: EasApiClient) {
@@ -36,16 +36,41 @@ export class BenbuGraduateData {
   }
 
   async verify(session: EasSession, timeoutMs: number): Promise<EasApiResponse> {
-    return this.portal(session, PROFILE, EasHttpMethod.POST, timeoutMs);
+    return this.portal(session, BenbuGraduateData.PROFILE_PATH, EasHttpMethod.POST, timeoutMs);
+  }
+
+  static async verifyLogin(cookies: Map<string, string>, timeoutMs: number): Promise<EasApiResponse> {
+    const headers: Map<string, string> = BenbuGraduateData.portalHeaders(EasHttpMethod.POST);
+    headers.set('Cookie', EasSession.buildCookieHeader(cookies));
+    const response: EasApiResponse = await EasApiClient.doHttp(
+      EasCampusUrls.GRADUATE_BASE + BenbuGraduateData.PROFILE_PATH,
+      EasHttpMethod.POST, headers, '', timeoutMs, false, false);
+    if (BenbuGraduateData.studentId(response).length > 0) {
+      BenbuExperimentService.mergeCookies(cookies, response.cookies || '');
+    }
+    return response;
   }
 
   static studentId(response: EasApiResponse): string {
+    if (response.statusCode !== 200) return '';
     try {
       const root = JSON.parse(response.body) as BenbuRow;
       const module = root['module'] as BenbuRow;
       const identity = module['data'] as BenbuRow;
       const studentId: string = String(identity['XH'] ?? '').trim();
       return root['isSuccess'] === true && /^[A-Za-z0-9-]{4,32}$/.test(studentId) ? studentId : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  static studentName(response: EasApiResponse): string {
+    if (BenbuGraduateData.studentId(response).length === 0) return '';
+    try {
+      const root = JSON.parse(response.body) as BenbuRow;
+      const module = root['module'] as BenbuRow;
+      const identity = module['data'] as BenbuRow;
+      return String(identity['XM'] ?? '').trim();
     } catch (_) {
       return '';
     }
@@ -77,7 +102,7 @@ export class BenbuGraduateData {
     await this.bridge(session, TIMETABLE_ENTRY, cookies);
     const current: boolean = term.isCurrent;
     const path: string = current ? '/kbgl/queryXsckcb' : '/kbgl/queryXsckcbyy';
-    const body: string = await this.coursePage(path + '?xh=' + encodeURIComponent(id) +
+    const body: string = await this.coursePage(session, path + '?xh=' + encodeURIComponent(id) +
       '&xnxq=' + encodeURIComponent(term.getCode()) + (current ? '&ys=1' : ''), cookies, '/kbgl/queryxskbxsy');
     return BenbuGraduateData.parseTimetable(body);
   }
@@ -89,7 +114,7 @@ export class BenbuGraduateData {
     const entry: string = await this.bridge(session, GRADE_ENTRY + query, cookies);
     let items: EasCourseScoreItem[] | undefined = parseLegacyScores(entry, term, false);
     if (items === undefined) {
-      items = parseLegacyScores(await this.coursePage(GRADE_PAGE + query, cookies, GRADE_PAGE), term, false);
+      items = parseLegacyScores(await this.coursePage(session, GRADE_PAGE + query, cookies, GRADE_PAGE), term, false);
     }
     if (items === undefined) throw new Error('未识别到本部研究生成绩表，请稍后重试');
     const result: BenbuGraduateScores = new BenbuGraduateScores();
@@ -134,15 +159,20 @@ export class BenbuGraduateData {
     options.timeoutMs = timeoutMs;
     options.useCache = false;
     options.followRedirects = false;
-    options.extraHeaders = BenbuGraduateData.headers(method === EasHttpMethod.POST);
+    options.extraHeaders = BenbuGraduateData.portalHeaders(method);
     return this.api.request(session, easWebLoginConfigFor(session.campus, session.getStudentType()), path, options);
   }
 
   private async bridge(session: EasSession, entry: string, cookies: Map<string, string>): Promise<string> {
     let response: EasApiResponse = await this.portal(session, entry, EasHttpMethod.GET);
+    // The two VPN services share gateway authentication but issue separate application sessions.
+    const gatewayToken: string = session.webCookies.get('sdp_user_token') ?? '';
+    if (gatewayToken.trim().length > 0) cookies.set('sdp_user_token', gatewayToken);
     let base: string = EasCampusUrls.GRADUATE_BASE;
+    let currentUrl: string = base + entry;
     const deadline: number = Date.now() + 20000;
     for (let i: number = 0; i < 6; i++) {
+      if (i > 0) await BenbuGraduateData.recordExpiryIfNeeded(session, currentUrl, response);
       BenbuGraduateData.expectSession(response);
       if (response.statusCode < 300 || response.statusCode >= 400) {
         BenbuGraduateData.expectOk(response);
@@ -157,22 +187,26 @@ export class BenbuGraduateData {
         break;
       }
       const destination: string = location.startsWith('/') ? base + location : location;
+      currentUrl = destination;
       const headers: Map<string, string> = BenbuGraduateData.headers(false);
       headers.set('Cookie', EasSession.buildCookieHeader(cookies));
       const remaining: number = deadline - Date.now();
       if (remaining <= 0) break;
       response = await EasApiClient.doHttp(destination, EasHttpMethod.GET, headers, '', remaining, false, false);
-      BenbuExperimentService.mergeCookies(cookies, response.cookies);
+      BenbuExperimentService.mergeCookies(cookies, response.cookies || '');
     }
     throw new Error('本部研究生课程系统连接失败，请稍后重试');
   }
 
-  private async coursePage(path: string, cookies: Map<string, string>, referer: string): Promise<string> {
+  private async coursePage(session: EasSession, path: string, cookies: Map<string, string>,
+    referer: string): Promise<string> {
     const headers: Map<string, string> = BenbuGraduateData.headers(path.startsWith('/kbgl/'));
     headers.set('Referer', COURSE_ORIGIN + referer);
     headers.set('Cookie', EasSession.buildCookieHeader(cookies));
-    const response: EasApiResponse = await EasApiClient.doHttp(COURSE_ORIGIN + path, EasHttpMethod.GET,
+    const targetUrl: string = COURSE_ORIGIN + path;
+    const response: EasApiResponse = await EasApiClient.doHttp(targetUrl, EasHttpMethod.GET,
       headers, '', 20000, false, false);
+    await BenbuGraduateData.recordExpiryIfNeeded(session, targetUrl, response);
     BenbuGraduateData.expectOk(response);
     return response.body;
   }
@@ -185,9 +219,21 @@ export class BenbuGraduateData {
     return headers;
   }
 
+  private static portalHeaders(method: EasHttpMethod): Map<string, string> {
+    const post: boolean = method === EasHttpMethod.POST;
+    const headers: Map<string, string> = BenbuGraduateData.headers(post);
+    if (post) headers.set('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
+    return headers;
+  }
+
+  private static async recordExpiryIfNeeded(session: EasSession, url: string, response: EasApiResponse): Promise<void> {
+    if (isExpiredEasResponse(response) || benbuGraduateRedirectEvidence(response).length > 0) {
+      await EasApiClient.recordAuthFailure(session, url, response);
+    }
+  }
+
   private static expectSession(response: EasApiResponse): void {
-    const location: string = response.location ?? '';
-    if (isExpiredEasResponse(response) || /\/(?:common\/(?:login|casLogin)|authserver\/login)(?:[/?#]|$)/i.test(location)) {
+    if (isExpiredEasResponse(response) || benbuGraduateRedirectEvidence(response).length > 0) {
       throw new Error('教务会话已失效，请重新登录');
     }
   }
@@ -250,9 +296,10 @@ export class BenbuGraduateData {
     } catch (_) {
       throw BenbuGraduateData.invalidTimetable();
     }
-    if (!Array.isArray(raw)) throw BenbuGraduateData.invalidTimetable();
+    const rows: Object[] | undefined = BenbuGraduateData.timetableRows(raw, 0);
+    if (rows === undefined) throw BenbuGraduateData.invalidTimetable();
     const result: EasCourseItem[] = [];
-    for (const row of raw as BenbuRow[]) {
+    for (const row of rows as BenbuRow[]) {
       if (!row || typeof row !== 'object') throw BenbuGraduateData.invalidTimetable();
       const period: number[] = BenbuGraduateData.period(String(row['JCMC'] ?? row['jcmc'] ?? ''));
       for (let day: number = 0; day < DAYS.length; day++) {
@@ -267,6 +314,20 @@ export class BenbuGraduateData {
       }
     }
     return result;
+  }
+
+  private static timetableRows(value: Object, depth: number): Object[] | undefined {
+    if (!value || typeof value !== 'object' || depth > 3) return undefined;
+    if (Array.isArray(value)) return value as Object[];
+    const obj = value as BenbuRow;
+    for (const key of ['data', 'rows', 'content', 'result']) {
+      const nested: Object | undefined = obj[key];
+      if (nested !== undefined && nested !== null) {
+        const found: Object[] | undefined = BenbuGraduateData.timetableRows(nested, depth + 1);
+        if (found !== undefined) return found;
+      }
+    }
+    return undefined;
   }
 
   private static meetings(line: string, day: number, period: number[]): EasCourseItem[] {

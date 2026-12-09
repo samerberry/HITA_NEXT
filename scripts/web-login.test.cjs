@@ -978,14 +978,40 @@ test('Benbu completed verification cannot finish after navigation back to CAS', 
 
 test('Benbu graduate final page retries late cookies without entering undergraduate token flow', async () => {
   const h = setup();
+  const profileUrl = h.urls.GRADUATE_BASE + '/yjsgl/common/getXsJbxx?sf_request_type=ajax';
+  h.state.onHttp = url => url === profileUrl ? {
+    responseCode: 200,
+    header: { 'Set-Cookie': ['JSESSIONID=graduate-refreshed; Path=/'] },
+    result: '{"isSuccess":true,"module":{"data":{"XH":"SYNTH101","XM":"示例研究生"}}}'
+  } : undefined;
   h.ctrl.start('BENBU', '2');
   await h.page(h.urls.GRADUATE_BASE + '/xs/index');
-  h.state.cookie = 'JSESSIONID=graduate; sdp_user_token=graduate-token';
+  h.state.fetchCookie = async url => 'JSESSIONID=' + (url === profileUrl ? 'graduate' : 'landing-page') +
+    '; sdp_user_token=graduate-token';
   await h.tick(600);
   assert.equal(h.state.finished.length, 1);
   assert.equal(h.state.finished[0].getStudentType(), '2');
+  assert.equal(h.state.finished[0].stuId, 'SYNTH101');
+  assert.equal(h.state.finished[0].username, 'SYNTH101');
+  assert.equal(h.state.finished[0].name, '示例研究生');
+  assert.equal(h.state.finished[0].webCookies.get('JSESSIONID'), 'graduate-refreshed');
+  assert.equal(h.state.httpCalls[0].options.header.Cookie, 'JSESSIONID=graduate; sdp_user_token=graduate-token');
+  assert.equal(h.state.httpCalls[0].options.autoRedirect, false);
   assert.equal(h.state.benbuRequests ?? 0, 0);
   assert.equal(h.state.navigations.length, 0);
+});
+
+test('Benbu graduate login keeps the Web open when the portal rejects otherwise complete cookies', async () => {
+  const h = setup();
+  h.state.cookie = 'JSESSIONID=stale; sdp_user_token=fixture';
+  h.state.onHttp = () => ({ responseCode: 302, header: { Location: '/common/login?service=fixture' } });
+  h.ctrl.start('BENBU', '2');
+  await h.page(h.urls.GRADUATE_BASE + '/xs/index');
+  await h.tick(2000);
+  assert.equal(h.state.requests, 3);
+  assert.equal(h.state.finished.length, 0);
+  assert.match(h.state.errors.at(-1), /本部研究生教务会话尚未就绪/);
+  h.ctrl.stop();
 });
 
 test('Benbu successful EAS login survives optional laboratory navigation errors', async () => {

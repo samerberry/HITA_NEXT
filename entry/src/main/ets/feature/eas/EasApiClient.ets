@@ -10,11 +10,12 @@
 import { http } from '@kit.NetworkKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { EasCampusConfig, EasCampusUrls, EasUserAgent, isWeihaiDirect, shenzhenTeachingBase,
   weihaiDataBaseUrl } from './webLogin/EasWebLoginConfig';
 import { EasCampus, EasSession } from './EasSession';
 import { EasSessionStore } from './EasSessionStore';
-import { describeExpiredEvidence, EasSessionResponse, expiredEvidence,
+import { benbuGraduateRedirectEvidence, describeExpiredEvidence, EasSessionResponse, expiredEvidence,
   isShenzhenGatewayLoginRedirect, isShenzhenTeachingLoginRedirect } from './EasSessionStatus';
 
 const TAG: string = 'HitaEasApi';
@@ -135,7 +136,8 @@ export class EasApiClient {
         }
       }
       if (gatewayChecked) resp.shenzhenBase = base;
-      const evidence: string = expiredEvidence(resp);
+      const evidence: string = (isBenbuGraduateUrl(url) ? benbuGraduateRedirectEvidence(resp) : '') ||
+        expiredEvidence(resp);
       if (evidence.length > 0) {
         hilog.info(DOMAIN, TAG, 'Auth failure campus=%{public}s path=%{public}s status=%{public}d attempt=%{public}d evidence=%{public}s',
           session.campus.toString(), EasApiClient.redirectTarget(path), resp.statusCode, i, evidence);
@@ -151,6 +153,19 @@ export class EasApiClient {
       return resp;
     }
     return new EasApiResponse(); // 理论不可达
+  }
+
+  /** Record authentication failures discovered on multi-hop course bridge requests that bypass request(). */
+  static async recordAuthFailure(session: EasSession, url: string, resp: EasApiResponse): Promise<void> {
+    const evidence: string = (isBenbuGraduateUrl(url) ? benbuGraduateRedirectEvidence(resp) : '') ||
+      expiredEvidence(resp);
+    if (evidence.length === 0) return;
+    const rawPath: string = url.replace(/^https?:\/\/[^\/]+/, '') || '/';
+    const target: string = EasApiClient.redirectTarget(rawPath);
+    hilog.warn(DOMAIN, TAG, 'Marking session expired campus=%{public}s path=%{public}s evidence=%{public}s',
+      session.campus.toString(), target, evidence);
+    await EasSessionStore.getInstance().markExpired(session,
+      describeExpiredEvidence(evidence) + '（' + target + '）');
   }
 
   /** 威海按培养层次及已登录线路访问；历史威海本科会话默认走 WebVPN。 */
@@ -249,8 +264,12 @@ export class EasApiClient {
       out.body = resp.toString() ?? '';
       out.cookies = EasApiClient.responseHeader(resp.headers, 'set-cookie');
       out.location = EasApiClient.responseHeader(resp.headers, 'location');
-    } catch (_) {
-      // The caller handles a missing response as a transport failure.
+    } catch (error) {
+      if (isBenbuGraduateUrl(url)) {
+        const code: number = (error as BusinessError)?.code ?? 0;
+        hilog.warn(DOMAIN, TAG, 'Benbu graduate first hop failed method=%{public}s host=%{public}s code=%{public}d',
+          method, url.split('/')[2], code);
+      }
     } finally {
       session?.close();
     }

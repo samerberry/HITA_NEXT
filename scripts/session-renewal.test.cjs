@@ -47,8 +47,20 @@ function setup() {
   const http = {
     RequestMethod: { GET: 'GET', POST: 'POST' }, HttpDataType: { STRING: 'STRING' },
     createHttp: () => ({
-      request: async () => ({ responseCode: 200, result: terms }),
+      request: async (url, options) => state.onHttp?.(url, options) ?? ({ responseCode: 200, result: terms }),
       destroy() {}
+    })
+  };
+  const rcp = {
+    Request: class {
+      constructor(url, method, headers) { Object.assign(this, { url, method, headers }); }
+    },
+    createSession: () => ({
+      fetch: async ({ url, method, headers }) => {
+        const res = (await state.onHttp?.(url, { method, header: headers })) ?? { responseCode: 200, result: terms };
+        return { statusCode: res.responseCode, headers: res.header ?? {}, toString: () => res.result ?? '' };
+      },
+      close() {}
     })
   };
   const appState = new Map();
@@ -61,6 +73,7 @@ function setup() {
     const localRequire = name => {
       if (name === '@kit.ArkWeb') return { webview };
       if (name === '@kit.NetworkKit') return { http };
+      if (name === '@kit.RemoteCommunicationKit') return { rcp };
       if (name === '@kit.ArkTS') return { url: { URL: Object.assign(URL, { parseURL: URL.parse }) } };
       if (name === '@kit.BasicServicesKit') return { deviceInfo: { apiAvailable: () => true, sdkApiVersion: 26 } };
       if (name === '@kit.PerformanceAnalysisKit') return { hilog: { info() {}, warn() {}, error() {} } };
@@ -481,4 +494,47 @@ test('a failed mount settles immediately', async () => {
   const h = setup();
   const result = await new h.EasSilentLogin(h.EasCampus.WEIHAI, '1').run(() => { throw Error('no window'); });
   assert.equal(result, undefined);
+});
+
+test('Benbu graduate renewal backfills missing student identity and rejects cross-account sessions', async () => {
+  const h = setup();
+  const saved = new h.EasSession();
+  saved.campus = h.EasCampus.BENBU;
+  saved.setStudentType('2');
+  saved.webCookies.set('JSESSIONID', 'expired-portal');
+  saved.webCookies.set('sdp_user_token', 'expired-vpn');
+  await h.store.save(saved);
+
+  const renewal = new h.EasSessionRenewal();
+  renewal.attach(async () => {
+    const fresh = new h.EasSession();
+    fresh.campus = h.EasCampus.BENBU;
+    fresh.setStudentType('2');
+    fresh.stuId = '25S001';
+    fresh.name = '甲同学';
+    fresh.webCookies.set('JSESSIONID', 'fresh-portal');
+    fresh.webCookies.set('sdp_user_token', 'fresh-vpn');
+    return fresh;
+  });
+
+  const ok = await renewal.renew(saved, 'expired on /yjsgl/common/getSemester');
+  assert.equal(ok, true);
+  const persisted = await h.store.load(h.EasCampus.BENBU);
+  assert.equal(persisted.stuId, '25S001');
+  assert.equal(persisted.name, '甲同学');
+  assert.equal(persisted.webCookies.get('JSESSIONID'), 'fresh-portal');
+
+  // A subsequent renewal returning a different verified student ID must be rejected.
+  const mismatch = new h.EasSessionRenewal();
+  mismatch.attach(async () => {
+    const other = new h.EasSession();
+    other.campus = h.EasCampus.BENBU;
+    other.setStudentType('2');
+    other.stuId = '25S999';
+    other.webCookies.set('JSESSIONID', 'other-portal');
+    other.webCookies.set('sdp_user_token', 'other-vpn');
+    return other;
+  });
+  assert.equal(await mismatch.renew(persisted, 'expired again'), false);
+  assert.equal((await h.store.load(h.EasCampus.BENBU)).stuId, '25S001');
 });
