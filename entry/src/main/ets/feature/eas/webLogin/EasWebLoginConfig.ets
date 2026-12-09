@@ -145,10 +145,16 @@ export function easWebLoginConfigFor(campus: EasCampus, studentType: string,
       [
         EasCampusUrls.BENBU_GRADUATE_JWTS,
         EasCampusUrls.GRADUATE_BASE + '/xs/index',
-        EasCampusUrls.GRADUATE_BASE + '/'
+        EasCampusUrls.GRADUATE_BASE + '/',
+        EasCampusUrls.BENBU_BASE + '/'
       ],
       '2',
-      ['i-hit-edu-cn.vpn.hit.edu.cn', 'yjsgl-hit-edu-cn.vpn.hit.edu.cn', 'jwts-hit-edu-cn.vpn.hit.edu.cn'],
+      [
+        'i-hit-edu-cn.vpn.hit.edu.cn',
+        'yjsgl-hit-edu-cn.vpn.hit.edu.cn',
+        'gcourse-hit-edu-cn.vpn.hit.edu.cn',
+        'jwts-hit-edu-cn.vpn.hit.edu.cn'
+      ],
       '本部(研究生)'
     );
   }

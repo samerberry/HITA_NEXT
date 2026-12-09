@@ -1,3 +1,5 @@
+import { EasCampusUrls } from './webLogin/EasWebLoginConfig';
+
 export interface EasSessionResponse {
   statusCode: number;
   body: string;
@@ -73,6 +75,22 @@ export function isShenzhenTeachingLoginRedirect(response: EasSessionResponse, ba
 /** A saved cookie is not proof of a live session; require an authentication failure from the server. */
 export function isExpiredEasResponse(response: EasSessionResponse): boolean {
   return expiredEvidence(response).length > 0;
+}
+
+/** Match only authentication redirects on the established Benbu graduate route. */
+export function benbuGraduateRedirectEvidence(response: EasSessionResponse): string {
+  if (response.statusCode < 300 || response.statusCode >= 400) return '';
+  const location: string = response.location?.trim() ?? '';
+  if (/^https:\/\/(?:ivpn|vpn)\.hit\.edu\.cn(?::443)?\/controller\/v1\/public\/verify(?:[/?#]|$)/i.test(location)) {
+    return 'vpn-verify-redirect';
+  }
+  if (/^https:\/\/ids\.hit\.edu\.cn\/authserver\/login(?:[/?#;]|$)/i.test(location)) return 'login-redirect';
+  let path: string = location;
+  for (const base of [EasCampusUrls.GRADUATE_BASE, EasCampusUrls.GRADUATE_COURSE_BASE]) {
+    if (location.startsWith(base + '/')) path = location.substring(base.length);
+  }
+  return /^\/(?:yjsgl\/)?(?:common\/(?:login|casLogin)|authserver\/login)(?:[/?#;]|$)/i.test(path) ?
+    'login-redirect' : '';
 }
 
 /**

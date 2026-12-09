@@ -89,13 +89,16 @@ export class EasSessionRenewal {
     try {
       const login: EasSession | undefined = (await tryRenewShenzhenHttp(expected)) ??
         (await runner(expected.campus, expected.getStudentType(), expected.webBaseUrl));
-      if (login !== undefined && (expected.campus !== EasCampus.SHENZHEN ||
-        expected.stuId.length === 0 || expected.stuId === login.stuId)) {
+      if (login !== undefined && (expected.stuId.length === 0 || login.stuId.length === 0 ||
+        expected.stuId === login.stuId)) {
         const renewed: EasSession | undefined = EasSession.decode(expected.encode());
         if (renewed !== undefined) {
           renewed.adoptWebLogin(login);
-          if (renewed.campus === EasCampus.SHENZHEN && renewed.stuId.length === 0) {
+          if (renewed.stuId.length === 0 && login.stuId.length > 0) {
             renewed.stuId = login.stuId;
+          }
+          if (renewed.name.length === 0 && login.name.length > 0) {
+            renewed.name = login.name;
           }
           if (await store.save(renewed, expected)) {
             hilog.info(DOMAIN, TAG, 'Silent renewal saved: campus=%{public}s', key);

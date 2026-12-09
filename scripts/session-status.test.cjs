@@ -333,6 +333,53 @@ test('Benbu term failure persists expiry, updates the session revision and displ
   } finally { EasApiClient.doHttp = previousHttp; EasSessionStore.instance = previousStore; }
 });
 
+test('Benbu graduate imports persist only known login redirects from the portal', async () => {
+  const previousStore = EasSessionStore.instance;
+  const previousHttp = EasApiClient.doHttp;
+  try {
+    for (const [location, reason] of [
+      ['/yjsgl/common/login?service=fixture', '页面跳转到登录页'],
+      ['https://ivpn.hit.edu.cn:443/controller/v1/public/verify?t=fixture', 'VPN 要求重新验证'],
+      ['https://unrelated.invalid/common/login', ''],
+      [EasCampusUrls.GRADUATE_COURSE_BASE + '/course-sso?ticket=fixture', '']
+    ]) {
+      const { store } = storedSessions(); EasSessionStore.instance = store;
+      const saved = session(Campus.BENBU); saved.setStudentType('2');
+      await store.save(saved);
+      EasApiClient.doHttp = async () => ({ ...response('', 302), location, cookies: '' });
+      const provider = new Provider(new EasApiClient());
+      if (reason) await assert.rejects(provider.getAllTerms(saved), /教务会话已失效/);
+      else await assert.rejects(provider.getAllTerms(saved), /本部研究生课程系统连接失败/);
+      const persisted = await store.load(Campus.BENBU);
+      assert.equal(persisted.loginExpired, Boolean(reason));
+      assert.equal(persisted.expiredReason, reason ? reason + '（/yjsgl/common/getSemester）' : '');
+    }
+    const { store } = storedSessions(); EasSessionStore.instance = store;
+    const saved = session(Campus.BENBU); saved.setStudentType('2');
+    saved.webCookies.set('sdp_user_token', 'vpn-token');
+    await store.save(saved);
+    const ssoHop = EasCampusUrls.GRADUATE_COURSE_BASE + '/course-sso?ticket=fixture';
+    EasApiClient.doHttp = async url => {
+      if (url.endsWith('/yjsgl/common/getSemester')) {
+        return response(JSON.stringify([{ xnxq: '2026-20271', current: true }]));
+      }
+      if (url.endsWith('/yjsgl/outInterface/grkb')) {
+        return { ...response('', 302), location: ssoHop, cookies: '' };
+      }
+      return {
+        ...response('', 302),
+        location: 'https://ivpn.hit.edu.cn:443/controller/v1/public/verify?t=fixture',
+        cookies: ''
+      };
+    };
+    const provider = new Provider(new EasApiClient());
+    await assert.rejects(provider.getAllTerms(saved), /教务会话已失效/);
+    const persisted = await store.load(Campus.BENBU);
+    assert.equal(persisted.loginExpired, true);
+    assert.equal(persisted.expiredReason, 'VPN 要求重新验证（/course-sso）');
+  } finally { EasApiClient.doHttp = previousHttp; EasSessionStore.instance = previousStore; }
+});
+
 test('retry callbacks use the same auth decision and never treat ordinary redirects as expiry', async () => {
   const previousStore = EasSessionStore.instance;
   const previousHttp = EasApiClient.doHttp;

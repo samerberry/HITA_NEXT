@@ -91,21 +91,26 @@ test('Benbu graduate requests can read timetable and grade redirects when Networ
   };
   rcp.createSession = ({ requestConfiguration: { transfer } }) => ({
     async fetch({ url, headers }) {
-      calls.push({ url, cookie: headers.Cookie, autoRedirect: transfer.autoRedirect });
+      calls.push({ url, cookie: headers.Cookie, contentType: headers['Content-Type'], autoRedirect: transfer.autoRedirect });
       const [statusCode, responseHeaders, body] = responses.get(url);
       return { statusCode, headers: responseHeaders, toString: () => body };
     },
     close() {}
   });
   const account = session(EasCampus.BENBU);
+  account.webCookies.set('sdp_user_token', 'vpn-session');
+  account.webCookies.set('portal-only', 'private-to-portal');
   const client = new Benbu(new Client());
   const [courses, grades] = await Promise.all([client.courses(account, currentTerm()), client.grades(account, currentTerm())]);
   assert.equal(courses.length, 3);
   assert.equal(grades.items[0].courseName, '甲');
   assert.ok(calls.every(call => call.autoRedirect === false));
-  assert.equal(calls.filter(call => call.url.startsWith(base + '/') && call.cookie === 'JSESSIONID=portal-session').length, 4);
-  assert.equal(calls.filter(call => call.url === loginHop && !call.cookie).length, 2);
-  assert.ok(calls.some(call => call.url === resultsPage && call.cookie === 'JSESSIONID=course-session'));
+  assert.equal(calls.filter(call => call.url.startsWith(base + '/') && call.cookie.includes('JSESSIONID=portal-session')).length, 4);
+  assert.equal(calls.filter(call => call.url === loginHop && call.cookie === 'sdp_user_token=vpn-session').length, 2);
+  assert.ok(calls.some(call => call.url === resultsPage &&
+    call.cookie === 'sdp_user_token=vpn-session; JSESSIONID=course-session'));
+  assert.equal(calls.filter(call => call.url.includes('/getXsJbxx?') &&
+    call.contentType === 'application/x-www-form-urlencoded; charset=UTF-8').length, 2);
   assert.equal(account.webCookies.get('JSESSIONID'), 'portal-session');
   const requestCount = calls.length;
   const blocked = await Client.requestFirstHop('http://other.example.invalid/', 'GET', new Map(), '', 20000);
@@ -122,6 +127,11 @@ test('Benbu grad imports distinct alternating weeks and uses the graduate bell s
     ['算法导论', 2, 5, 2, [1, 2, 3, 4], '教师丙', '虚构楼303', '必修']
   ]);
   assert.equal(Benbu.schedule()[4].from.hour, 14);
+  for (const key of ['data', 'rows', 'content', 'result']) {
+    assert.equal(Benbu.parseTimetable(JSON.stringify({ [key]: [monday] })).length, 3, key);
+  }
+  assert.equal(Benbu.parseTimetable(JSON.stringify({ data: { rows: [monday] } })).length, 3);
+  assert.throws(() => Benbu.parseTimetable(JSON.stringify({ code: 500, message: '服务器错误' })), /无法识别/);
   assert.throws(() => Benbu.parseTimetable('<html>请登录</html>'), /无法识别/);
   assert.throws(() => Benbu.parseTimetable(JSON.stringify([{ JCMC: '1,2', MON: monday.MON }])), /无法识别/);
 });
