@@ -8,7 +8,7 @@ import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EasCampus, EasSession } from '../EasSession';
 import { EasWebLoginController } from './EasWebLoginController';
-import { EasCampusConfig, easWebLoginConfigFor, isDirectEasBase } from './EasWebLoginConfig';
+import { EasCampusConfig, easWebLoginConfigFor, EasCampusUrls, isWeihaiDirect, secureShenzhenDirectUrl } from './EasWebLoginConfig';
 import { hostOf, ignoresLoginFormDuringRenewal, isCredentialPromptPage } from './EasWebLoginProbe';
 
 const TAG: string = 'HitaSilentLogin';
@@ -57,7 +57,8 @@ export class EasSilentLogin {
   private probeTimer: number = -1;
 
   constructor(campus: EasCampus, studentType: string, webBaseUrl: string = '') {
-    this.cfg = easWebLoginConfigFor(campus, studentType, isDirectEasBase(webBaseUrl));
+    this.cfg = easWebLoginConfigFor(campus, studentType, campus === EasCampus.SHENZHEN ?
+      webBaseUrl === EasCampusUrls.SHENZHEN_DIRECT_BASE : isWeihaiDirect(webBaseUrl));
   }
 
   /** 结果为新的网页登录会话；需要用户介入、出错或超时则为 undefined。 */
@@ -163,6 +164,14 @@ export class EasSilentLogin {
       return;
     }
     this.fail('page load failed: ' + errorInfo);
+  }
+
+  redirectInsecureShenzhenPage(url: string): boolean {
+    if (this.cfg.campus !== EasCampus.SHENZHEN) return false;
+    const secure: string = secureShenzhenDirectUrl(url);
+    if (secure === url) return false;
+    this.windowNew(secure);
+    return true;
   }
 
   windowNew(url: string): void {

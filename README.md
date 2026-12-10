@@ -130,7 +130,7 @@ HitaNEXT/
    ```
 
 2. 使用 DevEco Studio 打开仓库根目录并等待工程同步完成。
-3. 在 `File > Project Structure > Signing Configs` 中为本机重新配置自动签名。
+3. 在 `File > Project Structure > Signing Configs` 中配置本机签名。调试或发布课程、考试代理提醒时，需在华为开发者中心的「开放能力管理」中勾选已获批的「代理提醒」并保存，重新生成对应的调试／发布 Profile，再使用手动签名。详见[华为代理提醒接入指南](https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/agent-powered-reminder)。
 4. 选择 `entry` 模块并执行 Build 或 Run。
 
 签名配置包含设备和开发者相关材料，不同电脑需要使用自己的证书与 Profile，不能直接复用其他开发环境中的签名文件。

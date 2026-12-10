@@ -115,13 +115,11 @@ test('smart grip: the native bar follows the hand only when asked, with the shar
 
 test('smart grip wiring: observer lifecycle, and API 26 light / API 23 dock follow the bar', () => {
   const home = read('pages/Home.ets');
-  assert.match(home, /onPageShow\(\): Promise<void> \{\s*this\.pageVisible = true;\s*this\.startDockHandedness\(\);/);
+  assert.match(home, /onPageShow\(\): Promise<void> \{\s*this\.pageVisible = true;\s*this\.syncDockLayout\(\);/);
   assert.match(home, /onPageHide\(\): void \{\s*this\.pageVisible = false;\s*this\.dockHandObserver\.stop\(\);/);
   assert.match(home, /aboutToDisappear\(\): void \{\s*this\.pageVisible = false;[^}]*this\.dockHandObserver\.stop\(\);/);
   const start = home.slice(home.indexOf('  private startDockHandedness()'), home.indexOf('  private dockOffset()'));
-  // Bottom docks use one grip subscription; rails follow it only on foldable screens.
-  assert.ok(start.includes('const needed: boolean = this.railMode() ? this.foldRailDevice : true;'));
-  assert.match(start, /if \(!needed\) \{\s*this\.dockHandObserver\.stop\(\);/);
+  assert.match(start, /this\.railMode\(\) && !this\.railFollowsHand\(\)\)\) \{\s*this\.dockHandObserver\.stop\(\);/);
   assert.match(start, /this\.dockSide = 0;/, 'an unavailable sensor keeps the dock centred');
   assert.match(start, /this\.dockHandednessActive = subscribed;/);
   // The shared parent carries both surfaces and the light.

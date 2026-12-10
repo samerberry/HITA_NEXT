@@ -21,8 +21,8 @@ test('the card surface and custom-image preview use a readable light and dark pa
   const card = read('widget/pages/NextClassCard.ets');
   const preview = read('feature/widget/WidgetBackgroundPage.ets');
   assert.match(card, /\.backgroundColor\(\$r\('app\.color\.widget_background'\)\)\s*(?:\/\/[^\n]*\n\s*)?\.backgroundImage/);
-  assert.match(card, /if \(this\.backgroundSource\(\)\) \{[\s\S]*?app\.color\.widget_image_scrim[\s\S]*?this\.cardHeader/);
-  assert.match(preview, /\.opacity\(this\.veil \/ 100\)[\s\S]*?app\.color\.widget_image_scrim[\s\S]*?this\.cardMock/);
+  assert.match(card, /if \(this\.backgroundSource\(\)\) \{[\s\S]*?app\.color\.widget_image_scrim[\s\S]*?StudyCardFace/);
+  assert.match(preview, /\.opacity\(this\.currentLayout\(\)\.veil \/ 100\)[\s\S]*?app\.color\.widget_image_scrim[\s\S]*?this\.cardFace/);
   assert.doesNotMatch(card, /'#(?:FFFFFFFF|182230|515A67|687180|2365B2)'/i);
 
   const palette = mode => Object.fromEntries(JSON.parse(read('../resources/' + mode + '/element/color.json'))
@@ -105,7 +105,7 @@ test('card uses the documented background attributes; More expands into two sing
   const card = read('widget/pages/NextClassCard.ets');
   assert.match(card, /\.backgroundImage\(this\.backgroundSource\(\)\)/);
   assert.match(card, /\.backgroundImageSize\(ImageSize\.Cover\)/);
-  assert.match(card, /\.borderRadius\(\$r\('sys\.float\.ohos_id_corner_radius_card'\)\)/);
+  assert.match(card, /\.borderRadius\(HitaDesign\.cardRadius\)/);
   assert.match(card, /\.clip\(true\)/);
   assert.match(card, /'memory:\/\/' \+ name/);
   // backgroundImageResizable is not available in ArkTS widgets and would stretch the image.
@@ -130,7 +130,7 @@ test('card uses the documented background attributes; More expands into two sing
 test('background editor uses a size segment and gates immersive materials and light to API 26', () => {
   const page = read('feature/widget/WidgetBackgroundPage.ets');
   // The size segment is the course editor's 具体时间/按节次 control, so both behave identically on every API.
-  assert.match(page, /CourseModeSegment\(\{\s*labels: \['2×2 卡片', '2×4 卡片'\]/);
+  assert.match(page, /CourseModeSegment\(\{\s*labels: WidgetPreviewModel\.names/);
   assert.match(page, /onControlPressingChanged: \(pressing: boolean\) => \{ this\.sizeControlPressing = pressing; \}/);
   assert.match(page, /\.zIndex\(this\.sizeControlPressing \? 3 : 1\)/);
   assert.doesNotMatch(page, /TabSegmentButtonV2|ImmersiveWidgetBackgroundSizeSegment/);
@@ -139,9 +139,9 @@ test('background editor uses a size segment and gates immersive materials and li
   assert.match(page, /CourseControlHost\(\{ barHeight: 40 \}\) \{\s*ImmersiveFollowButton\(\{\s*label: this\.busy \? '正在读取…' : '从图库选择'/);
   assert.equal((page.match(/if \(this\.usesApi26ImmersiveControls\(\)\) \{\s*(\/\/.*\s*)?(Column\(\) \{\s*)?CourseControlHost/g) || []).length, 2);
   assert.match(page, /apiAvailable\('26\.0\.0'\) && !deviceInfo\.apiAvailable\('27\.0\.0'\)/);
-  assert.match(page, /getNumberByName\('ohos_id_corner_radius_card'\)/);
-  assert.match(page, /borderRadius\(this\.cardCornerRadius\)/);
-  assert.doesNotMatch(page, /borderRadius\(this\.cardCornerRadius \* this\.mockScale\(\)\)/);
+  assert.match(page, /borderRadius\(HitaDesign\.cardRadius \* this\.frameWidth\(\) \/ this\.nominalWidth\(\)\)/);
+  assert.match(page, /WeekCardFace\(\{ dimension: this\.activeSize/);
+  assert.match(page, /StudyCardFace\(\{ dimension: this\.activeSize/);
   assert.doesNotMatch(page, /拖动调整位置，双指缩放；缩小后空白处保留卡片底色。|100% 为刚好铺满卡片；数值越小，图片显示得越完整。|卡片文字为深色，图片较暗或较杂时适当加深蒙版。两种尺寸共用此设置。/);
   assert.match(page, /private adjustmentsScroller: Scroller = new Scroller\(\)/);
   assert.match(page, /HeaderFade\.opacity\(this\.adjustmentsScroller\.currentOffset\(\)\.yOffset\)/);

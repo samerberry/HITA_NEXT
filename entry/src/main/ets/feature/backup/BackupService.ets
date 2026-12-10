@@ -8,13 +8,14 @@ import { AppearanceStore } from '../../common/theme/AppearanceStore';
 import { TimetableBackgroundStore } from '../timetable/data/TimetableBackgroundStore';
 import { TimetableDisplayOptions } from '../timetable/data/TimetableDisplayOptions';
 import { ScheduleSyncService } from '../timetable/data/ScheduleSyncService';
+import { WidgetBackgroundModel } from '../widget/WidgetBackgroundModel';
 import { WidgetBackgroundStore } from '../widget/WidgetBackgroundStore';
 import { BackupArchive, BackupSource, PreparedBackup } from './BackupArchive';
 import { BackupManifest, BackupModel, BackupSettings } from './BackupModel';
 
 const KEYS: string[] = ['class_reminder_enabled', 'class_reminder_lead_minutes', 'exam_reminder_enabled',
   'exam_reminder_lead_minutes', 'active_timetable_id', 'timetable_text_color', 'timetable_text_color_custom',
-  'timetable_display_options'];
+  'timetable_display_options', 'timetable_live_view_enabled'];
 const DEFAULTS: preferences.ValueType[] = [false, 15, false, 60, '', 'auto', false, ''];
 const JOURNAL: string = '/backup-restore-journal.json';
 
@@ -63,6 +64,7 @@ export class BackupService {
         sources.push(new BackupSource('widgetSource', WidgetBackgroundStore.sourcePath(context, widget)));
         sources.push(new BackupSource('widgetCompact', files.compactPath));
         sources.push(new BackupSource('widgetWide', files.widePath));
+        if (files.tallPath) sources.push(new BackupSource('widgetTall', files.tallPath));
         widget.source = widget.source.endsWith('.png') ? 'source.png' : 'source.jpg';
         manifest.widget = widget;
       }
@@ -148,11 +150,14 @@ export class BackupService {
           w.source = 'source-' + w.revision.toString() + (copy.widget.source.endsWith('.png') ? '.png' : '.jpg');
           const targets: string[] = [widgetDir + '/' + w.source, widgetDir + '/compact-' + w.revision.toString() + '.jpg',
             widgetDir + '/wide-' + w.revision.toString() + '.jpg'];
-          journal!.created.push(...targets);
+          if (lookup('widgetTall')) targets.push(widgetDir + '/tall-' + w.revision + '.jpg');
+          journal!.created.push(...targets, ...WidgetBackgroundStore.overridePaths(widgetDir, w));
           BackupService.writeText(context.filesDir + JOURNAL, JSON.stringify(journal));
           await BackupService.copyDurable(lookup('widgetSource'), targets[0]);
           await BackupService.copyDurable(lookup('widgetCompact'), targets[1]);
           await BackupService.copyDurable(lookup('widgetWide'), targets[2]);
+          if (lookup('widgetTall')) await BackupService.copyDurable(lookup('widgetTall'), targets[3]);
+          await WidgetBackgroundStore.bakeOverrides(widgetDir, w);
           BackupService.writeText(widgetFile, JSON.stringify(w));
         } else BackupService.unlink(widgetFile);
         BackupService.writeText(context.getApplicationContext().filesDir + '/active_timetable_id.txt', copy.settings.activeTimetable);
@@ -186,7 +191,7 @@ export class BackupService {
       // Free staged video space first, so a full disk cannot prevent restoring the small state files.
       for (const created of journal.created) {
         if (created.startsWith(context.filesDir + '/restored-' + journal.receipt + '-') ||
-          /^\/(source|compact|wide)-[0-9]+\.(jpg|png)$/.test(created.slice(WidgetBackgroundStore.dir(context).length)) &&
+          /^\/(source|compact|wide|tall|layout[0-9]{2})-[0-9]+\.(jpg|png)$/.test(created.slice(WidgetBackgroundStore.dir(context).length)) &&
           created.startsWith(WidgetBackgroundStore.dir(context) + '/')) BackupService.unlink(created);
       }
       const store = await preferences.getPreferences(context, { name: 'hitanext_store' });
@@ -287,6 +292,12 @@ export class BackupService {
     } catch (_) {}
     try {
       const old = JSON.parse(journal.files[1].text) as Record<string, Object>;
+      const previous = WidgetBackgroundModel.parseState(journal.files[1].text);
+      if (previous !== undefined) {
+        for (const path of WidgetBackgroundStore.overridePaths(WidgetBackgroundStore.dir(context), previous)) {
+          BackupService.unlink(path);
+        }
+      }
       const source = old['source'];
       const revision = old['revision'];
       if (typeof source === 'string' && /^source-[0-9]+\.(jpg|png)$/.test(source)) {
@@ -294,6 +305,7 @@ export class BackupService {
       }
       if (typeof revision === 'number' && Number.isSafeInteger(revision)) {
         BackupService.unlink(WidgetBackgroundStore.dir(context) + '/compact-' + revision.toString() + '.jpg');
+        BackupService.unlink(WidgetBackgroundStore.dir(context) + '/tall-' + revision.toString() + '.jpg');
         BackupService.unlink(WidgetBackgroundStore.dir(context) + '/wide-' + revision.toString() + '.jpg');
       }
     } catch (_) {}

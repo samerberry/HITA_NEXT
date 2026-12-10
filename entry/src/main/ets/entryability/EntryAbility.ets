@@ -1,5 +1,6 @@
 import { BackupService } from '../feature/backup/BackupService';
 import { ScheduleSyncService } from '../feature/timetable/data/ScheduleSyncService';
+import { CloudLiveReminders } from '../feature/timetable/data/CloudLiveReminders';
 import { AbilityConstant, common, Configuration, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display, window } from '@kit.ArkUI';
@@ -24,6 +25,7 @@ export default class EntryAbility extends UIAbility {
   private startup: Promise<void> = Promise.resolve();
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'Ability onCreate');
+    CloudLiveReminders.listen(this, (): void => ScheduleSyncService.schedule());
     AppStorage.setOrCreate(STATUS_BAR_INSET_KEY, STATUS_BAR_INSET_FALLBACK);
     AppStorage.setOrCreate(NAV_BAR_INSET_KEY, NAV_BAR_INSET_FALLBACK);
     AppearanceStore.getInstance().initialize(this.context);

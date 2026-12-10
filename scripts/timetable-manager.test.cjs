@@ -101,7 +101,7 @@ function summaryHarness() {
     getUIContext() { return { getHostContext: () => ({}), setKeyboardAvoidMode() {} }; }
     startClock() {}
     updateHomeKeyboardAvoidMode() {}
-    startDockHandedness() {}
+    syncDockLayout() {}
     checkTimetableUpdate() {}
     async openPendingReminder() {}
     openPendingLearningTask() {}

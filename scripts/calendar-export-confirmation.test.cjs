@@ -18,6 +18,7 @@ function harness() {
     run: async () => ({ success: true, message: 'Exported' }), cleanup: async () => { state.enabled = false; } };
   const context = {
     getHostContext: () => ({}),
+    setKeyboardAvoidMode() {},
     getPromptAction: () => ({ showToast: value => state.toasts.push(value.message) })
   };
   const exporter = {
@@ -50,6 +51,7 @@ function harness() {
       sheetRequestGeneration = 0;
       getUIContext() { return context; }
       finishCourseSheetDismissal() {}
+      ${slice('  private updateHomeKeyboardAvoidMode()', '  private async onSessionRevisionChanged()')}
       dismissSheet() { ${disappear[1]} }
       ${slice('  private canOpenSheet()', '  async importTimetable(showToast')}
     }
@@ -57,8 +59,9 @@ function harness() {
   const output = ts.transpileModule(code, {
     compilerOptions: { target: ts.ScriptTarget.ES2020 }
   }).outputText;
-  const page = new Function('context', 'ScheduleSyncService', 'CalendarSyncStore', output + '; return new Home();')(
-    context, exporter, { getInstance: () => ({ enabled: async () => state.enabled }) });
+  const page = new Function('context', 'ScheduleSyncService', 'CalendarSyncStore', 'KeyboardAvoidMode',
+    output + '; return new Home();')(
+    context, exporter, { getInstance: () => ({ enabled: async () => state.enabled }) }, { NONE: 'none', OFFSET: 'offset' });
   return { page, state };
 }
 

@@ -39,7 +39,7 @@ function harness() {
   };
   const binding = slice(home, '.bindSheet($$this.activeSheetVisible,', '\n  @Builder\n  compatibleDock()');
   const disappear = binding.match(/onDisappear: \(\) => \{([\s\S]*?)\n      \}/)[1];
-  const panCancel = home.match(/\.onActionCancel\(\(\) => \{([\s\S]*?)\n            \}\)/)[1];
+  const panCancel = home.match(/\.onActionCancel\(\(\) => \{\n(\s*if \(!this\.timetableAnimating\)[\s\S]*?)\n            \}\)/)[1];
   const code = `class Home {
     pageVisible = true; currentTab = 1; timetableWeek = 6;
     currentTimetable = { id: 'table' };

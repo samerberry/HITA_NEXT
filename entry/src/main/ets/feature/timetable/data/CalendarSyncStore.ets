@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 
 export class CalendarReminderOptions {
+  liveViews: boolean = false;
   classes: boolean = false;
   exams: boolean = false;
   classMinutes: number = 15;

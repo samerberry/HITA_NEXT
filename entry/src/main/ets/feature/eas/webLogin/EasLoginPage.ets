@@ -162,7 +162,8 @@ export struct EasLoginPage {
 
   private fallbackToVpn(): boolean {
     if (this.config === undefined || !isDirectEasBase(this.config.dataBaseUrl) ||
-      isAuthenticationPage(this.currentPageUrl) || isMfaPage(this.currentPageUrl) ||
+      (this.campusCode === 'SHENZHEN' &&
+        (isAuthenticationPage(this.currentPageUrl) || isMfaPage(this.currentPageUrl))) ||
       this.firstPageLoaded || this.recoveryBusy || this.recoveryPending) return false;
     const fallback: EasCampusConfig = easWebLoginConfigFor(this.config.campus, this.config.studentType);
     this.config = fallback;
@@ -476,7 +477,8 @@ export struct EasLoginPage {
               this.attachStarted = true;
               hilog.info(DOMAIN, TAG, 'Web controller attached, starting EAS login: %{public}s', this.initialUrl);
               this.loginController.attachWeb(this.webController);
-              this.loginController.start(this.campusCode, this.studentType, this.config);
+              this.loginController.start(this.campusCode, this.studentType,
+                this.campusCode === 'SHENZHEN' ? this.config : undefined);
               this.watchPageLoad(this.initialUrl);
             })
             .onPageBegin((event) => {

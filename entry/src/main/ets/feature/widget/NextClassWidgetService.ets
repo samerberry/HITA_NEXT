@@ -1,3 +1,4 @@
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { formBindingData, formProvider } from '@kit.FormKit';
@@ -14,18 +15,21 @@ import { WidgetBackgroundFiles, WidgetBackgroundStore } from './WidgetBackground
 
 /** Card storage: schedule fields plus the baked background for each card size. */
 class NextClassPayload extends NextClassSnapshot {
+  widgetHighlight: boolean = (deviceInfo?.sdkApiVersion ?? 0) >= 26;
   courseOnly?: boolean;
   // Always sent so removing the background clears previously merged card storage.
   bgCompact: string = '';
   bgWide: string = '';
+  bgTall: string = '';
   formImages?: Record<string, number>;
 }
 
 export class NextClassWidgetService {
   private static context: common.Context | undefined = undefined;
   /** Replaceable in tests; reads only local files. */
-  static backgroundFiles: (context: common.Context) => WidgetBackgroundFiles | undefined =
-    (context: common.Context): WidgetBackgroundFiles | undefined => WidgetBackgroundStore.filesForPublish(context);
+  static backgroundFiles: (context: common.Context, formName: string, dimension: number) => WidgetBackgroundFiles | undefined =
+    (context: common.Context, formName: string, dimension: number): WidgetBackgroundFiles | undefined =>
+      WidgetBackgroundStore.filesForPublish(context, formName, dimension);
   private static timer: number = -1;
   private static revision: number = 0;
   private static publishing: boolean = false;
@@ -91,9 +95,13 @@ export class NextClassWidgetService {
   }
 
   /** Called only by NextClassFormAbility, which runs in the card's own process. */
-  static async refreshForm(context: common.Context, formId: string, formName: string = ''): Promise<void> {
-    if (!formName) {
-      try { formName = (await formProvider.getPublishedRunningFormInfoById(formId)).formName; } catch (_) {}
+  static async refreshForm(context: common.Context, formId: string, formName: string = '', dimension: number = 0): Promise<void> {
+    if (!formName || !dimension) {
+      try {
+        const info = await formProvider.getPublishedRunningFormInfoById(formId);
+        formName = info.formName;
+        dimension = info.dimension;
+      } catch (_) {}
     }
     let revision: number;
     let snapshot: NextClassSnapshot;
@@ -102,7 +110,7 @@ export class NextClassWidgetService {
       const onlyCourse = formName === 'LessonCountdownCard';
       snapshot = await NextClassWidgetService.load(context, true, !onlyCourse, onlyCourse);
     } while (revision !== NextClassWidgetService.revision);
-    await NextClassWidgetService.publish(context, formId, snapshot, formName);
+    await NextClassWidgetService.publish(context, formId, snapshot, formName, dimension);
   }
 
   static async refreshAll(): Promise<void> {
@@ -127,7 +135,7 @@ export class NextClassWidgetService {
             NextClassWidgetService.pending = true;
             break;
           }
-          await NextClassWidgetService.publish(NextClassWidgetService.context, form.formId, snapshot, form.formName);
+          await NextClassWidgetService.publish(NextClassWidgetService.context, form.formId, snapshot, form.formName, form.dimension);
         }
       }
     } catch (error) {
@@ -137,7 +145,8 @@ export class NextClassWidgetService {
     }
   }
 
-  private static async publish(context: common.Context, formId: string, snapshot: NextClassSnapshot, formName: string): Promise<void> {
+  private static async publish(context: common.Context, formId: string, snapshot: NextClassSnapshot,
+    formName: string, dimension: number): Promise<void> {
     const payload = new NextClassPayload();
     if (formName) payload.courseOnly = formName === 'LessonCountdownCard';
     if (formName !== 'WeekTimetableCard') payload.scheduleJson = snapshot.scheduleJson;
@@ -150,18 +159,20 @@ export class NextClassWidgetService {
     payload.dataState = snapshot.dataState;
     const opened: fileIo.File[] = [];
     try {
-      const files = formName === 'WeekTimetableCard' ? undefined : NextClassWidgetService.backgroundFiles(context);
+      const files = NextClassWidgetService.backgroundFiles(context, formName, dimension);
       if (files !== undefined) {
-        // Each card gets its own descriptors; the image data is copied while binding.
-        const compact = fileIo.openSync(files.compactPath, fileIo.OpenMode.READ_ONLY);
-        opened.push(compact);
-        const wide = fileIo.openSync(files.widePath, fileIo.OpenMode.READ_ONLY);
-        opened.push(wide);
         const images: Record<string, number> = {};
-        images[files.compactName] = compact.fd;
-        images[files.wideName] = wide.fd;
-        payload.bgCompact = files.compactName;
-        payload.bgWide = files.wideName;
+        const bind = (path: string, name: string): string => {
+          const file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+          opened.push(file);
+          images[name] = file.fd;
+          return name;
+        };
+        if (!dimension || dimension === 2 || dimension === 4 || (dimension === 7 && !files.tallPath)) {
+          payload.bgCompact = bind(files.compactPath, files.compactName);
+        }
+        if (!dimension || dimension === 3) payload.bgWide = bind(files.widePath, files.wideName);
+        if ((!dimension || dimension === 7) && files.tallPath) payload.bgTall = bind(files.tallPath, files.tallName);
         payload.formImages = images;
       }
     } catch (error) {
@@ -171,6 +182,7 @@ export class NextClassWidgetService {
       opened.length = 0;
       payload.bgCompact = '';
       payload.bgWide = '';
+      payload.bgTall = '';
       payload.formImages = undefined;
     }
     try {

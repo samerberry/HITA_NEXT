@@ -486,11 +486,78 @@ test('publishes the latest schedule when edits race a slow database read', async
   await service.refreshAll();
   assert.deepEqual(published, ['new']);
 });
+test('the editor offers every registered form in width-by-height order and uses the baked image ratios', () => {
+  const { WidgetPreviewModel: preview } = load('feature/widget/WidgetPreviewModel.ets');
+  const model = load('feature/widget/WidgetBackgroundModel.ets');
+  const { forms } = JSON.parse(fs.readFileSync(path.join(root, 'resources/base/profile/next_class_form_config.json')));
+  for (const [kind, form] of forms.entries()) {
+    const sizes = preview.sizes(kind);
+    assert.deepEqual(sizes.map(preview.label), form.supportDimensions.map(value => value.split('*').reverse().join('×')));
+    for (const size of sizes) {
+      const shape = size === 7 ? 'TALL' : size === 3 ? 'WIDE' : 'COMPACT';
+      assert.equal(preview.aspect(size), model['WIDGET_BG_' + shape + '_OUTPUT_W'] / model['WIDGET_BG_' + shape + '_OUTPUT_H']);
+    }
+  }
+});
+
+test('square timetable and study crops migrate from one image and publish independently', () => {
+  const { WidgetBackgroundModel: model } = load('feature/widget/WidgetBackgroundModel.ets');
+  const legacy = model.parseState(JSON.stringify({ revision: 7, source: 'source-7.jpg', sourceWidth: 900,
+    sourceHeight: 600, compact: { scale: 1.2, x: 0, y: 0.5 }, veil: 25 }));
+  legacy.layouts = model.layoutKeys.map(key => model.layout(legacy, key));
+  const small = legacy.layouts.find(item => item.key === model.layoutKey('WeekTimetableCard', 2));
+  const large = legacy.layouts.find(item => item.key === model.layoutKey('WeekTimetableCard', 4));
+  small.frame.x = 1;
+  small.veil = 0;
+  large.frame.scale = 2;
+  large.veil = 65;
+  const saved = model.parseState(JSON.stringify(legacy));
+  assert.equal(saved.source, 'source-7.jpg');
+  assert.deepEqual([2, 12, 14, 22, 24].map(key => {
+    const layout = model.layout(saved, key);
+    return [layout.frame.scale, layout.frame.x, layout.veil];
+  }), [[1.2, 0, 25], [1.2, 0, 25], [1.2, 0, 25], [1.2, 1, 0], [2, 0, 65]]);
+  const { WidgetBackgroundStore: store } = load('feature/widget/WidgetBackgroundStore.ets', {
+    '@kit.CoreFileKit': { fileIo: { accessSync: () => true } }
+  });
+  store.load = () => saved;
+  store.dir = () => '/background';
+  const names = ['WeekTimetableCard', 'NextClassCard'].flatMap(name =>
+    [2, 4].map(size => store.filesForPublish({}, name, size).compactPath));
+  assert.deepEqual(names, ['/background/layout22-7.jpg', '/background/layout24-7.jpg',
+    '/background/compact-7.jpg', '/background/compact-7.jpg']);
+});
+
+test('publishes only the matching image and falls back to a square crop for an older portrait timetable', async () => {
+  const forms = [[2, 'LessonCountdownCard'], [3, 'WeekTimetableCard'], [4, 'NextClassCard'], [7, 'WeekTimetableCard']];
+  const sent = [];
+  const closed = [];
+  const { NextClassWidgetService: service } = load('feature/widget/NextClassWidgetService.ets', {
+    '@kit.CoreFileKit': { fileIo: { OpenMode: { READ_ONLY: 0 }, openSync: fd => ({ fd }), closeSync: f => closed.push(f.fd) } },
+    '@kit.FormKit': { formBindingData: { createFormBindingData: p => p }, formProvider: {
+      getPublishedRunningFormInfos: async () => forms.map(([dimension, formName]) => ({ dimension, formName, formId: String(dimension), moduleName: 'entry' })),
+      updateForm: async (_id, p) => sent.push([p.bgCompact, p.bgWide, p.bgTall, Object.keys(p.formImages)])
+    } }
+  });
+  const files = { compactPath: 12, compactName: 's', widePath: 13, wideName: 'w', tallPath: 17, tallName: 't' };
+  service.context = {};
+  service.load = async () => ({ dataState: 'ready' });
+  service.backgroundFiles = () => files;
+  await service.refreshAll();
+  assert.deepEqual(sent, [['s', '', '', ['s']], ['', 'w', '', ['w']], ['s', '', '', ['s']], ['', '', 't', ['t']]]);
+  assert.deepEqual(closed, [12, 13, 12, 17]);
+  files.tallPath = '';
+  await service.refreshAll();
+  assert.deepEqual(sent.at(-1), ['s', '', '', ['s']]);
+});
+
 test('registers each card in the intended order and keeps the countdown timer', () => {
   const { forms } = JSON.parse(fs.readFileSync(path.join(root, 'resources/base/profile/next_class_form_config.json')));
   const [config, study] = forms;
   assert.deepEqual(forms.map(form => form.name), ['LessonCountdownCard', 'NextClassCard', 'WeekTimetableCard']);
   assert.deepEqual(forms.filter(form => form.isDefault).map(form => form.name), ['LessonCountdownCard']);
+  assert.equal(study.src, config.src);
+  assert.ok(forms.every(form => form.colorMode === 'auto'));
   assert.deepEqual(config.supportDimensions, ['2*2', '2*4']);
   assert.deepEqual(study.supportDimensions, ['2*2', '2*4', '4*4']);
   assert.equal(config.isDynamic, true);
@@ -498,7 +565,9 @@ test('registers each card in the intended order and keeps the countdown timer', 
   assert.equal(config.updateDuration, 1);
   const module = JSON.parse(fs.readFileSync(path.join(root, 'module.json5')));
   assert.equal(module.module.extensionAbilities.find(item => item.name === 'NextClassFormAbility').type, 'form');
-  const ui = fs.readFileSync(path.join(root, 'ets/widget/pages/NextClassCard.ets'), 'utf8');
+  const host = fs.readFileSync(path.join(root, 'ets/widget/pages/NextClassCard.ets'), 'utf8');
+  const face = fs.readFileSync(path.join(root, 'ets/widget/pages/StudyCardFace.ets'), 'utf8');
+  const ui = host + face;
   assert.ok(ui.includes('TextTimer({ isCountDown: false, controller: this.ticker })'));
   assert.match(ui, /private ticker: TextTimerController = new TextTimerController\(\)/);
   assert.match(ui, /\.onAppear\(\(\): void => this\.startTicker\(\)\)/);
@@ -512,30 +581,25 @@ test('registers each card in the intended order and keeps the countdown timer', 
   assert.doesNotMatch(ui, /\.opacity\(0\)/);
   assert.doesNotMatch(ui, /TextClock\(|onDateChange/);
   assert.ok(ui.includes('@Entry(storage)'));
-  assert.match(ui, /@State place: string/);
-  assert.match(ui, /@State teacher: string/);
-  assert.match(ui, /@State progressPercent: number/);
-  assert.match(ui, /this\.place = nextView\.place/);
-  assert.match(ui, /this\.teacher = nextView\.teacher/);
-  assert.match(ui, /this\.progressPercent = nextView\.progressPercent/);
-  assert.match(ui, /Text\(Math\.floor\(this\.progressPercent\)\.toString\(\) \+ '%'\)/);
-  assert.match(ui, /Marquee\(\{ src: this\.timeLabel, start: true,/);
-  assert.match(ui, /Marquee\(\{ src: this\.title, start: true,/);
+  assert.match(host, /this\.course = NextClassModel\.view\(/);
+  assert.match(host, /StudyCardFace\(\{ course: this\.course/);
+  assert.match(ui, /Text\(Math\.floor\(this\.course\.progressPercent\)\.toString\(\) \+ '%'\)/);
+  assert.match(ui, /Marquee\(\{ src: this\.course\.timeLabel, start: true,/);
+  assert.match(ui, /Marquee\(\{ src: this\.course\.title, start: true,/);
   const hero = ui.slice(ui.indexOf('countdownHero(compact'), ui.indexOf('  progressRing(compact'));
-  assert.match(hero, /Span\(this\.hours\)/);
-  assert.match(hero, /Span\(this\.minutes\)/);
+  assert.match(hero, /Span\(this\.course\.hours\)/);
+  assert.match(hero, /Span\(this\.course\.minutes\)/);
   assert.match(hero, /\.maxLines\(1\)/);
-  assert.match(ui, /Text\(this\.countdownUnit\)/);
-  assert.match(hero, /if \(compact && this\.hours\.length > 2\) \{\s*Marquee\(\{ src: this\.countdown,/);
+  assert.match(ui, /Text\(this\.course\.countdownUnit\)/);
+  assert.match(hero, /if \(compact && this\.course\.hours\.length > 2\) \{\s*Marquee\(\{ src: this\.course\.countdown,/);
   assert.doesNotMatch(ui, /TextOverflow\.MARQUEE/);
   assert.doesNotMatch(hero, /TextOverflow\.Ellipsis/);
-  assert.match(ui, /this\.title = nextView\.title;\s*this\.timeLabel = nextView\.timeLabel;\s*this\.place = nextView\.place;\s*this\.teacher = nextView\.teacher;/);
   // Builder string parameters are by value; the metadata rows must read state directly.
   assert.match(ui, /metadataRow\(icon: Resource, isTeacher: boolean, compact: boolean\)/);
-  assert.match(ui, /Marquee\(\{ src: isTeacher \? this\.teacher : this\.place, start: true,/);
+  assert.match(ui, /Marquee\(\{ src: isTeacher \? this\.course\.teacher : this\.course\.place, start: true,/);
   assert.doesNotMatch(ui, /metadataRow\([^)]*this\.(place|teacher)/);
   assert.doesNotMatch(ui, /this\.view\.(title|timeLabel)/);
-  assert.match(ui, /Progress\(\{ value: this\.progressPercent, total: 100, type: ProgressType\.Ring \}\)/);
+  assert.match(ui, /Progress\(\{ value: this\.course\.progressPercent, total: 100, type: ProgressType\.Ring \}\)/);
   assert.match(ui, /\.width\(compact \? COMPACT_RING_DIAMETER : 52\)/);
   assert.match(ui, /\.height\(compact \? COMPACT_RING_DIAMETER : 52\)/);
   assert.match(ui, /\.color\(\$r\('app\.color\.hita_widget_accent'\)\)/);

@@ -2,6 +2,7 @@
 export class HitaColors {
   static readonly primary: Resource = $r('app.color.hita_primary');
   static readonly primaryFill: Resource = $r('app.color.hita_primary_fill');
+  static readonly liveCapsule: Resource = $r('app.color.hita_live_capsule');
   static readonly onPrimary: ResourceColor = '#FFFFFF';
   /** Brand tint behind selected items, secondary buttons and list icons. */
   static readonly selected: Resource = $r('app.color.hita_selected');

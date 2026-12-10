@@ -240,6 +240,20 @@ test('Shenzhen falls back to WebVPN if direct loading stalls, and keeps CAS or M
   assert.deepEqual(h.state.navigations.filter(url => url === h.urls.SHENZHEN_JWTS), [h.urls.SHENZHEN_JWTS]);
 });
 
+test('Weihai still falls back to WebVPN when its direct login stalls on CAS', async () => {
+  const h = setup();
+  const cas = 'https://ids.hitwh.edu.cn/authserver/login';
+  h.state.onHttp = () => ({ responseCode: 302, header: { Location: cas } });
+  const page = loginPage(h, 'WEIHAI');
+  await flush();
+  assert.equal(page.config.dataBaseUrl, h.urls.WEIHAI_DIRECT_BASE);
+  page.watchPageLoad(cas);
+  await h.tick(20000);
+  assert.equal(page.config.dataBaseUrl, h.urls.WEIHAI_EAS_PREFIX);
+  assert.ok(h.state.navigations.includes(h.urls.WEIHAI_LOGIN));
+  deactivatePage(page);
+});
+
 test('Weihai campus probe falls back to WebVPN on captive portal responses and on timeout', async () => {
   const h = setup();
   const { resolveEasLoginRoute } = h.load('feature/eas/webLogin/EasLoginRoute.ets');

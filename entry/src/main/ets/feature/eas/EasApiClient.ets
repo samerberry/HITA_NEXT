@@ -20,11 +20,6 @@ import { describeExpiredEvidence, EasSessionResponse, expiredEvidence,
 const TAG: string = 'HitaEasApi';
 const DOMAIN: number = 0x0000;
 
-function isBenbuGraduateUrl(url: string): boolean {
-  return url.startsWith(EasCampusUrls.GRADUATE_BASE + '/') ||
-    url.startsWith(EasCampusUrls.GRADUATE_COURSE_BASE + '/');
-}
-
 export enum EasHttpMethod {
   GET = 'GET',
   POST = 'POST'
@@ -195,7 +190,7 @@ export class EasApiClient {
 
   static async doHttp(url: string, method: EasHttpMethod, header: Map<string, string>, body: string,
     timeoutMs: number, useCache: boolean = true, followRedirects: boolean = true): Promise<EasApiResponse> {
-    if (!followRedirects && (shenzhenTeachingBase(url).length > 0 || isBenbuGraduateUrl(url))) {
+    if (!followRedirects && shenzhenTeachingBase(url).length > 0) {
       const firstHopHeaders: Map<string, string> = new Map<string, string>(header);
       if (!useCache) firstHopHeaders.set('Cache-Control', 'no-cache, no-store');
       return EasApiClient.requestFirstHop(url, method, firstHopHeaders, body, timeoutMs);
@@ -235,8 +230,6 @@ export class EasApiClient {
   static async requestFirstHop(url: string, method: EasHttpMethod, header: Map<string, string>, body: string,
     timeoutMs: number): Promise<EasApiResponse> {
     const out: EasApiResponse = new EasApiResponse();
-    // The Benbu graduate VPN bridge is the only first-hop flow that uses plaintext HTTP.
-    if (!url.startsWith('https://') && !isBenbuGraduateUrl(url)) return out;
     let session: rcp.Session | undefined;
     try {
       session = rcp.createSession({

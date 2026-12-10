@@ -3,14 +3,24 @@ const test = require('node:test');
 const { harness } = require('./helpers/calendar-sync-harness.cjs');
 
 const minute = 60000;
-const ctx = { abilityInfo: { bundleName: 'cn.berry.hitanext', name: 'EntryAbility' } };
-async function setup(t) {
+const ctx = { applicationInfo: { name: 'cn.berry.hitanext' },
+  resourceManager: { getColorSync: () => 0xff000000 },
+  abilityInfo: { bundleName: 'cn.berry.hitanext', name: 'EntryAbility' } };
+async function setup(t, enableLiveViewsForTest = false) {
   const h = harness();
   const { ClassReminderScheduler: scheduler } = h.load('feature/timetable/data/ClassReminderScheduler.ets');
   const { ClassReminderStore: Store } = h.load('feature/timetable/data/ClassReminderStore.ets');
   const { CalendarSyncStore: Calendar } = h.load('feature/timetable/data/CalendarSyncStore.ets');
   const store = Store.getInstance();
   await store.init(ctx);
+  if (enableLiveViewsForTest) {
+    const options = store.options.bind(store);
+    store.options = async () => {
+      const value = await options();
+      value.liveViews = true;
+      return value;
+    };
+  }
   const start = new Date(2026, 11, 3, 6, 0, 0).getTime();
   const clock = t.mock.method(Date, 'now', () => start);
   const event = (id, minutes, extra = {}) => h.course({ id, from: start + minutes * minute,
@@ -19,6 +29,127 @@ async function setup(t) {
   const reqs = () => [...h.agentRows.values()];
   return { ...h, store, Store, Calendar, start, clock, event, sync, reqs };
 }
+
+test('live views start at the reserved agent time for both custom leads and follow the occurrence to its end', async t => {
+  const h = await setup(t, true);
+  const { COURSE_LIVE_ID: course, EXAM_LIVE_ID: exam } = h.load('feature/timetable/data/ReminderLiveView.ets');
+  await h.store.saveEnabled(true); await h.store.saveExamEnabled(true);
+  await h.store.saveLeadMinutes(4); await h.store.saveExamLeadMinutes(9);
+  h.state.events = [h.event('course', 75), h.event('exam', 80, { type: 'EXAM' })];
+  const at = async minutes => {
+    h.clock.mock.mockImplementation(() => h.start + minutes * minute);
+    await h.sync();
+  };
+  await at(70); assert.equal(h.state.live.size, 0);
+  const fire = h.start + 71 * minute;
+  assert.deepEqual(h.reqs().map(r => r.wantAgent.parameters.hitaReminderFireAt), [fire, fire]);
+  assert.deepEqual([...h.state.jobs.values()].map(j => j.parameters.at), [String(fire)]);
+  await at(71);
+  for (const [id, minutes] of [[course, 4], [exam, 9]]) {
+    const view = h.state.live.get(id);
+    assert.equal(view.liveViewData.capsule.backgroundColor, '#ff000000');
+    assert.equal(view.liveViewData.capsule.type, 2);
+    assert.equal(view.liveViewData.capsule.isCountdown, true);
+    assert.equal(view.liveViewData.capsule.time, minutes * minute);
+    assert.deepEqual(view.timer.capsuleCountdownPreset, id === course ?
+      { presetTitle: '上课中', presetContent: '08:00 下课' } : { presetTitle: '考试中', presetContent: '08:05 结束' });
+    if (id === course) {
+      assert.equal(view.timer.time, minutes * minute);
+      assert.equal(view.timer.isCountdown, true);
+      assert.match(view.liveViewData.primary.content.map(part => part.text).join(''), /^距上课 \$\{placeholder\.timer\} · /);
+    }
+    assert.equal(view.liveViewData.primary.keepTime, 0);
+    assert.equal(view.liveViewData.primary.aliveTime, (minutes + 45) * 60);
+  }
+  await at(75);
+  const ongoing = h.state.live.get(course);
+  assert.equal(ongoing.liveViewData.capsule.type, 1);
+  assert.equal(ongoing.liveViewData.capsule.title, '上课中');
+  assert.equal(ongoing.liveViewData.capsule.content, '08:00 下课');
+  assert.equal(ongoing.timer, undefined);
+  assert.doesNotMatch(ongoing.liveViewData.primary.content[0].text, /剩余|距上课|placeholder/);
+  await at(80);
+  assert.equal(h.state.live.get(course), ongoing);
+  const inExam = h.state.live.get(exam);
+  assert.equal(inExam.liveViewData.capsule.backgroundColor, '#ff000000');
+  assert.equal(inExam.liveViewData.capsule.title, '考试中');
+  assert.equal(inExam.liveViewData.primary.clickAction.wants[0].parameters.hitaReminderEventId, 'exam');
+  await at(120); assert.equal(h.state.live.has(course), false); assert.ok(h.state.live.has(exam));
+  await at(125); assert.equal(h.state.live.size, 0); assert.equal(h.state.jobs.size, 0);
+});
+
+test('automatic live views stay disabled even with an old saved switch value', async t => {
+  const h = await setup(t);
+  await h.store.saveEnabled(true); await h.store.saveExamEnabled(true);
+  h.prefs.get('hitanext_store').set('timetable_live_view_enabled', true);
+  h.state.events = [h.event('class', 30), h.event('exam', 45, { type: 'EXAM' })];
+  await h.sync();
+  assert.equal((await h.store.options()).liveViews, false);
+  assert.equal(h.state.live.size, 0); assert.equal(h.state.jobs.size, 0);
+  assert.ok(h.agentCalls.length > 0);
+});
+
+test('the system capsule counts to the start; ongoing capsules show the end time as expanded minutes change', async t => {
+  const h = await setup(t, true);
+  const { ReminderLiveScheduler: scheduler } = h.load('feature/timetable/data/ReminderLiveScheduler.ets');
+  const { EXAM_LIVE_ID: id } = h.load('feature/timetable/data/ReminderLiveView.ets');
+  await h.store.saveExamEnabled(true);
+  h.state.events = [h.event('exam', 2, { type: 'EXAM', name: '高等数学', place: '正心楼301' })];
+  const view = () => h.state.live.get(id).liveViewData;
+  await h.sync();
+  assert.equal(view().capsule.time, 2 * minute);
+  assert.deepEqual(h.state.live.get(id).timer.capsuleCountdownPreset, { presetTitle: '考试中', presetContent: '06:47 结束' });
+  assert.equal(view().capsule.content, '正心楼301');
+  assert.equal(view().primary.title, '即将考试 · 高等数学');
+  assert.deepEqual(view().primary.content, [{ text: '2分钟后开考 · 正心楼301 · 06:02 开考' }]);
+  h.clock.mock.mockImplementation(() => h.start + minute);
+  await h.sync();
+  assert.equal(view().capsule.time, minute);
+  await scheduler.refresh(ctx, 7601);
+  assert.deepEqual(view().primary.content, [{ text: '1分钟后开考 · 正心楼301 · 06:02 开考' }]);
+  assert.equal(view().capsule.content, '正心楼301');
+  h.clock.mock.mockImplementation(() => h.start + 2 * minute);
+  await scheduler.refresh(ctx, 7602);
+  assert.equal(view().capsule.title, '考试中');
+  assert.equal(view().capsule.content, '06:47 结束');
+  assert.equal(view().primary.title, '考试中 · 高等数学');
+  assert.deepEqual(view().primary.content, [{ text: '剩余45分钟 · 正心楼301 · 06:47 结束' }]);
+  h.clock.mock.mockImplementation(() => h.start + 3 * minute);
+  await h.sync();
+  assert.equal(view().capsule.content, '06:47 结束');
+  assert.deepEqual(view().primary.content, [{ text: '剩余44分钟 · 正心楼301 · 06:47 结束' }]);
+});
+
+test('a delayed system wake reads the latest timetable and switches and never revives an ended exam', async t => {
+  const h = await setup(t, true);
+  const { ReminderLiveScheduler: scheduler } = h.load('feature/timetable/data/ReminderLiveScheduler.ets');
+  const { COURSE_LIVE_ID: course, EXAM_LIVE_ID: exam } = h.load('feature/timetable/data/ReminderLiveView.ets');
+  await h.store.saveExamEnabled(true); await h.store.saveEnabled(true);
+  h.state.events = [h.event('a', 75), h.event('b', 75, { type: 'EXAM' })];
+  await h.sync();
+  const job = [...h.state.jobs.values()][0];
+  h.clock.mock.mockImplementation(() => h.start + 80 * minute);
+  await scheduler.refresh(ctx, job.workId);
+  h.state.jobs.delete(job.workId);
+  assert.equal(h.state.live.get(exam).liveViewData.capsule.title, '考试中');
+  assert.equal(h.state.live.get(course).liveViewData.capsule.title, '上课中');
+  await h.store.saveExamEnabled(false); await h.sync();
+  assert.ok(h.state.live.has(course)); assert.ok(!h.state.live.has(exam));
+  h.state.events = []; await scheduler.refresh(ctx);
+  assert.equal(h.state.live.size, 0); assert.equal(h.state.jobs.size, 0);
+  h.state.events = [h.event('ended', 1, { type: 'EXAM' })];
+  await h.store.saveExamEnabled(true); await scheduler.refresh(ctx, job.workId);
+  assert.equal(h.state.live.size, 0);
+});
+
+test('live entitlement errors do not interfere with OS agent delivery', async t => {
+  const h = await setup(t, true);
+  h.state.liveError = Object.assign(new Error('not entitled'), { code: 1003500005 });
+  await h.store.saveEnabled(true); await h.store.saveLeadMinutes(5);
+  h.state.events = [h.event('a', 8), h.event('b', 4)];
+  assert.equal((await h.sync()).error, '');
+  assert.equal(h.state.live.size, 0); assert.equal(h.agentRows.size, 1);
+});
 
 test('existing independent switches and 1-120 minute settings survive reopening', async t => {
   const h = await setup(t);

@@ -14,7 +14,7 @@
 - JSON 元数据：`BackupManifest`，最多 16 MiB。
 - 按 `assets` 顺序紧接原始媒体字节，每项包含角色、长度、SHA-256。
 
-媒体只允许五种角色：`poster`、`video`、`widgetSource`、`widgetCompact`、`widgetWide`。文件路径全部在当前设备生成，不从备份读取。媒体分块传输，保留原文件字节，不限制图片或视频分辨率。
+媒体只允许以下角色：`poster`、`video`、`widgetSource`、`widgetCompact`、`widgetWide`、可选的 `widgetTall`（竖向课表背景）。文件路径全部在当前设备生成，不从备份读取。媒体分块传输，保留原文件字节，不限制图片或视频分辨率。
 
 ## 一致性
 

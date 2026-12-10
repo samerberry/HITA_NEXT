@@ -1,6 +1,7 @@
 import { ScheduleChangeSignal } from '../../../common/util/ScheduleChangeSignal';
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
+import { CalendarReminderOptions } from './CalendarSyncStore';
 
 const STORE_NAME: string = 'hitanext_store';
 const ENABLED_KEY: string = 'class_reminder_enabled';
@@ -57,6 +58,19 @@ export class ClassReminderStore {
 
   static validLeadMinutes(value: number): boolean {
     return Number.isInteger(value) && value >= 1 && value <= 120;
+  }
+
+  async options(): Promise<CalendarReminderOptions> {
+    const options = new CalendarReminderOptions();
+    options.classes = await this.loadEnabled(true);
+    options.exams = await this.loadExamEnabled();
+    options.classMinutes = await this.loadLeadMinutes(true);
+    options.examMinutes = await this.loadExamLeadMinutes();
+    return options;
+  }
+
+  async cloudAllowed(): Promise<boolean> {
+    return this.store !== undefined && Boolean(await this.store.get('cloud_live_reminder_allowed', false));
   }
 
   async loadLeadMinutes(strict: boolean = false): Promise<number> {

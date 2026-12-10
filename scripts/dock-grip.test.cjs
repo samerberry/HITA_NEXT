@@ -28,7 +28,7 @@ function method(name) {
   }
   return home.slice(start, end);
 }
-function harness({ width = 720, rail = false, fold = false, available = true, phone = false } = {}) {
+function harness({ width = 720, rail = false, panel = geometry.FoldRailPanel.None, available = true, phone = false } = {}) {
   const animations = [], railMoves = [];
   const rendered = { x: 16, y: 648 };
   let onSide, unavailable, started = false;
@@ -38,18 +38,18 @@ function harness({ width = 720, rail = false, fold = false, available = true, ph
     curves: { customCurve: () => 'exit', interpolatingSpring: () => 'spring' },
     FLOATING_ACTION_EXIT_DURATION: 180, floatingActionExitProgress: x => x };
   const Page = new Function(...Object.keys(globals), compile(`class Page {
-    ${['startDockHandedness', 'bottomDockOffset', 'dockOffset', 'setBottomDockBounds', 'syncBottomDockBounds',
+    ${['startDockHandedness', 'fixedRightRail', 'railFollowsHand', 'railOnRight', 'bottomDockOffset', 'dockOffset', 'setBottomDockBounds', 'syncBottomDockBounds',
       'placePhoneDock', 'movePhoneActionTo', 'springPhoneActionIn', 'applyAssistantDockVisibility'].map(method).join('\n')}
   }`) + '; return Page;')(...Object.values(globals));
   const page = new Page();
   Object.assign(page, {
-    homeWidth: width, dockSide: 0, foldRailDevice: fold, railRight: false,
+    homeWidth: width, dockSide: 0, foldRailPanel: panel, railRight: false,
     assistantDockVisible: true,
     phoneActionLeft: false, phoneActionShift: 0, phoneNavShift: 0, phoneActionGeneration: 0, phoneDockWasActive: false,
     phoneDock: () => phone,
     resetDockInteraction: () => {},
     dockNavigation: new DockNavigationGuard(4, 3),
-    railMode: () => rail, railFollowsHand: () => rail && fold,
+    railMode: () => rail,
     moveRailTo: side => railMoves.push(side),
     dockLightEnabled: () => true, dockLight: { stop() {} },
     getUIContext: () => ({
@@ -78,7 +78,9 @@ function harness({ width = 720, rail = false, fold = false, available = true, ph
   });
   page.placePhoneDock();
   page.startDockHandedness();
-  return { page, animations, railMoves, rendered, grip: left => onSide(left), unavailable: () => unavailable() };
+  return { page, animations, railMoves, rendered, listening: () => started,
+    setRail: value => { rail = value; page.startDockHandedness(); },
+    grip: left => { if (started) onSide(left); }, unavailable: () => unavailable() };
 }
 
 test('rapid grip reversals retarget immediately without waiting for the prior 300 ms slide', () => {
@@ -121,13 +123,32 @@ test('folding centres the complete group; unfolding reuses its most recent grip'
   assert.equal(harness({ available: false }).page.bottomDockOffset(), 0);
 });
 
-test('rail switching preserves its own edge transition and tablet rails stay pinned', () => {
-  const fold = harness({ rail: true, fold: true });
+test('large unfolded landscape rails ignore grips, then resume listening in bottom dock mode', () => {
+  const h = harness({ panel: geometry.FoldRailPanel.LargeInner });
+  h.grip(true);
+  assert.equal(h.page.dockSide, -1);
+  h.setRail(true);
+  assert.equal(h.listening(), false);
+  assert.equal(h.page.dockSide, 0);
+  for (const left of [true, false]) {
+    h.grip(left);
+    assert.equal(h.page.railOnRight(), true);
+  }
+  assert.deepEqual(h.railMoves, []);
+  h.setRail(false);
+  assert.equal(h.listening(), true);
+  h.grip(true);
+  assert.equal(h.page.dockSide, -1);
+});
+
+test('compact wide rails retain their grip transition and tablet rails stay on the left', () => {
+  const fold = harness({ rail: true, panel: geometry.FoldRailPanel.CompactWide });
   fold.grip(false);
   fold.grip(true);
   assert.deepEqual(fold.railMoves, [true, false]);
   assert.deepEqual(fold.animations, []);
   const tablet = harness({ rail: true });
+  assert.equal(tablet.page.railOnRight(), false);
   assert.equal(tablet.page.dockSide, 0);
   assert.equal(tablet.page.dockHandednessActive, false);
 });

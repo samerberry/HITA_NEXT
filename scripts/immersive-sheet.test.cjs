@@ -129,16 +129,19 @@ test('authentication cards use translucent theme backgrounds below the documente
   assert.equal((login.match(/CompatibleSheetMaterial.bodyColor/g) || []).length, 2);
   assert.match(login, /\.forceDarkAccess\(false\)/);
   const home = read('ets/pages/Home.ets');
-  assert.equal((home.match(/CompatibleSheetMaterial.cardColor/g) || []).length, 2);
+  const account = home.slice(home.indexOf('  sessionAccountPanel() {'), home.indexOf('  sessionCampusSelector('));
+  const cards = account.match(/\.backgroundColor\(CompatibleSheetMaterial\.cardColor\(\$r\('app\.color\.hita_surface_soft_f8fafd'\)\)\)/g) || [];
+  assert.equal(cards.length, 3, 'campus selector, saved account and unsigned account cards');
 });
 
 test('Home retains one sheet lifecycle for authentication, timetable and calendar confirmation materials', () => {
   const home = read('ets/pages/Home.ets');
-  assert.equal((home.match(/\.bindSheet\(/g) || []).length, 1);
+  const bindings = [...home.matchAll(/\.bindSheet\(\$\$this\.(\w+),/g)].map(match => match[1]);
+  assert.deepEqual(bindings, ['activeSheetVisible', 'linkedTaskSheetVisible']);
   assert.match(home, /\.bindSheet\(\$\$this.activeSheetVisible, this.activeSheet\(\), CompatibleSheetMaterial.options\(\{/);
-  assert.match(home, /\}, this.loginSheetOpen \|\| this.sessionSheetOpen \|\| this.courseSheetOpen \|\| this.timetableDisplayOpen \|\|\s*this.calendarExportSheetOpen \|\| this.widgetBackgroundSheetOpen \|\| this.importTimetableSheetOpen \|\|\s*this.academicPanelOpen \|\| this.backupSheetOpen,\s*!this.timetableDisplayOpen\)\)/);
+  assert.match(home, /\}, this.timetableEntry !== undefined \|\| this.sessionSheetOpen \|\| this.courseSheetOpen \|\| this.timetableDisplayOpen \|\|\s*this.calendarExportSheetOpen \|\| this.widgetBackgroundSheetOpen \|\| this.importTimetableSheetOpen \|\|\s*this.academicPanelOpen \|\| this.backupSheetOpen,\s*!this.timetableDisplayOpen\)\)/);
   assert.match(home, /showClose: false/);
-  assert.match(home, /height: this.backupSheetOpen \? SheetSize.MEDIUM :\s*this.widgetBackgroundSheetOpen \|\| this.importTimetableSheetOpen \|\| this.academicPanelOpen \? SheetSize.LARGE :\s*\(this.loginSheetOpen \? SheetSize.LARGE : SheetSize.FIT_CONTENT\)/);
+  assert.match(home, /height: this.backupSheetOpen \|\| this.timetableEntry !== undefined \? SheetSize.MEDIUM :\s*this.widgetBackgroundSheetOpen \|\| this.importTimetableSheetOpen \|\| this.academicPanelOpen \|\| this.sessionWebVisible \? SheetSize.LARGE :\s*SheetSize.FIT_CONTENT/);
   assert.match(home, /onWillDisappear: \(\) => \{\s*this.closeActiveSheet\(\)/);
   const detail = read('ets/pages/TimetableDetailPage.ets');
   assert.match(detail, /\.bindSheet\(\$\$this\.sheetVisible, this\.eventSheetContent\(\), CompatibleSheetMaterial.options\(\{/);
@@ -198,7 +201,8 @@ test('course and timetable text color actions share the material footer while re
   const display = read('ets/feature/timetable/views/TimetableDisplaySettings.ets');
   assert.match(display, /textMode: this\.editing === 'text',[\s\S]*immersiveControls: true/);
   assert.match(display, /new CompatibleMaterialModifier/);
-  assert.equal((read('ets/pages/ExamPage.ets').match(/immersiveControls: true/g) || []).length, 2);
+  const exam = read('ets/pages/ExamPage.ets');
+  assert.match(exam, /CourseColorEditor\(\{\s*initialColor: ExamPage\.examColor\(event\),\s*immersiveControls: true,\s*examMode: true/);
   const editor = read('ets/feature/timetable/views/CourseColorEditor.ets');
   assert.match(editor, /@Prop immersiveControls: boolean = false/);
   assert.match(editor, /if \(this.immersiveControls && CompatibleSheetMaterial.isEnabled\(\)\) \{\s*ImmersiveHeader/);
@@ -225,10 +229,13 @@ test('appearance options keep selection, accessibility and saving guards with ex
   const home = read('ets/pages/Home.ets');
   const options = home.slice(home.indexOf('  appearanceOption('), home.indexOf('  userCard('));
   assert.match(home, /ImmersiveHeader\(\{ barHeight: 60, materialEnabled: CompatibleSheetMaterial.isEnabled\(\) \}\)/);
-  assert.match(options, /Radio\(\{ value: mode, group: 'appearance_mode' \}\)/);
-  assert.match(options, /\.checked\(this.appearanceMode === mode\)/);
-  assert.match(options, /new CompatibleMaterialModifier\([\s\S]*false, CompatibleSheetMaterial.isEnabled\(\)\)/);
-  assert.match(options, /\.enabled\(!this.appearanceBusy\)/);
+  assert.match(options, /MoreSettingChoice\(\{ group: 'appearance_mode', value: mode, label: label, accessibilityLabel: '深色模式：' \+ label/);
+  assert.match(options, /selected: this\.appearanceMode === mode, available: !this\.appearanceBusy/);
+  const choice = home.slice(home.indexOf('struct MoreSettingChoice {'), home.indexOf('@Entry'));
+  assert.match(choice, /Radio\(\{ value: this\.value, group: this\.group \}\)\s*\.checked\(this\.selected\)/);
+  assert.match(choice, /new CompatibleMaterialModifier\([\s\S]*false, CompatibleSheetMaterial.isEnabled\(\)\)/);
+  assert.match(choice, /\.enabled\(this\.available\)\s*\.accessibilityText\(this\.accessibilityLabel\)/);
+  assert.match(choice, /\.enabled\(this\.available\)\s*\.onClick\(\(\) => this\.onSelect\(\)\)/);
   assert.match(options, /void this.selectAppearance\(mode\)/);
 });
 
@@ -247,7 +254,8 @@ test('session sheet login actions keep solid fills so white text stays readable 
   // The shared button only paints solid fills, and white text appears only on the primary fill.
   const component = read('ets/common/components/HitaButton.ets');
   assert.doesNotMatch(component, /CompatibleMaterialModifier|systemMaterial/);
-  assert.match(component, /\.fontColor\(HitaButton\.foreground\(this\.variant\)\)\s*\.backgroundColor\(HitaButton\.fill\(this\.variant\)\)/);
+  assert.match(component, /\.fontColor\(HitaButton\.foreground\(variant\)\)\s*\.backgroundColor\(HitaButton\.fill\(variant\)\)/);
+  assert.equal((component.match(/\.hitaButtonStyle\(this\.variant, this\.buttonHeight, this\.disabled\)/g) || []).length, 2);
   assert.match(component, /if \(variant === HitaButtonVariant\.PRIMARY\) return HitaColors\.onPrimary;/);
   assert.match(component, /if \(variant === HitaButtonVariant\.PRIMARY\) return HitaColors\.primaryFill;/);
   assert.equal((component.match(/HitaColors\.onPrimary/g) || []).length, 1);

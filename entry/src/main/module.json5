@@ -54,6 +54,12 @@
     ],
     "extensionAbilities": [
       {
+        "name": "ReminderLiveWork",
+        "srcEntry": "./ets/feature/timetable/data/ReminderLiveWork.ets",
+        "type": "workScheduler",
+        "exported": false
+      },
+      {
         "name": "NextClassFormAbility",
         "srcEntry": "./ets/widget/NextClassFormAbility.ets",
         "label": "$string:next_class_widget_name",

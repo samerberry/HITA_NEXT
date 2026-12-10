@@ -1,9 +1,11 @@
-import { WidgetBrand } from './WidgetBrand';
+import { StudyCardFace } from '../../widget/pages/StudyCardFace';
+import { WeekCardFace } from '../../widget/pages/WeekCardFace';
+import { WidgetKind, WidgetSize, WidgetPreviewModel } from './WidgetPreviewModel';
 import { HitaDesign } from '../../common/theme/HitaDesign';
 /**
  * WidgetBackgroundPage.ets — 桌面服务卡片自定义背景半模态面板。
  *
- * 用户在与卡片同比例的取景框中拖动、双指缩放，自行决定图片在 2×2 与 2×4 卡片中显示的部分；
+ * 用户在与卡片同比例的取景框中拖动、双指缩放，自行决定图片在 各类桌面卡片中显示的部分；
  * 保存时按各自比例烘焙，卡片端不再拉伸或二次裁切。未保存的选图只存在缓存草稿中。
  */
 import { common } from '@kit.AbilityKit';
@@ -22,12 +24,9 @@ import { CourseControlHost } from '../timetable/views/CourseControlHost';
 import { CourseModeSegment } from '../timetable/views/CourseModeSegment';
 import { ImmersiveFollowButton } from './ImmersiveWidgetBackgroundControls';
 import {
-  WIDGET_BG_COMPACT_ASPECT,
-  WIDGET_BG_DEFAULT_VEIL,
+  WidgetBackgroundLayout,
   WIDGET_BG_MAX_SCALE,
   WIDGET_BG_MAX_VEIL,
-  WIDGET_CARD_CORNER_RADIUS,
-  WIDGET_BG_WIDE_ASPECT,
   WidgetBackgroundFrame,
   WidgetBackgroundModel,
   WidgetBackgroundPlacement,
@@ -41,12 +40,8 @@ const PAGE_BG: ResourceColor = $r('app.color.hita_page_f6f7fa');
 const CARD_BG: ResourceColor = $r('app.color.hita_surface');
 const TEXT_PRIMARY: ResourceColor = $r('app.color.hita_text');
 const TEXT_SECONDARY: ResourceColor = $r('app.color.hita_text_secondary');
-const SIZE_COMPACT: number = 2;
-const SIZE_WIDE: number = 3;
-const COMPACT_PREVIEW_MAX: number = 260;
-const WIDE_PREVIEW_MAX: number = 560;
-// 实测卡片高度约 146 vp；预览的圆角和示例文字按此比例缩放。
-const CARD_NOMINAL_HEIGHT: number = 146;
+const SMALL_CARD_WIDTH: number = 146;
+const FULL_CARD_WIDTH: number = 314;
 
 @Component
 export struct WidgetBackgroundPage {
@@ -61,12 +56,15 @@ export struct WidgetBackgroundPage {
   @State sourceUri: string = '';
   @State sourceWidth: number = 0;
   @State sourceHeight: number = 0;
-  @State compactFrame: WidgetBackgroundFrame = WidgetBackgroundModel.coverFrame();
-  @State wideFrame: WidgetBackgroundFrame = WidgetBackgroundModel.coverFrame();
-  @State veil: number = WIDGET_BG_DEFAULT_VEIL;
-  @State activeSize: number = SIZE_COMPACT;
+  @State layouts: WidgetBackgroundLayout[] = WidgetBackgroundModel.layoutKeys.map((key: number) =>
+    WidgetBackgroundModel.layout(new WidgetBackgroundState(), key));
+  @State activeKind: WidgetKind = WidgetKind.COUNTDOWN;
+  @State activeSize: WidgetSize = WidgetSize.SMALL;
+  @State contentHeight: number = 640;
+  private readonly sampleCourse = WidgetPreviewModel.course();
+  private readonly sampleCalendar = WidgetPreviewModel.week(true);
+  private readonly sampleWeek = WidgetPreviewModel.week(false);
   @State contentWidth: number = 328;
-  @State cardCornerRadius: number = WIDGET_CARD_CORNER_RADIUS;
   @State adjustmentsFadeOpacity: number = 0;
   @State hasSaved: boolean = false;
   @State dirty: boolean = false;
@@ -90,14 +88,6 @@ export struct WidgetBackgroundPage {
     this.onConfirmDismissReady((dismiss: () => void, springBack: () => void) =>
       this.confirmLeave(dismiss, springBack));
     const ctx: common.Context = this.getUIContext().getHostContext() as common.Context;
-    try {
-      const systemRadius: number = ctx.resourceManager.getNumberByName('ohos_id_corner_radius_card');
-      if (Number.isFinite(systemRadius) && systemRadius > 0) {
-        this.cardCornerRadius = systemRadius;
-      }
-    } catch (_) {
-      this.cardCornerRadius = WIDGET_CARD_CORNER_RADIUS;
-    }
     const state: WidgetBackgroundState | undefined = WidgetBackgroundStore.load(ctx);
     if (state === undefined) {
       return;
@@ -107,9 +97,7 @@ export struct WidgetBackgroundPage {
     this.sourceUri = WidgetBackgroundStore.displayUri(this.sourcePath);
     this.sourceWidth = state.sourceWidth;
     this.sourceHeight = state.sourceHeight;
-    this.compactFrame = state.compact;
-    this.wideFrame = state.wide;
-    this.veil = state.veil;
+    this.layouts = WidgetBackgroundModel.layoutKeys.map((key: number) => WidgetBackgroundModel.layout(state, key));
   }
 
   aboutToDisappear(): void {
@@ -172,19 +160,19 @@ export struct WidgetBackgroundPage {
     this.onDirtyChanged(false);
   }
 
+  private nominalWidth(): number {
+    return this.activeSize === WidgetSize.SMALL ? SMALL_CARD_WIDTH : FULL_CARD_WIDTH;
+  }
+
   private frameWidth(): number {
-    if (this.activeSize === SIZE_WIDE) {
-      return Math.min(this.contentWidth, WIDE_PREVIEW_MAX);
-    }
-    return Math.min(this.contentWidth * 0.72, COMPACT_PREVIEW_MAX);
+    const maxHeight = Math.min(440, this.contentHeight * 0.48);
+    return Math.min(this.contentWidth, this.nominalWidth(), maxHeight * WidgetPreviewModel.aspect(this.activeSize));
   }
 
-  private activeSizeIndex(): number {
-    return this.activeSize === SIZE_WIDE ? 1 : 0;
-  }
-
-  private selectSize(index: number): void {
-    this.activeSize = index === 1 ? SIZE_WIDE : SIZE_COMPACT;
+  private selectKind(index: WidgetKind): void {
+    const sizes = WidgetPreviewModel.sizes(index);
+    this.activeKind = index;
+    if (!sizes.includes(this.activeSize)) this.activeSize = sizes[0];
   }
 
   private usesApi26ImmersiveControls(): boolean {
@@ -192,31 +180,27 @@ export struct WidgetBackgroundPage {
   }
 
   private frameHeight(): number {
-    return this.frameWidth() / (this.activeSize === SIZE_WIDE ? WIDGET_BG_WIDE_ASPECT : WIDGET_BG_COMPACT_ASPECT);
+    return this.frameWidth() / WidgetPreviewModel.aspect(this.activeSize);
   }
 
-  private previewAreaHeight(): number {
-    const compact: number = Math.min(this.contentWidth * 0.72, COMPACT_PREVIEW_MAX) / WIDGET_BG_COMPACT_ASPECT;
-    const wide: number = Math.min(this.contentWidth, WIDE_PREVIEW_MAX) / WIDGET_BG_WIDE_ASPECT;
-    return Math.max(compact, wide) + 24;
-  }
-
-  /** 示例文字按实际卡片高度等比缩放，便于判断图片主体是否被文字遮挡。 */
-  private mockScale(): number {
-    return this.frameHeight() / CARD_NOMINAL_HEIGHT;
+  private currentLayout(): WidgetBackgroundLayout {
+    const key = this.activeKind * 10 + this.activeSize;
+    return this.layouts[WidgetBackgroundModel.layoutKeys.indexOf(key)];
   }
 
   private currentFrame(): WidgetBackgroundFrame {
-    return this.activeSize === SIZE_WIDE ? this.wideFrame : this.compactFrame;
+    return this.currentLayout().frame;
+  }
+
+  private setLayout(frame: WidgetBackgroundFrame, veil: number): void {
+    const key = this.currentLayout().key;
+    this.layouts = this.layouts.map((layout: WidgetBackgroundLayout) =>
+      layout.key === key ? new WidgetBackgroundLayout(key, frame, veil) : layout);
+    this.markDirty();
   }
 
   private setFrame(frame: WidgetBackgroundFrame): void {
-    if (this.activeSize === SIZE_WIDE) {
-      this.wideFrame = frame;
-    } else {
-      this.compactFrame = frame;
-    }
-    this.markDirty();
+    this.setLayout(frame, this.currentLayout().veil);
   }
 
   private placement(): WidgetBackgroundPlacement {
@@ -240,7 +224,7 @@ export struct WidgetBackgroundPage {
     this.panLastX = event.offsetX;
     this.panLastY = event.offsetY;
     // 双指时位置由缩放手势统一计算，避免两种手势同时移动图片。
-    if (this.pinching) {
+    if (!this.sourceUri || this.pinching) {
       return;
     }
     this.setFrame(WidgetBackgroundModel.pan(this.panStart, event.offsetX - this.panOriginX,
@@ -255,6 +239,7 @@ export struct WidgetBackgroundPage {
   }
 
   private onPinchUpdate(event: GestureEvent): void {
+    if (!this.sourceUri) return;
     this.setFrame(WidgetBackgroundModel.zoom(this.pinchStart, event.scale, this.pinchStartX, this.pinchStartY,
       event.pinchCenterX, event.pinchCenterY, this.sourceWidth, this.sourceHeight,
       this.frameWidth(), this.frameHeight()));
@@ -284,8 +269,8 @@ export struct WidgetBackgroundPage {
       this.sourceUri = WidgetBackgroundStore.displayUri(draft.path);
       this.sourceWidth = draft.width;
       this.sourceHeight = draft.height;
-      this.compactFrame = WidgetBackgroundModel.coverFrame();
-      this.wideFrame = WidgetBackgroundModel.coverFrame();
+      this.layouts = this.layouts.map((layout: WidgetBackgroundLayout) =>
+        new WidgetBackgroundLayout(layout.key, WidgetBackgroundModel.coverFrame(), layout.veil));
       this.markDirty();
     } catch (_) {
       this.getUIContext().getPromptAction().showToast({ message: '无法读取这张图片，请换一张试试' });
@@ -303,8 +288,7 @@ export struct WidgetBackgroundPage {
     this.onBusyChanged(true);
     try {
       const ctx = this.getUIContext().getHostContext() as common.Context;
-      await WidgetBackgroundStore.save(ctx, this.sourcePath, this.sourceWidth, this.sourceHeight,
-        this.compactFrame, this.wideFrame, this.veil);
+      await WidgetBackgroundStore.save(ctx, this.sourcePath, this.layouts);
       this.markClean();
       this.onBackgroundChanged(true);
       this.leaving = true;
@@ -350,16 +334,13 @@ export struct WidgetBackgroundPage {
   build() {
     Stack({ alignContent: Alignment.Top }) {
       Column() {
-        if (this.sourceUri.length === 0) {
-          this.emptyState()
-        } else {
-          this.editor()
-        }
+        this.editor()
       }
       .width('100%')
       .height('100%')
       .padding({ top: HEADER_HEIGHT })
       .onAreaChange((_old: Area, area: Area) => {
+        this.contentHeight = Number(area.height);
         const width: number = Number(area.width) - 32;
         if (width > 0 && Math.abs(width - this.contentWidth) > 0.5) {
           this.contentWidth = width;
@@ -455,8 +436,7 @@ export struct WidgetBackgroundPage {
         this.previewFrame()
       }
       .width('100%')
-      // 两种尺寸共用同一高度，切换时下方控件不跳动。
-      .height(this.previewAreaHeight())
+      .padding({ top: HitaDesign.spaceXs, bottom: HitaDesign.spaceXs })
       .justifyContent(FlexAlign.Center)
       .alignItems(HorizontalAlign.Center)
     }
@@ -466,7 +446,11 @@ export struct WidgetBackgroundPage {
     Stack({ alignContent: Alignment.Top }) {
       Scroll(this.adjustmentsScroller) {
         Column() {
-          this.adjustments()
+          if (this.sourceUri) {
+            this.adjustments()
+          } else {
+            this.emptyState()
+          }
           Blank().height(this.navBarInset + 20)
         }
         .width('100%')
@@ -491,13 +475,21 @@ export struct WidgetBackgroundPage {
   @Builder
   sizeSelector() {
     // Same control as the course editor's 具体时间/按节次 segment, including its API 26 material host.
-    Column() {
+    Column({ space: HitaDesign.space2xs }) {
       CourseModeSegment({
-        labels: ['2×2 卡片', '2×4 卡片'],
-        selectedIndex: this.activeSizeIndex(),
-        onSelect: (index: number) => this.selectSize(index),
+        labels: WidgetPreviewModel.names,
+        selectedIndex: this.activeKind,
+        onSelect: (index: number) => this.selectKind(index),
         onControlPressingChanged: (pressing: boolean) => { this.sizeControlPressing = pressing; }
       })
+      ForEach([this.activeKind], (kind: WidgetKind) => {
+        CourseModeSegment({
+          labels: WidgetPreviewModel.sizes(kind).map((size: WidgetSize): string => WidgetPreviewModel.label(size)),
+          selectedIndex: WidgetPreviewModel.sizes(kind).indexOf(this.activeSize),
+          onSelect: (index: number) => { this.activeSize = WidgetPreviewModel.sizes(kind)[index]; },
+          onControlPressingChanged: (pressing: boolean) => { this.sizeControlPressing = pressing; }
+        })
+      }, (kind: WidgetKind): string => kind.toString())
     }
     .width('100%')
     .margin({ top: 8 })
@@ -508,34 +500,33 @@ export struct WidgetBackgroundPage {
   @Builder
   previewFrame() {
     Stack({ alignContent: Alignment.TopStart }) {
-      Image(this.sourceUri)
-        .width(this.placement().width)
-        .height(this.placement().height)
-        .position({ x: this.placement().left, y: this.placement().top })
-        .objectFit(ImageFit.Fill)
-        .autoResize(false)
-        .interpolation(ImageInterpolation.High)
-        .draggable(false)
-      // 与烘焙时的白色蒙版相同。
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor(Color.White)
-        .opacity(this.veil / 100)
-      Column()
-        .width('100%').height('100%')
-        .backgroundColor($r('app.color.widget_image_scrim'))
-        .hitTestBehavior(HitTestMode.None)
-      this.cardMock()
+      if (this.sourceUri) {
+        Image(this.sourceUri)
+          .width(this.placement().width)
+          .height(this.placement().height)
+          .position({ x: this.placement().left, y: this.placement().top })
+          .objectFit(ImageFit.Fill)
+          .autoResize(false)
+          .interpolation(ImageInterpolation.High)
+          .draggable(false)
+        // 与烘焙时的白色蒙版相同。
+        Column()
+          .width('100%')
+          .height('100%')
+          .backgroundColor(Color.White)
+          .opacity(this.currentLayout().veil / 100)
+        Column()
+          .width('100%').height('100%')
+          .backgroundColor($r('app.color.widget_image_scrim'))
+          .hitTestBehavior(HitTestMode.None)
+      }
+      this.cardFace()
     }
     .width(this.frameWidth())
     .height(this.frameHeight())
-    .backgroundColor(Color.White)
-    // Match the live service card's system radius directly; unlike mock content sizing,
-    // the system card corner radius is not proportional to the preview's content scale.
-    .borderRadius(this.cardCornerRadius)
+    .backgroundColor(this.sourceUri ? Color.White : $r('app.color.widget_background'))
+    .borderRadius(HitaDesign.cardRadius * this.frameWidth() / this.nominalWidth())
     .clip(true)
-    .shadow({ radius: 12, color: '#1F000000', offsetY: 2 })
     .gesture(
       GestureGroup(GestureMode.Parallel,
         PanGesture({ fingers: 1, distance: 1 })
@@ -548,107 +539,28 @@ export struct WidgetBackgroundPage {
           .onActionCancel(() => this.onPinchEnd())
       )
     )
-    .accessibilityText(this.activeSize === SIZE_WIDE ? '2×4 卡片背景取景' : '2×2 卡片背景取景')
+    .accessibilityText(WidgetPreviewModel.names[this.activeKind] + ' ' + WidgetPreviewModel.label(this.activeSize) + ' 背景取景')
     .accessibilityDescription('拖动调整位置，双指缩放。也可以使用下方的缩放滑杆')
   }
 
-  /** 与 NextClassCard 布局相近的示例内容，仅用于判断可读性，不参与烘焙。 */
   @Builder
-  mockTabs() {
-      Row({ space: HitaDesign.space2xs * this.mockScale() }) {
-        ForEach(['课程', '考试', '待办'], (label: string) => {
-          Text(label)
-            .fontSize(HitaDesign.dockLabel * this.mockScale())
-            .fontWeight(label === '课程' ? FontWeight.Bold : FontWeight.Medium)
-            .fontColor(label === '课程' ? $r('app.color.widget_accent') : $r('app.color.widget_muted'))
-            .backgroundColor(label === '课程' ? $r('app.color.widget_selected') : Color.Transparent)
-            .borderRadius(HitaDesign.radiusSm * this.mockScale())
-            .height(HitaDesign.spaceLg * this.mockScale())
-            .textAlign(TextAlign.Center)
-            .layoutWeight(1)
-        }, (label: string): string => label)
-      }
-      .width('100%')
-  }
-
-  @Builder
-  cardMock() {
+  cardFace() {
     Column() {
-      Row() {
-        WidgetBrand({ scaleFactor: this.mockScale(), showName: this.activeSize === SIZE_WIDE })
-        if (this.activeSize === SIZE_WIDE) {
-          Row() { this.mockTabs() }.layoutWeight(1).margin({ left: HitaDesign.spaceSm * this.mockScale() })
-        } else {
-          Row() {
-            Row() { this.mockTabs() }.width('100%').constraintSize({ maxWidth: 112 * this.mockScale() })
-          }.layoutWeight(1).margin({ left: HitaDesign.spaceXs * this.mockScale() }).justifyContent(FlexAlign.End)
-        }
-      }.width('100%').justifyContent(this.activeSize === SIZE_WIDE ? FlexAlign.Start : FlexAlign.SpaceBetween)
-      if (this.activeSize === SIZE_WIDE) {
-        Row({ space: 14 * this.mockScale() }) {
-          Column() {
-            this.mockCountdown()
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
-          Column() {
-            this.mockCourse()
-          }
-          .layoutWeight(1.2)
-          .alignItems(HorizontalAlign.Start)
-        }
-        .width('100%')
-        .layoutWeight(1)
+      if (this.activeKind === WidgetKind.WEEK) {
+        WeekCardFace({ dimension: this.activeSize, highlight: deviceInfo.sdkApiVersion >= 26, hasBackground: !!this.sourceUri,
+          week: this.activeSize === WidgetSize.WIDE ? this.sampleWeek : this.sampleCalendar,
+          selectedDay: this.activeSize === WidgetSize.WIDE ? this.sampleWeek.today : this.sampleCalendar.today })
       } else {
-        Column() {
-          this.mockCountdown()
-        }
-        .width('100%')
-        .layoutWeight(1)
-        .justifyContent(FlexAlign.Center)
-        .alignItems(HorizontalAlign.Start)
-        this.mockCourse()
+        StudyCardFace({ dimension: this.activeSize, highlight: deviceInfo.sdkApiVersion >= 26, courseOnly: this.activeKind === WidgetKind.COUNTDOWN,
+          course: this.sampleCourse, todaySchedule: this.sampleCalendar })
       }
     }
-    .width('100%')
-    .height('100%')
-    .padding(12 * this.mockScale())
-    .alignItems(HorizontalAlign.Start)
-    .hitTestBehavior(HitTestMode.Transparent)
-  }
-
-  @Builder
-  mockCountdown() {
-    Text() {
-      Span('1')
-      Span('时').fontSize((this.activeSize === SIZE_WIDE ? HitaDesign.caption : HitaDesign.label) * this.mockScale())
-      Span('15')
-      Span('分').fontSize((this.activeSize === SIZE_WIDE ? HitaDesign.caption : HitaDesign.label) * this.mockScale())
-    }
-      .fontSize((this.activeSize === SIZE_WIDE ? 40 : 32) * this.mockScale())
-      .maxLines(1)
-      .fontWeight(FontWeight.Bold)
-      .fontColor($r('app.color.widget_ink'))
-    Text('后上课')
-      .fontSize(10 * this.mockScale())
-      .fontColor($r('app.color.widget_muted'))
-  }
-
-  @Builder
-  mockCourse() {
-    Text('高等数学')
-      .fontSize(14 * this.mockScale())
-      .fontWeight(FontWeight.Bold)
-      .fontColor($r('app.color.widget_ink'))
-    Text('正心楼 101 · 王老师')
-      .fontSize(10 * this.mockScale())
-      .fontColor($r('app.color.widget_muted'))
-      .maxLines(1)
-      .margin({ top: 3 * this.mockScale() })
-    Text('今天 08:00')
-      .fontSize(10 * this.mockScale())
-      .fontColor($r('app.color.widget_muted'))
-      .margin({ top: 3 * this.mockScale() })
+    .width(this.nominalWidth())
+    .height(this.nominalWidth() / WidgetPreviewModel.aspect(this.activeSize))
+    .scale({ x: this.frameWidth() / this.nominalWidth(), y: this.frameWidth() / this.nominalWidth(),
+      centerX: 0, centerY: 0 })
+    .position({ x: 0, y: 0 })
+    .hitTestBehavior(HitTestMode.None)
   }
 
   @Builder
@@ -702,20 +614,19 @@ export struct WidgetBackgroundPage {
           .fontSize(14)
           .fontColor(TEXT_PRIMARY)
           .layoutWeight(1)
-        Text(this.veil.toString() + '%')
+        Text(this.currentLayout().veil.toString() + '%')
           .fontSize(HitaDesign.caption)
           .fontColor(TEXT_SECONDARY)
       }
       .width('100%')
-      Slider({ value: this.veil, min: 0, max: WIDGET_BG_MAX_VEIL, step: 1 })
+      Slider({ value: this.currentLayout().veil, min: 0, max: WIDGET_BG_MAX_VEIL, step: 1 })
         .width('100%')
         .selectedColor(HitaColors.primary)
         .enabled(!this.busy)
         .accessibilityText('白色蒙版深度')
 
         .onChange((value: number) => {
-          this.veil = Math.round(value);
-          this.markDirty();
+          this.setLayout(this.currentFrame(), Math.round(value));
         })
     }
     .width('100%')

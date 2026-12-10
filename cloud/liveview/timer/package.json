@@ -1,0 +1,9 @@
+{
+  "name": "hita-liveview-timer",
+  "private": true,
+  "version": "1.0.0",
+  "main": "index.js",
+  "dependencies": {
+    "esdk-obs-nodejs": "3.26.10"
+  }
+}

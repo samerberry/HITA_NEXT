@@ -4,7 +4,8 @@ import { HitaColors } from '../theme/HitaColors';
 export enum HitaRowAccessory {
   CHEVRON = 0,
   /** Expandable row: the arrow turns with expanded and the state is announced. */
-  DISCLOSURE = 1
+  DISCLOSURE = 1,
+  SWITCH = 2
 }
 
 /**
@@ -21,8 +22,10 @@ export struct HitaListRow {
   @Prop value: string = '';
   @Prop divider: boolean = false;
   @Prop expanded: boolean = false;
+  @Prop checked: boolean = false;
   accessory: HitaRowAccessory = HitaRowAccessory.CHEVRON;
   onTap: () => void = () => {};
+  onToggle: (enabled: boolean) => void = () => {};
 
   build() {
     Column() {
@@ -75,7 +78,13 @@ export struct HitaListRow {
             .flexShrink(0)
             .margin({ left: HitaDesign.spaceXs, right: HitaDesign.space2xs });
         }
-        SymbolGlyph($r('sys.symbol.chevron_right'))
+        if (this.accessory === HitaRowAccessory.SWITCH) {
+          Toggle({ type: ToggleType.Switch, isOn: this.checked })
+            .selectedColor(HitaColors.primary)
+            .accessibilityText(this.title)
+            .onChange((enabled: boolean) => this.onToggle(enabled));
+        } else {
+          SymbolGlyph($r('sys.symbol.chevron_right'))
           .fontSize(HitaDesign.iconXs)
           .fontColor([HitaColors.onSurfaceVariant])
           .width(HitaDesign.iconSm)
@@ -83,6 +92,7 @@ export struct HitaListRow {
           .flexShrink(0)
           .accessibilityLevel('no')
           .rotate({ angle: this.accessory === HitaRowAccessory.DISCLOSURE && this.expanded ? 90 : 0 });
+        }
       }
       .width('100%')
       .constraintSize({ minHeight: HitaDesign.rowMinHeight })

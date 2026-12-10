@@ -225,7 +225,7 @@ test('export allowlists preferences and includes selected backgrounds without cr
   } finally { h.close(); }
 });
 
-test('restore carries video and widget framing into local paths and removes staged copies after commit', async () => {
+for (const tall of [false, true]) test('restores widget framing and media with portrait image: ' + tall, async () => {
   const h = harness();
   try {
     const { BackupService } = h.load('feature/backup/BackupService.ets');
@@ -237,7 +237,9 @@ test('restore carries video and widget framing into local paths and removes stag
     const widget = new WidgetBackgroundState();
     Object.assign(widget, { revision: 1, source: 'source.png', sourceWidth: 1000, sourceHeight: 700, veil: 42 });
     widget.compact = { scale: 1.7, x: 0.2, y: 0.7 }; manifest.widget = widget;
-    for (const role of ['poster', 'video', 'widgetSource', 'widgetCompact', 'widgetWide']) {
+    if (tall) widget.tall = { scale: 2, x: 0.3, y: 0.8 };
+    else delete widget.tall; // Prior releases saved two crop shapes.
+    for (const role of ['poster', 'video', 'widgetSource', 'widgetCompact', 'widgetWide', ...(tall ? ['widgetTall'] : [])]) {
       const data = Buffer.from('original-bytes-' + role);
       fs.writeFileSync(h.context.cacheDir + '/' + role, data);
       manifest.assets.push({ role, size: data.length, sha256: crypto.createHash('sha256').update(data).digest('hex') });
@@ -251,6 +253,10 @@ test('restore carries video and widget framing into local paths and removes stag
     assert.deepEqual({ ...loaded.compact }, widget.compact); assert.equal(loaded.veil, 42);
     const published = WidgetBackgroundStore.filesForPublish(h.context);
     assert.equal(fs.readFileSync(published.compactPath, 'utf8'), 'original-bytes-widgetCompact');
+    if (tall) {
+      assert.deepEqual({ ...loaded.tall }, widget.tall);
+      assert.equal(fs.readFileSync(published.tallPath, 'utf8'), 'original-bytes-widgetTall');
+    } else assert.equal(published.tallPath, '');
     assert.equal(fs.readFileSync(published.widePath, 'utf8'), 'original-bytes-widgetWide');
     assert.equal(fs.readdirSync(h.context.filesDir).some(name => name.includes('-widget')), false);
     fs.appendFileSync(h.context.cacheDir + '/video', 'tampered');
@@ -288,8 +294,8 @@ test('More places backup between portals and notices; its medium sheet keeps a s
   assert.ok(more.indexOf("'常用入口'") < more.indexOf("'备份与恢复'"));
   assert.ok(more.indexOf("'备份与恢复'") < more.indexOf("'公告'"));
   assert.equal((home.match(/'备份与恢复'/g) || []).length, 1);
-  assert.match(home, /height: this\.backupSheetOpen \? SheetSize\.MEDIUM/);
-  assert.match(home, /detents: this\.backupSheetOpen \? \[SheetSize\.MEDIUM, SheetSize\.LARGE\]/);
+  assert.match(home, /height: this\.backupSheetOpen \|\| this\.timetableEntry !== undefined \? SheetSize\.MEDIUM/);
+  assert.match(home, /detents: this\.backupSheetOpen \|\| this\.timetableEntry !== undefined \? \[SheetSize\.MEDIUM, SheetSize\.LARGE\]/);
   assert.match(home, /if \(!this\.backupBusy\) sheetDismiss\.dismiss\(\)/);
   assert.match(home, /onDisappear:[\s\S]*this\.backupSheetOpen = false/);
   assert.match(home, /BackupPanel\(\{[\s\S]*presentedAsSheet: true/);

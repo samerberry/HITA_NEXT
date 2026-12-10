@@ -82,9 +82,9 @@ function harness() {
       courseDeleteEffects = { resume() {}, pause() {} };
       finishCourseSheetDismissal() {}
       resetDockInteraction() {}
-      resetTodayDeckMotion() {}
+      ${slice('  private stopTodayDeckAnimator()', '  private beginTodayDeckDrag(')}
       dockHandObserver = { stop() {} };
-      startDockHandedness() {}
+      syncDockLayout() {}
       getUIContext() { return context; }
       stopTimetableMarquee() {}
       startTimetableMarquee() {}
@@ -98,7 +98,7 @@ function harness() {
       startTabAnimation(index, targetIndex) { ${animation[1]} }
       ${slice('  onPageHide()', '  private onAppearanceChanged()')}
       ${slice('  private selectTab(', '  private dockPageInset()')}
-      ${slice('  private canOpenSheet()', '  private requestCalendarExport()')}
+      ${slice('  private openTimetableEntry(', '  private requestCalendarExport()')}
       ${slice('  private static campusName(', '  build()')}
     }
   `;
@@ -186,6 +186,27 @@ test('closing any sheet cannot flash it on a tab change, while its exit content 
     page.selectTab(1);
     assert.equal(page.activeSheetVisible, false);
     assert.equal(page.canOpenSheet(), true, 'a fresh user action can open a new sheet');
+  }
+});
+
+test('timetable additions retain the displayed week, editor type and detents until dismissal finishes', () => {
+  const { page } = harness();
+  page.currentTimetable = { id: 'viewed' };
+  page.timetableWeek = 7;
+  for (const type of ['CLASS', 'EXAM']) {
+    page.openTimetableEntry(type);
+    assert.equal(page.activeSheetVisible, true);
+    assert.deepEqual(page.timetableEntry, { type, timetableId: 'viewed', week: 7 });
+    const layout = page.sheetLayout();
+    assert.equal(layout.height, 'medium');
+    assert.deepEqual(layout.detents, ['medium', 'large']);
+    page.willDisappear();
+    page.openTimetableEntry('other');
+    assert.equal(page.timetableEntry.type, type);
+    assert.deepEqual(page.sheetLayout(), layout);
+    page.didDisappear();
+    assert.equal(page.timetableEntry, undefined);
+    assert.equal(page.canOpenSheet(), true);
   }
 });
 

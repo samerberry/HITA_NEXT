@@ -20,12 +20,20 @@
 # Local legal documents and signing materials
 /docs/legal/
 /signing/
+/docs/代理提醒申请-20261130/
+/docs/实况窗申请-20261130/
+/docs/实况窗补充申请-20261203/
+/docs/实况窗正式申请-20261208/
+/docs/HITA-NEXT-1.0.0-应用审核自测文档.docx
 *.p12
 *.p7b
 *.cer
 *.csr
 *.pwd
 *.hap
+/build-profile.json5
+/build-profile.json5.bak*
+/cloud/liveview/*.zip
 
 # Local reference downloads and reverse-engineering workspace
 /scratch/

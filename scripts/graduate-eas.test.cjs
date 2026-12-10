@@ -6,16 +6,12 @@ const ts = require('typescript');
 
 const root = path.resolve(__dirname, '../entry/src/main/ets');
 const cache = new Map();
-const http = {};
-const rcp = {};
 function load(file) {
   file = path.resolve(root, file);
   if (cache.has(file)) return cache.get(file).exports;
   const mod = { exports: {} };
   cache.set(file, mod);
   const req = name => {
-    if (name === '@kit.NetworkKit') return { http };
-    if (name === '@kit.RemoteCommunicationKit') return { rcp };
     if (name === '@kit.PerformanceAnalysisKit') return { hilog: { info() {}, warn() {}, error() {} } };
     if (name.startsWith('@kit.')) return {};
     assert.ok(name.startsWith('.'), name);
@@ -31,7 +27,6 @@ const { BenbuGraduateData: Benbu } = load('feature/eas/data/BenbuGraduateData.et
 const { WeihaiGraduateRecords: Weihai } = load('feature/eas/data/WeihaiGraduateRecords.ets');
 const { EasApiClient: Client } = load('feature/eas/EasApiClient.ets');
 const { EasSession, EasCampus } = load('feature/eas/EasSession.ets');
-const { EasCampusUrls } = load('feature/eas/webLogin/EasWebLoginConfig.ets');
 const { EasTermItem } = load('feature/eas/model/EasModels.ets');
 const { ExamSchedule } = load('feature/eas/ExamSchedule.ets');
 
@@ -60,58 +55,6 @@ const monday = {
   MON: '<a>计算方法</a>◇教师甲[1-5周(单)]虚构楼101，教师乙[2-6周(双)]虚构楼202[5,6]节',
   TUES: '算法导论[1-4周]虚构楼303[教师丙，必修]'
 };
-
-test('Benbu graduate requests can read timetable and grade redirects when Network Kit rejects zero-hop redirects', async () => {
-  const base = EasCampusUrls.GRADUATE_BASE;
-  const loginHop = origin + '/course-sso?ticket=fixture';
-  const resultsPage = origin + '/xscjb/queryXscjbByXh?xh=SYNTH101';
-  const gradeTable = '<table><tr><th>课程名称</th><th>成绩</th></tr><tr><td>甲</td><td>85</td></tr></table>';
-  const responses = new Map([
-    [base + '/yjsgl/common/getXsJbxx?sf_request_type=ajax', [200, {}, JSON.stringify(profile)]],
-    [base + '/yjsgl/outInterface/grkb', [302, { Location: loginHop }, '']],
-    [base + '/yjsgl/outInterface/cjcx?xh=SYNTH101', [302, { Location: loginHop }, '']],
-    [loginHop, [302, { Location: '/course-home', 'Set-Cookie': ['JSESSIONID=course-session; Path=/'] }, '']],
-    [origin + '/course-home', [200, {}, '<html>课程系统</html>']],
-    [origin + '/kbgl/queryXsckcb?xh=SYNTH101&xnxq=2026-20271&ys=1', [200, {}, JSON.stringify([monday])]],
-    [resultsPage, [200, {}, gradeTable]]
-  ]);
-  const calls = [];
-  http.RequestMethod = { GET: 'GET', POST: 'POST' };
-  http.HttpDataType = { STRING: 'STRING' };
-  http.createHttp = () => ({
-    async request(url, options) {
-      const [responseCode, header, result] = responses.get(url);
-      if (responseCode === 302 && options.maxRedirects === 0) throw Object.assign(new Error(), { code: 2300047 });
-      return { responseCode, header, result };
-    },
-    destroy() {}
-  });
-  rcp.Request = class {
-    constructor(url, method, headers) { Object.assign(this, { url, method, headers }); }
-  };
-  rcp.createSession = ({ requestConfiguration: { transfer } }) => ({
-    async fetch({ url, headers }) {
-      calls.push({ url, cookie: headers.Cookie, autoRedirect: transfer.autoRedirect });
-      const [statusCode, responseHeaders, body] = responses.get(url);
-      return { statusCode, headers: responseHeaders, toString: () => body };
-    },
-    close() {}
-  });
-  const account = session(EasCampus.BENBU);
-  const client = new Benbu(new Client());
-  const [courses, grades] = await Promise.all([client.courses(account, currentTerm()), client.grades(account, currentTerm())]);
-  assert.equal(courses.length, 3);
-  assert.equal(grades.items[0].courseName, '甲');
-  assert.ok(calls.every(call => call.autoRedirect === false));
-  assert.equal(calls.filter(call => call.url.startsWith(base + '/') && call.cookie === 'JSESSIONID=portal-session').length, 4);
-  assert.equal(calls.filter(call => call.url === loginHop && !call.cookie).length, 2);
-  assert.ok(calls.some(call => call.url === resultsPage && call.cookie === 'JSESSIONID=course-session'));
-  assert.equal(account.webCookies.get('JSESSIONID'), 'portal-session');
-  const requestCount = calls.length;
-  const blocked = await Client.requestFirstHop('http://other.example.invalid/', 'GET', new Map(), '', 20000);
-  assert.equal(blocked.statusCode, 0);
-  assert.equal(calls.length, requestCount);
-});
 
 test('Benbu grad imports distinct alternating weeks and uses the graduate bell schedule', () => {
   const rows = Benbu.parseTimetable(JSON.stringify([monday]));

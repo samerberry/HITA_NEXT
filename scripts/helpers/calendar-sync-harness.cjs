@@ -93,7 +93,27 @@ function harness() {
       agentCalls.push(['cancel', id]); agentRows.delete(id);
     }
   };
-  Object.assign(state, { lastAgentId: 0, api: 26, notifications: true });
+  Object.assign(state, { lastAgentId: 0, api: 26, notifications: true, live: new Map(), jobs: new Map(), liveCalls: [] });
+  const liveManager = {
+    CapsuleType: { CAPSULE_TYPE_TIMER: 2, CAPSULE_TYPE_TEXT: 1 }, LayoutType: { LAYOUT_TYPE_DEFAULT: 0 },
+    async getActiveLiveView(id) {
+      if (!state.live.has(id)) throw Object.assign(new Error('missing'), { code: 1003500009 });
+      return state.live.get(id);
+    },
+    async startLiveView(view) {
+      if (state.liveError) throw state.liveError;
+      assert.ok(!state.live.has(view.id));
+      state.live.set(view.id, view); state.liveCalls.push(['start', view.id]); return { resultCode: 0 };
+    },
+    async updateLiveView(view) {
+      await liveManager.getActiveLiveView(view.id);
+      state.live.set(view.id, view); state.liveCalls.push(['update', view.id]); return { resultCode: 0 };
+    },
+    async stopLiveView(view) {
+      await liveManager.getActiveLiveView(view.id);
+      state.live.delete(view.id); state.liveCalls.push(['stop', view.id]); return { resultCode: 0 };
+    }
+  };
   const statuses = new Map();
   global.AppStorage = { setOrCreate: (key, value) => statuses.set(key, value) };
   const cache = new Map();
@@ -103,6 +123,7 @@ function harness() {
     const mod = { exports: {} };
     cache.set(file, mod);
     const platform = name => {
+      if (name.endsWith('/theme/HitaColors')) return { HitaColors: { liveCapsule: { id: 1 } } };
       if (name.endsWith('/db/RdbHelper')) return { RdbHelper: { getInstance: () => rdb } };
       if (name === '@kit.ArkData') return { preferences: { getPreferences: async (ctx, options) => {
         if (!prefs.has(options.name)) prefs.set(options.name, new Map());
@@ -110,8 +131,14 @@ function harness() {
         return { get: async (key, fallback) => values.has(key) ? values.get(key) : fallback,
           put: async (key, value) => values.set(key, value), flush: async () => {} };
       } } };
-      if (name === '@kit.BackgroundTasksKit') return { reminderAgentManager: agent };
-      if (name === '@kit.BasicServicesKit') return { deviceInfo: { apiAvailable: () => state.api >= 26 } };
+      if (name === '@kit.LiveViewKit') return { liveViewManager: liveManager };
+      if (name === '@kit.BackgroundTasksKit') return { reminderAgentManager: agent, workScheduler: {
+        BatteryStatus: { BATTERY_STATUS_LOW_OR_OKAY: 2 }, obtainAllWorks: async () => [...state.jobs.values()],
+        startWork: job => { assert.ok(!state.jobs.has(job.workId)); state.jobs.set(job.workId, job); },
+        stopWork: job => { state.jobs.delete(job.workId); }
+      } };
+      if (name === '@kit.BasicServicesKit') return { deviceInfo: { apiAvailable: () => state.api >= 26,
+        get sdkApiVersion() { return state.api; } } };
       if (name === '@kit.NotificationKit') return { notificationManager: {
         isNotificationEnabled: async () => state.notifications,
         SlotType: { SOCIAL_COMMUNICATION: 1, SERVICE_INFORMATION: 2, CONTENT_INFORMATION: 3 },
@@ -130,6 +157,7 @@ function harness() {
         }
       }) } };
       if (name === '@kit.PerformanceAnalysisKit') return { hilog: { info() {}, warn() {}, error() {} } };
+      if (name === '@kit.PushKit') return { pushService: { getToken: async () => '' } };
       if (name.startsWith('@kit.')) return {};
       return load(path.resolve(path.dirname(file), name + '.ets'));
     };
