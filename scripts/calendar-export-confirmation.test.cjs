@@ -31,8 +31,11 @@ function harness() {
     }
   };
   const binding = slice('.bindSheet($$this.activeSheetVisible,', '\n  @Builder\n  compatibleDock()');
-  const disappear = binding.match(/onDisappear: \(\) => \{([\s\S]*?)\n      \}/);
-  assert.ok(disappear, 'exercise the real sheet cleanup callback');
+  const callback = name => {
+    const match = binding.match(new RegExp(`${name}: \\(\\) => \\{([\\s\\S]*?)\\n      \\}`));
+    assert.ok(match, name);
+    return match[1];
+  };
   const code = `
     class Home {
       currentTimetable = { id: 'a', name: 'Term A' };
@@ -45,12 +48,14 @@ function harness() {
       pageVisible = true;
       tabTransitionRunning = false;
       sessionSheetOpen = false;
-      loginSheetOpen = false;
       courseSheetOpen = false;
       sheetRequestGeneration = 0;
       getUIContext() { return context; }
+      updateHomeKeyboardAvoidMode() {}
       finishCourseSheetDismissal() {}
-      dismissSheet() { ${disappear[1]} }
+      openPendingLearningTask() {}
+      willDismissSheet() { ${callback('onWillDisappear')} }
+      dismissSheet() { ${callback('onDisappear')} }
       ${slice('  private canOpenSheet()', '  async importTimetable(showToast')}
     }
   `;
@@ -100,10 +105,12 @@ test('cancel, swipe dismissal and mask dismissal never export, including stale c
     page.requestCalendarExport();
     if (cancelButton) {
       page.cancelCalendarExport();
-      assert.equal(page.activeSheetVisible, false);
-      assert.equal(page.calendarExportTimetable.id, 'a', 'keep content stable during closing animation');
-      await page.exportToCalendar();
+      assert.equal(page.activeSheetVisible, false, 'Cancel begins dismissal');
     }
+    page.willDismissSheet();
+    assert.equal(page.activeSheetVisible, false);
+    assert.equal(page.calendarExportTimetable.id, 'a', 'keep content stable during closing animation');
+    await page.exportToCalendar();
     page.dismissSheet();
     await page.exportToCalendar();
     assert.equal(page.calendarExportSheetOpen, false);

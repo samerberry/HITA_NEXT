@@ -38,8 +38,11 @@ function harness() {
     })
   };
   const binding = slice(home, '.bindSheet($$this.activeSheetVisible,', '\n  @Builder\n  compatibleDock()');
-  const disappear = binding.match(/onDisappear: \(\) => \{([\s\S]*?)\n      \}/)[1];
-  const panCancel = home.match(/\.onActionCancel\(\(\) => \{([\s\S]*?)\n            \}\)/)[1];
+  const disappear = binding.match(/onDisappear: \(\) => \{([\s\S]*?)\n      \}/);
+  const weekPan = slice(home, ".tag('timetable-week')", '.onGestureJudgeBegin(');
+  const panCancel = weekPan.match(/\.onActionCancel\(\(\) => \{([\s\S]*?)\n            \}\)/);
+  assert.ok(disappear, 'use the main sheet dismissal callback');
+  assert.ok(panCancel, 'use the timetable pan callback');
   const code = `class Home {
     pageVisible = true; currentTab = 1; timetableWeek = 6;
     currentTimetable = { id: 'table' };
@@ -55,12 +58,12 @@ function harness() {
     drawTimetableNow() { this.draws = (this.draws || 0) + 1; }
     updateTodayHighlights() { this.highlights = (this.highlights || 0) + 1; }
     async refreshSummaries(preserve) { state.refreshes.push(preserve); }
-    canOpenSheet() { return !this.activeSheetVisible && !this.skippingCourse; }
-    disappear() { ${disappear} }
-    cancelWeekPan() { ${panCancel} }
+    openPendingLearningTask() {}
+    disappear() { ${disappear[1]} }
+    cancelWeekPan() { ${panCancel[1]} }
     ${slice(home, '  private resetTimetableAnimationState()', '  private animateTimetableWeek(')}
     ${slice(home, '  private openCourseAt(', '  private async saveCourseColor(')}
-    ${slice(home, '  private closeActiveSheet()', '  private requestCalendarExport()')}
+    ${slice(home, '  private canOpenSheet()', '  private openWidgetBackgroundSheet()')}
   }`;
   const rdb = { getInstance: () => ({
     deleteClassOccurrences: async (ids, table) => {
@@ -159,11 +162,12 @@ test('Today opens the selected course or exam even if a different week is render
   const { page, course, exam, state } = harness();
   page.currentTab = 0;
   page.timetableCardSurfaces = [];
+  page.disappear();
   for (const event of [exam, course]) {
-    page.activeSheetVisible = false;
     page.openEventDetail(event.id);
     assert.equal(page.selectedCourse, event);
     assert.equal(page.activeSheetVisible, true);
+    if (event !== course) page.disappear();
   }
   const skip = page.confirmSkipCourse(course);
   await flush();
@@ -205,15 +209,15 @@ test('leaving during a successful write persists the deletion without reopening 
 
 test('side-by-side overlapping cards select by actual horizontal bounds, and gaps do nothing', () => {
   const { page, course, exam } = harness();
-  page.activeSheetVisible = false;
+  page.disappear();
   page.timetableCardSurfaces.push({ key: 'exam-card', eventIds: ['exam'],
     left: 55, top: 24, width: 40, height: 90 });
   page.openCourseAt(30, 50);
   assert.equal(page.selectedCourse, course);
-  page.activeSheetVisible = false;
+  page.disappear();
   page.openCourseAt(75, 50);
   assert.equal(page.selectedCourse, exam);
-  page.activeSheetVisible = false;
+  page.disappear();
   page.openCourseAt(52, 50);
   assert.equal(page.activeSheetVisible, false);
 });
@@ -223,7 +227,7 @@ test('material clicks open courses and exams by identity without depending on sc
   page.timetableCardSurfaces.push({ key: 'exam-card', eventIds: ['exam'],
     left: 55, top: 900, width: 40, height: 90 });
   for (const [key, expected] of [['card', course], ['exam-card', exam]]) {
-    page.activeSheetVisible = false;
+    page.disappear();
     page.openCourseCard(key);
     assert.equal(page.activeSheetVisible, true);
     assert.equal(page.selectedCourse, expected);
@@ -232,7 +236,7 @@ test('material clicks open courses and exams by identity without depending on sc
 
 test('bubbling a material click into the grid does not replace or reopen the active detail sheet', () => {
   const { page, course, exam } = harness();
-  page.activeSheetVisible = false;
+  page.disappear();
   page.timetableCardSurfaces.push({ key: 'exam-card', eventIds: ['exam'],
     left: 55, top: 24, width: 40, height: 90 });
   page.openCourseCard('card');
@@ -245,7 +249,7 @@ test('bubbling a material click into the grid does not replace or reopen the act
 
 test('stale cards and clicks during a week change or dissolve cannot open details', () => {
   const { page } = harness();
-  page.activeSheetVisible = false;
+  page.disappear();
   page.openCourseCard('removed-card');
   assert.equal(page.activeSheetVisible, false);
   page.timetableAnimating = true;
@@ -266,7 +270,7 @@ test('cancelling an unstarted pan never locks out a light tap, regardless of nat
   for (const cancelFirst of [true, false]) {
     for (const material of [true, false]) {
       const { page, course } = harness();
-      page.activeSheetVisible = false;
+      page.disappear();
       if (cancelFirst) page.cancelWeekPan();
       if (material) page.openCourseCard('card');
       else page.openCourseAt(30, 50);

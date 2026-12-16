@@ -296,10 +296,11 @@ test('appearance matches surrounding settings rows and reveals choices only when
   for (const style of ['.width(HitaDesign.listIconSize)', '.height(HitaDesign.listIconSize)',
     '.borderRadius(HitaDesign.listIconSize / 2)', '.fontSize(HitaDesign.iconMd)', '.fontSize(HitaDesign.body)',
     '.fontSize(HitaDesign.caption)', '.constraintSize({ minHeight: HitaDesign.rowMinHeight })',
-    '.padding({ left: HitaDesign.inset, right: HitaDesign.inset })', '.margin({ left: HitaDesign.spaceSm })',
+    '.margin({ left: HitaDesign.spaceSm })',
     '.backgroundColor(HitaColors.selected)']) {
     assert.ok(row.includes(style), `Shared row: ${style}`);
   }
+  assert.match(row, /\.padding\(\{ left: HitaDesign\.inset, right: HitaDesign\.inset[,}]/);
   for (const prop of ['title: string', 'subtitle: string', 'divider: boolean', 'expanded: boolean']) {
     assert.match(row, new RegExp(`@Prop ${prop}`));
   }

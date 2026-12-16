@@ -5,6 +5,7 @@
     "pages/StudyOperationConfirmPage",
     "pages/NewsPage",
     "pages/PortalsPage",
+    "pages/CampusCardPage",
     "pages/NoticesPage",
     "pages/AppAboutPage",
     "pages/PrivacyPolicyPage",

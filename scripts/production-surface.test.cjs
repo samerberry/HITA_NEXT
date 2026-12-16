@@ -73,14 +73,17 @@ test('production modules contain no generators or executable parser fixtures', (
 
 test('today empty state has no login or timetable management actions', () => {
   const home = fs.readFileSync(path.join(etsRoot, 'pages/Home.ets'), 'utf8');
-  const empty = home.indexOf('  emptyToday()');
-  assert.ok(empty >= 0 && home.indexOf('  eventRow(', empty) > empty, 'emptyToday precedes eventRow');
-  const today = home.slice(empty, home.indexOf('  eventRow(', empty));
-  assert.match(today, /还没有可展示的课表/);
-  assert.doesNotMatch(today, /emptyTimetableActions|Button\(|openSessionSheet|pushUrl/);
-  // The hero card and the exam card are also on the Today tab; neither offers account or import actions.
-  const hero = home.slice(home.indexOf('  todayHeroCard()'), home.indexOf('  todaySectionHeader(title:'));
-  assert.doesNotMatch(hero, /emptyTimetableActions|openSessionSheet|ImportTimetablePage|TimetableManagerPage/);
+  for (const name of ['emptyToday', 'todayHeroCard', 'todayExamCard', 'todayExamRow']) {
+    const start = home.search(new RegExp(`^  (?:private )?${name}\\(`, 'm'));
+    const end = home.indexOf('  @Builder', start);
+    assert.ok(start >= 0 && end > start, name);
+    const section = home.slice(start, end);
+    assert.doesNotMatch(section, /emptyTimetableActions|openSessionSheet|ImportTimetablePage|TimetableManagerPage/, name);
+    if (name === 'emptyToday') {
+      assert.match(section, /还没有可展示的课表/);
+      assert.doesNotMatch(section, /Button\(|pushUrl/);
+    }
+  }
 });
 
 test('timetable empty state and more page retain timetable workflows', () => {

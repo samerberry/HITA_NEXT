@@ -112,6 +112,12 @@ export class CampusPortal {
     ])
   ];
 
+  static library(campus: EasCampus | undefined): CampusPortal {
+    if (campus === EasCampus.BENBU) return new CampusPortal('哈尔滨工业大学图书馆', 'http://www.lib.hit.edu.cn');
+    if (campus === EasCampus.WEIHAI) return new CampusPortal('威海校区图书馆', 'http://lib.hitwh.edu.cn');
+    return new CampusPortal('深圳大学城图书馆', 'https://www.utszlib.edu.cn/');
+  }
+
   static groupsFor(campus: EasCampus | undefined): CampusPortalGroup[] {
     switch (campus) {
       case EasCampus.BENBU: return CampusPortal.BENBU_GROUPS;

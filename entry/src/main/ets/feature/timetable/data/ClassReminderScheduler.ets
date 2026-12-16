@@ -56,7 +56,6 @@ export class ClassReminderScheduler {
           (code === 1700001 ? '系统通知已关闭，请在设置中开启' :
             (code === 1700002 ? '系统提醒名额已满，稍后将重试' : '系统提醒同步未完成，稍后将重试'));
       }
-      AppStorage.setOrCreate('hita_timetable_reminder_error', result.error);
     });
     ClassReminderScheduler.queue = work.catch(() => {});
     return work.then((): ClassReminderSyncResult => result);
