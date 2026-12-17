@@ -55,7 +55,7 @@ export class WidgetAgenda {
         item.title = NextClassModel.label(task.title, '未命名待办');
         const review = task.kind === LearningTaskKind.REVIEW;
         const subject = NextClassModel.label(review ? task.examName : task.courseName, '');
-        item.detail = (review ? '复习' : '作业') + (subject ? ' · ' + subject : '');
+        item.detail = LearningTaskRules.kindLabel(task.kind) + (subject ? ' · ' + subject : '');
         item.from = task.dueAt;
         item.to = LearningTaskRules.deadline(task);
         item.allDay = task.allDay;
@@ -101,7 +101,7 @@ export class WidgetAgenda {
       }
       if (view.rows.length === 0) {
         view.message = exam ? '暂无近期考试' : '没有未完成待办';
-        view.hint = exam ? '已保存的考试会显示在这里' : '新建的作业和复习会显示在这里';
+        view.hint = exam ? '已保存的考试会显示在这里' : '新建的待办会显示在这里';
       }
     } catch (_) {
       view.rows = [];

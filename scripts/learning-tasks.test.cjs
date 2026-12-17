@@ -45,9 +45,20 @@ test('Today previews one visible pending task by effective deadline, then creati
   assert.equal(rules.firstForToday([]), undefined);
 });
 
-test('the task list offers only homework and review tabs and opens on homework', () => {
+test('personal tasks work without a timetable and keep their own category', () => {
+  const personal = Object.assign(new LearningTask(), { kind: 'OTHER', title: '取快递', remindAt: now });
+  assert.equal(rules.validation(personal), '');
+  assert.equal(rules.kindLabel(personal.kind), '其他');
+  assert.equal(rules.firstForToday([personal]), personal);
+  assert.equal(rules.group(personal, now), 3);
+  assert.equal(rules.group({ ...personal, completedAt: now }, now), 4);
+  assert.ok(rules.storedValidation({ ...personal, examId: 'exam' }));
+  assert.ok(rules.storedValidation({ ...personal, kind: 'UNKNOWN' }));
+});
+
+test('the task list offers homework, review and other tabs and opens on homework', () => {
   const panel = fs.readFileSync(path.join(root, 'feature/learning/LearningTasksPanel.ets'), 'utf8');
-  assert.match(panel, /if \(this\.filterKind\.length === 0 && this\.subjectId\.length === 0 && this\.examId\.length === 0\) \{\s*Row\(\) \{\s*CourseModeSegment\(\{\s*labels: \['作业', '复习'\], selectedIndex: this\.selectedKind === LearningTaskKind\.REVIEW \? 1 : 0/);
+  assert.match(panel, /if \(this\.filterKind\.length === 0 && this\.subjectId\.length === 0 && this\.examId\.length === 0\) \{\s*Row\(\) \{\s*CourseModeSegment\(\{\s*labels: \['作业', '复习', '其他'\], selectedIndex: this\.kinds\.indexOf\(this\.selectedKind\)/);
   assert.match(panel, /@State selectedKind: string = LearningTaskKind\.HOMEWORK;/);
   assert.match(panel, /if \(this\.filterKind\.length > 0\) this\.selectedKind = this\.filterKind;/);
   assert.match(panel, /if \(this\.filterKind\.length === 0\) this\.selectedKind = task\.kind;/);

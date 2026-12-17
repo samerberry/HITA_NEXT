@@ -1368,8 +1368,9 @@ export class RdbHelper {
       if (previous !== undefined && previous.updatedAt !== task.updatedAt) throw new Error('待办已变化，请重新打开后编辑');
       const next: LearningTask = LearningTaskRules.copy(task);
       // Recheck associations in the write transaction: a picker snapshot can outlive a course/exam.
-      if (isNew || previous?.kind !== next.kind || previous?.timetableId !== next.timetableId ||
-        (next.kind === LearningTaskKind.HOMEWORK ? previous?.subjectId !== next.subjectId : previous?.examId !== next.examId)) {
+      if (next.kind !== LearningTaskKind.OTHER &&
+        (isNew || previous?.kind !== next.kind || previous?.timetableId !== next.timetableId ||
+        (next.kind === LearningTaskKind.HOMEWORK ? previous?.subjectId !== next.subjectId : previous?.examId !== next.examId))) {
         const timetable: EasTimetable | undefined = RdbHelper.firstRow(await tx.query(
           new relationalStore.RdbPredicates('timetable').equalTo('id', next.timetableId)), RdbHelper.timetableMapper, true);
         if (timetable === undefined) throw new Error('课表已变化，请重新选择');

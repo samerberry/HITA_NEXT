@@ -1,7 +1,7 @@
 import { common, wantAgent } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { RdbHelper } from '../../common/db/RdbHelper';
-import { LearningTask, LearningTaskRules } from '../../common/model/learning/LearningTask';
+import { LearningTask, LearningTaskKind, LearningTaskRules } from '../../common/model/learning/LearningTask';
 import { EasTimeTools } from '../../common/util/EasTimeTools';
 
 /** Uses the existing in-process reminder loop; no promise of delivery after process termination. */
@@ -46,7 +46,8 @@ export class LearningTaskReminders {
           id: id, notificationSlotType: notificationManager.SlotType.SOCIAL_COMMUNICATION,
           tapDismissed: true, isAlertOnce: true, wantAgent: agent,
           content: { notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
-            normal: { title: task.title, text: (task.kind === 'REVIEW' ? task.examName : task.courseName) +
+            normal: { title: task.title, text: (task.kind === LearningTaskKind.OTHER ? '其他待办' :
+              task.kind === LearningTaskKind.REVIEW ? task.examName : task.courseName) +
               (task.dueAt > 0 ? ' · 截止 ' + EasTimeTools.printDate(task.dueAt) +
                 (task.allDay ? '' : ' ' + EasTimeTools.printTime(task.dueAt)) : '') } }
         });

@@ -2117,7 +2117,7 @@ struct Home {
     const review: boolean = task.kind === LearningTaskKind.REVIEW;
     const linkedName: string = review ? task.examName : task.courseName;
     const date: string = task.dueAt > 0 ? EasTimeTools.printDate(task.dueAt) + ' · ' : '';
-    return date + (review ? '复习' : '作业') + (linkedName ? ' · ' + linkedName : '');
+    return date + LearningTaskRules.kindLabel(task.kind) + (linkedName ? ' · ' + linkedName : '');
   }
 
   private todayDeckIndexAt(slot: number): number {
@@ -4095,7 +4095,7 @@ struct Home {
           this.moreSectionTitle('课表工具');
           Column() {
             this.desktopWidgetSettings();
-            HitaListRow({ symbol: $r('sys.symbol.checkmark_square'), title: '学习待办', subtitle: '课程作业与考试复习',
+            HitaListRow({ symbol: $r('sys.symbol.checkmark_square'), title: '学习待办', subtitle: '课程作业、考试复习与其他待办',
               divider: true, onTap: () => {
                 this.openAcademicPanel(5);
               } });

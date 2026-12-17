@@ -2,10 +2,11 @@ import { EasEventItem, EasEventType, EasTermSubject, EasTimetable, newId } from 
 
 export enum LearningTaskKind {
   HOMEWORK = 'HOMEWORK',
-  REVIEW = 'REVIEW'
+  REVIEW = 'REVIEW',
+  OTHER = 'OTHER'
 }
 
-/** Tasks belong to a subject or exam, never to a single class occurrence. */
+/** Personal tasks are independent of timetables, subjects and exams. */
 export class LearningTask {
   id: string = newId();
   kind: LearningTaskKind = LearningTaskKind.HOMEWORK;
@@ -35,6 +36,11 @@ export class LearningContext {
 }
 
 export class LearningTaskRules {
+  static kindLabel(kind: LearningTaskKind): string {
+    if (kind === LearningTaskKind.OTHER) return '其他';
+    return kind === LearningTaskKind.REVIEW ? '复习' : '作业';
+  }
+
   static copy(task: LearningTask): LearningTask {
     const copy: LearningTask = JSON.parse(JSON.stringify(task)) as LearningTask;
     copy.showInToday = task.showInToday ?? true;
@@ -90,7 +96,10 @@ export class LearningTaskRules {
     if (task.id.trim().length === 0) return '待办标识无效';
     if (task.title.trim().length === 0) return '请填写待办名称';
     if (task.title.length > 120 || task.note.length > 4000) return '名称或备注过长';
-    if (task.kind !== LearningTaskKind.HOMEWORK && task.kind !== LearningTaskKind.REVIEW) return '待办类型无效';
+    if (task.kind !== LearningTaskKind.HOMEWORK && task.kind !== LearningTaskKind.REVIEW &&
+      task.kind !== LearningTaskKind.OTHER) return '待办类型无效';
+    if (task.kind === LearningTaskKind.OTHER && (task.timetableId || task.subjectId || task.examId ||
+      task.courseName || task.courseCode || task.examName || task.examAt)) return '其他待办不能关联课程或考试';
     for (const time of [task.dueAt, task.examAt, task.completedAt, task.remindAt, task.notifiedAt,
       task.createdAt, task.updatedAt]) {
       if (!Number.isSafeInteger(time) || time < 0 || time > 8640000000000000) return '日期无效';
