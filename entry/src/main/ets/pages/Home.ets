@@ -4154,8 +4154,7 @@ struct Home {
                     this.getUIContext().getRouter().pushUrl({ url: 'pages/PortalsPage', params: { mode: 'weihaiLibrary' } });
                     return;
                   }
-                  this.getUIContext().getRouter().pushUrl({ url: 'pages/WebBrowserPage',
-                    params: { title: library.title, url: library.url } });
+                  this.getUIContext().getRouter().pushUrl({ url: 'pages/ShenzhenLibraryPage' });
                 } });
             }
             .width('100%')
