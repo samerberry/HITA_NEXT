@@ -32,6 +32,7 @@ export struct LearningTasksPanel {
   @State data: LearningContext = new LearningContext();
   @State loading: boolean = true;
   @State error: string = '';
+  private readonly kinds: string[] = [LearningTaskKind.HOMEWORK, LearningTaskKind.REVIEW, LearningTaskKind.OTHER];
   @State selectedKind: string = LearningTaskKind.HOMEWORK;
   @State editing: boolean = false;
   @State isNew: boolean = true;
@@ -157,7 +158,7 @@ export struct LearningTasksPanel {
   private createTask(): void {
     if (this.editing || this.busy || this.loading || this.error.length > 0) return;
     const task: LearningTask = new LearningTask();
-    task.kind = this.examId.length > 0 || this.selectedKind === LearningTaskKind.REVIEW ? LearningTaskKind.REVIEW : LearningTaskKind.HOMEWORK;
+    task.kind = this.examId.length > 0 ? LearningTaskKind.REVIEW : this.selectedKind as LearningTaskKind;
     const subject: EasTermSubject | undefined = this.data.subjects.find(item => item.id === this.subjectId && item.timetableId === this.timetableId);
     if (subject !== undefined) {
       task.subjectId = subject.id; task.timetableId = subject.timetableId; task.courseName = subject.name; task.courseCode = subject.code;
@@ -286,8 +287,8 @@ export struct LearningTasksPanel {
   }
 
   private selectKind(index: number): void {
-    if (index !== 0 && index !== 1) return;
-    const kind: string = index === 0 ? LearningTaskKind.HOMEWORK : LearningTaskKind.REVIEW;
+    if (index < 0 || index >= this.kinds.length) return;
+    const kind: string = this.kinds[index];
     if (kind !== this.selectedKind) this.animatePage(() => { this.selectedKind = kind; });
   }
 
@@ -315,8 +316,10 @@ export struct LearningTasksPanel {
           .fontColor(task.completedAt > 0 ? $r('app.color.hita_text_secondary') : $r('app.color.hita_text'))
           .decoration({ type: task.completedAt > 0 ? TextDecorationType.LineThrough : TextDecorationType.None })
           .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.courseLabel(task)).fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary'))
-          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (task.kind !== LearningTaskKind.OTHER) {
+          Text(this.courseLabel(task)).fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary'))
+            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
         Row({ space: HitaDesign.space2xs }) {
           SymbolGlyph($r('sys.symbol.clock')).fontSize(HitaDesign.iconXs)
             .fontColor([this.deadlineColor(task)]).accessibilityLevel('no')
@@ -370,7 +373,7 @@ export struct LearningTasksPanel {
           Column({ space: HitaDesign.spaceXs }) {
             SymbolGlyph($r('sys.symbol.doc_text')).fontSize(HitaDesign.iconXl)
               .fontColor([$r('app.color.hita_text_secondary')]).accessibilityLevel('no')
-            Text('暂无' + (kind === LearningTaskKind.REVIEW ? '复习任务' : '作业'))
+            Text(kind === LearningTaskKind.OTHER ? '暂无其他待办' : '暂无' + (kind === LearningTaskKind.REVIEW ? '复习任务' : '作业'))
               .fontSize(HitaDesign.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.hita_text'))
             Text('点击右上角添加').fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary'))
           }.width('100%').padding({ top: 48, bottom: 48 })
@@ -404,7 +407,7 @@ export struct LearningTasksPanel {
       }
     }.width('100%').height('100%').scrollBar(BarState.Off)
       .padding({ left: 16, right: 16, bottom: this.navBarInset + 24 })
-      .transition(TransitionEffect.translate({ x: kind === LearningTaskKind.REVIEW ? HitaDesign.spaceLg : -HitaDesign.spaceLg })
+      .transition(TransitionEffect.translate({ x: kind !== LearningTaskKind.HOMEWORK ? HitaDesign.spaceLg : -HitaDesign.spaceLg })
         .combine(TransitionEffect.OPACITY))
   }
 
@@ -427,7 +430,7 @@ export struct LearningTasksPanel {
       if (this.filterKind.length === 0 && this.subjectId.length === 0 && this.examId.length === 0) {
         Row() {
           CourseModeSegment({
-            labels: ['作业', '复习'], selectedIndex: this.selectedKind === LearningTaskKind.REVIEW ? 1 : 0,
+            labels: ['作业', '复习', '其他'], selectedIndex: this.kinds.indexOf(this.selectedKind),
             onSelect: (index: number) => this.selectKind(index)
           })
         }.width('100%').padding({ left: HitaDesign.inset, right: HitaDesign.inset, bottom: HitaDesign.spaceXs })
@@ -436,7 +439,9 @@ export struct LearningTasksPanel {
         LoadingProgress().width(36).height(36).color($r('app.color.hita_primary')).margin(24)
       } else {
         Stack() {
-          if (this.selectedKind === LearningTaskKind.REVIEW) {
+          if (this.selectedKind === LearningTaskKind.OTHER) {
+            this.taskList(LearningTaskKind.OTHER)
+          } else if (this.selectedKind === LearningTaskKind.REVIEW) {
             this.taskList(LearningTaskKind.REVIEW)
           } else {
             this.taskList(LearningTaskKind.HOMEWORK)

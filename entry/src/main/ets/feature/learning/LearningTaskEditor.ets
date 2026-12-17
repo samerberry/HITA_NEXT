@@ -226,7 +226,8 @@ export struct LearningTaskEditor {
       ImmersiveHeader({ barHeight: 60, materialEnabled: CompatibleSheetMaterial.isEnabled() }) {
         Row({ space: 12 }) {
           HeaderBackButton({ onBack: () => { if (!this.saving) this.onCancel(); } }).enabled(!this.saving)
-          Text(this.isNew ? (this.draft.kind === LearningTaskKind.REVIEW ? '添加复习任务' : '添加作业') : '编辑待办')
+          Text(this.isNew ? '添加' + (this.draft.kind === LearningTaskKind.OTHER ? '其他待办' :
+            this.draft.kind === LearningTaskKind.REVIEW ? '复习任务' : '作业') : '编辑待办')
             .fontSize(HitaDesign.title).fontWeight(FontWeight.Medium).fontColor($r('app.color.hita_text')).layoutWeight(1)
           HeaderActionButton({ label: this.saving ? '保存中' : '保存', disabled: this.saving,
             materialEnabled: CompatibleSheetMaterial.isEnabled(), onTap: () => { void this.save(); } })
@@ -242,7 +243,7 @@ export struct LearningTaskEditor {
               .enabled(!this.saving)
             if (this.draft.kind === LearningTaskKind.HOMEWORK) {
               this.field('关联课程', () => this.subjectText(), () => this.chooseAssociation())
-            } else {
+            } else if (this.draft.kind === LearningTaskKind.REVIEW) {
               this.field('关联考试', () => this.examText(), () => this.chooseAssociation())
             }
           }.width('100%').borderRadius(HitaDesign.cardRadius).backgroundColor(CompatibleSheetMaterial.cardColor($r('app.color.hita_surface')))
