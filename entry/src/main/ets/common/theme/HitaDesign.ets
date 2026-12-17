@@ -52,5 +52,7 @@ export class HitaDesign {
   static readonly listTextInset: number = 68;
   static readonly hairline: number = 0.5;
   static readonly headerHeight: number = 64;
+  static readonly libraryTileHeight: number = 96;
+  static readonly libraryHeroHeight: number = 160;
   static readonly contentMaxWidth: number = 720;
 }

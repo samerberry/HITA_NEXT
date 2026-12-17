@@ -393,6 +393,18 @@
     {
       "name": "hita_dock_mask_clear",
       "value": "#00101214"
+    },
+    {
+      "name": "library_accent",
+      "value": "#F1A35F"
+    },
+    {
+      "name": "library_accent_soft",
+      "value": "#3D2B1E"
+    },
+    {
+      "name": "library_hero_scrim",
+      "value": "#B3000000"
     }
   ]
 }

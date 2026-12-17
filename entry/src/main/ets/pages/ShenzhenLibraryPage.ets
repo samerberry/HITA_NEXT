@@ -1,9 +1,11 @@
 import { DEBUG } from 'BuildProfile';
 import { HeaderBackButton } from '../common/components/HeaderBackButton';
 import { HeaderActionButton } from '../common/components/HeaderActionButton';
+import { HeaderFadeMask } from '../common/components/HeaderFadeMask';
 import { HitaButton, HitaButtonVariant } from '../common/components/HitaButton';
 import { HitaListRow } from '../common/components/HitaListRow';
 import { ImmersiveHeader } from '../common/components/ImmersiveHeader';
+import { HeaderFade } from '../common/theme/HeaderFade';
 import { HitaDesign } from '../common/theme/HitaDesign';
 import { HitaColors } from '../common/theme/HitaColors';
 import { NAV_BAR_INSET_FALLBACK, STATUS_BAR_INSET_FALLBACK } from '../common/theme/StatusBarInset';
@@ -17,6 +19,8 @@ import { Booking, BOOKING_SITE, canReserve, Companion, validGroup, libraryDate, 
 struct ShenzhenLibraryPage {
   @StorageProp('hita_status_bar_vp') topInset: number = STATUS_BAR_INSET_FALLBACK;
   @StorageProp('hita_nav_bar_vp') bottomInset: number = NAV_BAR_INSET_FALLBACK;
+  private pageScroller: Scroller = new Scroller();
+  @State fadeOpacity: number = 0;
   @State stats: LibraryStats | undefined = undefined;
   @State loading: boolean = false;
   @State stale: boolean = false;
@@ -201,15 +205,90 @@ struct ShenzhenLibraryPage {
   @Builder
   services() {
     Column() {
-      HitaListRow({ title: '静音仓预约', subtitle: '查看仓位与可用时段', symbol: $r('sys.symbol.calendar'),
+      Row({ space: HitaDesign.spaceXs }) {
+        this.discoveryTile('电子期刊', $r('sys.symbol.doc_text'),
+          'https://utsz.resourcemap.com.cn/resourceList?datatype=%7B%22id%22%3A1%2C%22paramsKey%22%3A%22datatype%22%2C%22tipName%22%3A%22%22%7D&locale=zh_CN', '电子期刊')
+        this.discoveryTile('数据库', $r('sys.symbol.square_grid_2x2'),
+          'https://utszdb.resourcemap.com.cn/databaseNavigationAdaption?locale=zh_CN', '数据库导航')
+        this.discoveryTile('学术资源', $r('sys.symbol.magnifyingglass'),
+          'https://utsz.resourcemap.com.cn/home?locale=zh_CN', '学术资源地图')
+      }.width('100%')
+      HitaListRow({ title: '空间预约', subtitle: '预约静音仓，查看可用时段', symbol: $r('sys.symbol.calendar'),
         onTap: () => { this.tab = 1; void this.reload(); } })
-      HitaListRow({ title: '我的借阅', symbol: $r('sys.symbol.book'), divider: true,
+      HitaListRow({ title: '我的借阅', subtitle: '查看借阅记录与到期信息', symbol: $r('sys.symbol.book'), divider: true,
         onTap: () => this.open('我的借阅', LIBRARY_SITE + 'member/myBorrow/index.html') })
-      HitaListRow({ title: '智慧墙', symbol: $r('sys.symbol.clock'), divider: true,
+      HitaListRow({ title: '智慧墙', subtitle: '馆内实时动态与空间信息', symbol: $r('sys.symbol.clock'), divider: true,
         onTap: () => this.open('智慧墙', LIBRARY_SITE + 'smart-wall-js#/') })
-      HitaListRow({ title: '图书馆官网', symbol: $r('sys.symbol.link'), divider: true,
+      HitaListRow({ title: '图书馆官网', subtitle: '指南、活动与更多馆藏资源', symbol: $r('sys.symbol.link'), divider: true,
         onTap: () => this.open('深圳大学城图书馆', LIBRARY_SITE) })
-    }.backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.cardRadius)
+    }.width('100%')
+  }
+
+  @Builder
+  discoveryTile(label: string, symbol: Resource, url: string, title: string) {
+    Column({ space: HitaDesign.spaceXs }) {
+      Stack() {
+        SymbolGlyph(symbol).fontSize(HitaDesign.iconMd).fontColor([$r('app.color.library_accent')]);
+      }
+      .width(HitaDesign.listIconSize)
+      .height(HitaDesign.listIconSize)
+      .borderRadius(HitaDesign.radiusMd)
+      .backgroundColor($r('app.color.library_accent_soft'))
+      .alignContent(Alignment.Center);
+      Text(label).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurface)
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+    }
+    .layoutWeight(1)
+    .height(HitaDesign.libraryTileHeight)
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.hita_surface'))
+    .borderRadius(HitaDesign.cardRadius)
+    .onClick(() => this.open(title, url));
+  }
+
+  @Builder
+  libraryHero() {
+    this.librarySectionHero('深圳大学城图书馆', 'SHENZHEN SCIENCE & TECHNOLOGY LIBRARY', '资源 · 服务 · 交流', true)
+  }
+
+  @Builder
+  librarySectionHero(title: string, subtitle: string, detail: string, showLink: boolean = false) {
+    Stack({ alignContent: Alignment.BottomStart }) {
+      Image($r('app.media.library_banner'))
+        .width('100%')
+        .height(HitaDesign.libraryHeroHeight)
+        .objectFit(ImageFit.Cover);
+      Column({ space: HitaDesign.space2xs }) {
+        Text(title)
+          .fontSize(HitaDesign.section).fontWeight(FontWeight.Bold).fontColor(Color.White)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+        Text(subtitle)
+          .fontSize(HitaDesign.label).fontWeight(FontWeight.Medium).fontColor(Color.White)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+        Row({ space: HitaDesign.space2xs }) {
+          Text(detail)
+            .fontSize(HitaDesign.caption).fontColor(Color.White);
+          if (showLink) {
+            SymbolGlyph($r('sys.symbol.arrow_up_right'))
+              .fontSize(HitaDesign.iconXs).fontColor([Color.White]);
+          }
+        }
+        .alignItems(VerticalAlign.Center)
+        .onClick(() => {
+          if (showLink) this.open('深圳大学城图书馆', LIBRARY_SITE);
+        });
+      }
+      .width('100%')
+      .padding(HitaDesign.inset)
+      .linearGradient({
+        angle: 90,
+        colors: [[Color.Transparent, 0.0], [$r('app.color.library_hero_scrim'), 1.0]]
+      });
+    }
+    .width('100%')
+    .height(HitaDesign.libraryHeroHeight)
+    .borderRadius(HitaDesign.cardRadius)
+    .clip(true);
   }
 
   @Builder
@@ -315,19 +394,9 @@ struct ShenzhenLibraryPage {
   }
 
   build() {
-    Column() {
-      ImmersiveHeader({ barHeight: HitaDesign.headerHeight }) {
-        Row({ space: HitaDesign.spaceSm }) {
-          HeaderBackButton({ onBack: () => this.getUIContext().getRouter().back() })
-          Text('深圳大学城图书馆').fontSize(HitaDesign.section).fontWeight(FontWeight.Bold)
-            .fontColor(HitaColors.onSurface).layoutWeight(1)
-          HeaderActionButton({ label: '刷新', onTap: () => {
-            if (DEBUG && !this.sending && !this.busy) { void this.refreshStats(); void this.reload(); }
-          } })
-        }.width('100%').padding({ left: HitaDesign.inset, right: HitaDesign.inset })
-      }
+    Stack({ alignContent: Alignment.Top }) {
       if (DEBUG) {
-        Scroll() {
+        Scroll(this.pageScroller) {
           Column({ space: HitaDesign.spaceSm }) {
             this.overview()
             CourseModeSegment({ labels: ['服务', '静音仓', '我的预约'], selectedIndex: this.tab,
@@ -335,9 +404,15 @@ struct ShenzhenLibraryPage {
                 if (this.tab !== index) { this.tab = index; void this.reload(); }
               } })
             if (this.tab === 0) {
+              this.libraryHero()
               this.services()
               this.previewLinks()
             } else {
+              if (this.tab === 1) {
+                this.librarySectionHero('静音仓预约', 'QUIET STUDY PODS', '选择日期，查看可用空间')
+              } else {
+                this.librarySectionHero('我的预约', 'MY RESERVATIONS', '查看记录，管理预约安排')
+              }
               if (this.tab === 1) {
                 CourseModeSegment({ labels: ['今天', '明天', '后天'], selectedIndex: this.dayOffset,
                   onSelect: (index: number) => { this.dayOffset = index; void this.reload(); } })
@@ -369,10 +444,30 @@ struct ShenzhenLibraryPage {
               }
             }
           }.width('100%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
-          .padding(HitaDesign.inset).enabled(!this.sending)
-        }.width('100%').layoutWeight(1)
+          .padding({ top: HitaDesign.headerHeight + HitaDesign.inset, left: HitaDesign.inset, right: HitaDesign.inset,
+            bottom: HitaDesign.inset + this.bottomInset })
+          .enabled(!this.sending)
+        }.width('100%').height('100%').align(Alignment.Top)
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+        .onDidScroll(() => {
+          this.fadeOpacity = HeaderFade.opacity(this.pageScroller.currentOffset().yOffset);
+        })
+        HeaderFadeMask({ maskOpacity: this.fadeOpacity, headerHeight: HitaDesign.headerHeight })
+      }
+      ImmersiveHeader({ barHeight: HitaDesign.headerHeight }) {
+        Row({ space: HitaDesign.spaceSm }) {
+          HeaderBackButton({ onBack: () => this.getUIContext().getRouter().back() })
+          Text('深圳大学城图书馆').fontSize(HitaDesign.section).fontWeight(FontWeight.Bold)
+            .fontColor(HitaColors.onSurface).layoutWeight(1)
+          HeaderActionButton({ label: '刷新', onTap: () => {
+            if (DEBUG && !this.sending && !this.busy) { void this.refreshStats(); void this.reload(); }
+          } })
+        }.width('100%').height(HitaDesign.headerHeight)
+        .padding({ left: HitaDesign.inset, right: HitaDesign.inset })
+        .hitTestBehavior(HitTestMode.Transparent)
       }
     }.width('100%').height('100%').backgroundColor($r('app.color.hita_page'))
-    .padding({ top: this.topInset, bottom: this.bottomInset })
+    .padding({ top: this.topInset })
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
   }
 }
