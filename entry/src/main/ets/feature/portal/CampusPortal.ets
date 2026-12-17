@@ -1,4 +1,4 @@
-import { EasCampus } from '../eas/EasSession';
+import { EasCampus, EasSession } from '../eas/EasSession';
 
 export class CampusPortalGroup {
   title: string;
@@ -112,10 +112,34 @@ export class CampusPortal {
     ])
   ];
 
-  static library(campus: EasCampus | undefined): CampusPortal {
-    if (campus === EasCampus.BENBU) return new CampusPortal('哈尔滨工业大学图书馆', 'http://www.lib.hit.edu.cn');
-    if (campus === EasCampus.WEIHAI) return new CampusPortal('威海校区图书馆', 'http://lib.hitwh.edu.cn');
+  static readonly weihaiLibrary: CampusPortal = new CampusPortal('威海校区图书馆', 'https://lib.hitwh.edu.cn/', $r('sys.symbol.book'));
+
+  static library(session: EasSession | undefined): CampusPortal {
+    if (session?.campus === EasCampus.WEIHAI && !session.loginExpired && !session.demoMode) {
+      return CampusPortal.weihaiLibrary;
+    }
     return new CampusPortal('深圳大学城图书馆', 'https://www.utszlib.edu.cn/');
+  }
+
+  static weihaiLibraryGroups(): CampusPortalGroup[] {
+    const site: string = CampusPortal.weihaiLibrary.url;
+    // The library publishes separate OPAC and booking systems. Keep their original URLs.
+    return [
+      new CampusPortalGroup('馆内服务 · 建议连接威海校园网', [
+        new CampusPortal('馆藏检索', 'http://libopac.hitwh.edu.cn:8080/opac/search_adv.php', $r('sys.symbol.magnifyingglass')),
+        new CampusPortal('我的图书馆 · 借阅查询', 'http://libopac.hitwh.edu.cn:8080/reader/login.php', $r('sys.symbol.book')),
+        new CampusPortal('座位预约', 'http://172.26.50.21/login?targetUri=%2F', $r('sys.symbol.calendar')),
+        new CampusPortal('研讨间预约', 'http://libspace.hitwh.edu.cn/', $r('sys.symbol.calendar'))
+      ]),
+      new CampusPortalGroup('入馆指南', [
+        CampusPortal.weihaiLibrary,
+        new CampusPortal('开馆时间', site + '3378/list.htm', $r('sys.symbol.clock')),
+        new CampusPortal('图书借阅指南', site + 'tsjy/list.htm'),
+        new CampusPortal('座位预约指南', site + 'zwyy/list.htm'),
+        new CampusPortal('研讨间预约指南', site + 'ytj_5361/list.htm'),
+        new CampusPortal('中文数据库', site + 'zwsjk/list.htm')
+      ])
+    ];
   }
 
   static groupsFor(campus: EasCampus | undefined): CampusPortalGroup[] {

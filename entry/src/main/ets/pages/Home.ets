@@ -4147,9 +4147,13 @@ struct Home {
                   this.getUIContext().getRouter().pushUrl({ url: 'pages/CampusCardPage' });
                 } });
               HitaListRow({ symbol: $r('sys.symbol.book'), title: '图书馆',
-                subtitle: CampusPortal.library(this.sessionInfo?.campus).title,
+                subtitle: CampusPortal.library(this.sessionInfo).title,
                 divider: true, onTap: () => {
-                  const library = CampusPortal.library(this.sessionInfo?.campus);
+                  const library = CampusPortal.library(this.sessionInfo);
+                  if (library === CampusPortal.weihaiLibrary) {
+                    this.getUIContext().getRouter().pushUrl({ url: 'pages/PortalsPage', params: { mode: 'weihaiLibrary' } });
+                    return;
+                  }
                   this.getUIContext().getRouter().pushUrl({ url: 'pages/WebBrowserPage',
                     params: { title: library.title, url: library.url } });
                 } });
