@@ -20,7 +20,6 @@ const COLOR_TEXT_SECONDARY: ResourceColor = $r('app.color.hita_text_secondary');
 @Entry
 @Component
 struct PortalsPage {
-  @State libraryMode: boolean = false;
   @State fadeOpacity: number = 0;
   @State groups: CampusPortalGroup[] = [];
   @State campus: EasCampus | undefined = undefined;
@@ -33,8 +32,6 @@ struct PortalsPage {
   private pageVisible: boolean = false;
 
   aboutToAppear(): void {
-    const params = this.getUIContext().getRouter().getParams() as Record<string, string>;
-    this.libraryMode = params?.['mode'] === 'weihaiLibrary';
     this.pageVisible = true;
     this.reload();
   }
@@ -60,11 +57,6 @@ struct PortalsPage {
   }
 
   private async reload(): Promise<void> {
-    if (this.libraryMode) {
-      this.groups = CampusPortal.weihaiLibraryGroups();
-      this.loading = false;
-      return;
-    }
     const generation: number = ++this.generation;
     const store: EasSessionStore = EasSessionStore.getInstance();
     let campus: EasCampus | undefined = undefined;
@@ -135,7 +127,7 @@ struct PortalsPage {
             onBack: () => this.getUIContext().getRouter().back()
           })
             .margin({ right: 12 });
-          Text(this.libraryMode ? CampusPortal.weihaiLibrary.title : '常用入口')
+          Text('常用入口')
             .fontSize(HitaDesign.title)
             .fontWeight(FontWeight.Medium)
             .fontColor(COLOR_TEXT_PRIMARY)

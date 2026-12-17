@@ -59,7 +59,7 @@ export class CampusPortal {
       new CampusPortal('本科生网上服务系统', 'http://jwes.hit.edu.cn', $r('sys.symbol.doc_plaintext')),
       new CampusPortal('电路选课', 'http://eelab.hit.edu.cn', $r('sys.symbol.doc_plaintext')),
       new CampusPortal('本科生院官网', 'https://hituc.hit.edu.cn'),
-      new CampusPortal('图书馆', 'http://www.lib.hit.edu.cn', $r('sys.symbol.magnifyingglass'))
+      new CampusPortal('图书馆', 'https://lib.hit.edu.cn/', $r('sys.symbol.magnifyingglass'))
     ]),
     new CampusPortalGroup('信息与事务', [
       new CampusPortal('学校官网', 'https://www.hit.edu.cn'),
@@ -83,7 +83,7 @@ export class CampusPortal {
     new CampusPortalGroup('教学学习', [
       new CampusPortal('本科教务', 'http://jwts.hitwh.edu.cn/', $r('sys.symbol.doc_plaintext')),
       new CampusPortal('研究生教务', 'https://yjsgl.hitwh.edu.cn/', $r('sys.symbol.doc_plaintext')),
-      new CampusPortal('图书馆', 'http://lib.hitwh.edu.cn', $r('sys.symbol.magnifyingglass')),
+      new CampusPortal('图书馆', 'https://lib.hitwh.edu.cn/', $r('sys.symbol.magnifyingglass')),
       new CampusPortal('大学物理实验', 'http://wlsy.hitwh.edu.cn/', $r('sys.symbol.doc_plaintext')),
       new CampusPortal('物理实验计算工具', 'https://y.cybzh.cn/', $r('sys.symbol.doc_plaintext')),
       new CampusPortal('电工电子实验', 'http://ilab.hitwh.edu.cn/', $r('sys.symbol.doc_plaintext')),
@@ -112,13 +112,34 @@ export class CampusPortal {
     ])
   ];
 
+  static readonly benbuLibrary: CampusPortal = new CampusPortal('本部图书馆', 'https://lib.hit.edu.cn/', $r('sys.symbol.book'));
   static readonly weihaiLibrary: CampusPortal = new CampusPortal('威海校区图书馆', 'https://lib.hitwh.edu.cn/', $r('sys.symbol.book'));
 
   static library(session: EasSession | undefined): CampusPortal {
-    if (session?.campus === EasCampus.WEIHAI && !session.loginExpired && !session.demoMode) {
-      return CampusPortal.weihaiLibrary;
+    if (session && !session.loginExpired && !session.demoMode) {
+      if (session.campus === EasCampus.BENBU) return CampusPortal.benbuLibrary;
+      if (session.campus === EasCampus.WEIHAI) return CampusPortal.weihaiLibrary;
     }
     return new CampusPortal('深圳大学城图书馆', 'https://www.utszlib.edu.cn/');
+  }
+
+  static benbuLibraryGroups(): CampusPortalGroup[] {
+    const site: string = CampusPortal.benbuLibrary.url;
+    return [
+      new CampusPortalGroup('读者服务', [
+        new CampusPortal('馆藏检索', 'https://opac.lib.hit.edu.cn/space/searchList', $r('sys.symbol.magnifyingglass')),
+        new CampusPortal('我的图书馆 · 借阅查询', 'https://opac.lib.hit.edu.cn/space/login', $r('sys.symbol.book')),
+        new CampusPortal('座位与空间预约 · 限校内网络', 'http://ic.lib.hit.edu.cn/', $r('sys.symbol.calendar'))
+      ]),
+      new CampusPortalGroup('入馆指南', [
+        CampusPortal.benbuLibrary,
+        new CampusPortal('服务时间', site + '14763/list.htm', $r('sys.symbol.clock')),
+        new CampusPortal('馆藏布局', site + '14765/list.htm'),
+        new CampusPortal('借阅服务', site + '14746/list.htm'),
+        new CampusPortal('空间设施介绍', site + 'kjssjs/list.htm'),
+        new CampusPortal('数据库导航', site + '14782/list.htm')
+      ])
+    ];
   }
 
   static weihaiLibraryGroups(): CampusPortalGroup[] {

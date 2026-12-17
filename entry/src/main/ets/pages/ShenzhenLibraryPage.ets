@@ -7,6 +7,7 @@ import { ImmersiveHeader } from '../common/components/ImmersiveHeader';
 import { HitaDesign } from '../common/theme/HitaDesign';
 import { HitaColors } from '../common/theme/HitaColors';
 import { NAV_BAR_INSET_FALLBACK, STATUS_BAR_INSET_FALLBACK } from '../common/theme/StatusBarInset';
+import { EasCampus } from '../feature/eas/EasSession';
 import { CourseModeSegment } from '../feature/timetable/views/CourseModeSegment';
 import { Booking, BOOKING_SITE, canReserve, Companion, validGroup, libraryDate, LibraryStats, LIBRARY_SITE, Pod,
   ShenzhenLibrary } from '../feature/portal/ShenzhenLibrary';
@@ -212,6 +213,21 @@ struct ShenzhenLibraryPage {
   }
 
   @Builder
+  previewLinks() {
+    Column({ space: HitaDesign.spaceXs }) {
+      Text('其他校区图书馆 · 调试预览').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+      Row({ space: HitaDesign.spaceXs }) {
+        HitaButton({ label: '本部', variant: HitaButtonVariant.NEUTRAL, onTap: () => {
+          this.getUIContext().getRouter().pushUrl({ url: 'pages/CampusLibraryPage', params: { campus: EasCampus.BENBU } });
+        } }).layoutWeight(1)
+        HitaButton({ label: '威海', variant: HitaButtonVariant.NEUTRAL, onTap: () => {
+          this.getUIContext().getRouter().pushUrl({ url: 'pages/CampusLibraryPage', params: { campus: EasCampus.WEIHAI } });
+        } }).layoutWeight(1)
+      }.width('100%')
+    }.alignItems(HorizontalAlign.Start).width('100%')
+  }
+
+  @Builder
   editor(pod: Pod) {
     Row({ space: HitaDesign.spaceXs }) {
       HitaButton({ label: this.start || '开始时间', variant: HitaButtonVariant.NEUTRAL,
@@ -320,6 +336,7 @@ struct ShenzhenLibraryPage {
               } })
             if (this.tab === 0) {
               this.services()
+              this.previewLinks()
             } else {
               if (this.tab === 1) {
                 CourseModeSegment({ labels: ['今天', '明天', '后天'], selectedIndex: this.dayOffset,

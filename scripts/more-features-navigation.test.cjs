@@ -403,21 +403,20 @@ test('campus links display URLs and support mutually exclusive tap and long-pres
   assert.deepEqual(ui.clipboard, []);
 });
 
-test('only a signed-in Weihai session opens the library service list', async () => {
+test('library routes active campuses separately and defaults to Shenzhen', async () => {
   const { CampusPortal } = campusPortals();
   const wh = { campus: 'WEIHAI' };
   assert.equal(CampusPortal.library(wh), CampusPortal.weihaiLibrary);
-  for (const session of [undefined, { campus: 'BENBU' }, { campus: 'SHENZHEN' },
+  assert.equal(CampusPortal.library({ campus: 'BENBU' }), CampusPortal.benbuLibrary);
+  for (const session of [undefined, { campus: 'BENBU', loginExpired: true }, { campus: 'SHENZHEN' },
     { ...wh, loginExpired: true }, { ...wh, demoMode: true }]) {
     assert.equal(CampusPortal.library(session).url, 'https://www.utszlib.edu.cn/');
   }
-  const { Page } = pageClass('PortalsPage', { params: { mode: 'weihaiLibrary' } });
-  const page = new Page();
-  page.aboutToAppear();
-  assert.equal(page.loading, false);
-  assert.deepEqual(page.groups[0].portals.map(p => new URL(p.url).host),
+  const groups = CampusPortal.weihaiLibraryGroups();
+  assert.deepEqual(groups[0].portals.map(p => new URL(p.url).host),
     ['libopac.hitwh.edu.cn:8080', 'libopac.hitwh.edu.cn:8080', '172.26.50.21', 'libspace.hitwh.edu.cn']);
-  assert.ok(page.groups[1].portals.every(p => p.url.startsWith('https://lib.hitwh.edu.cn/')));
+  assert.ok(groups[1].portals.every(p => p.url.startsWith('https://lib.hitwh.edu.cn/')));
+  assert.equal(CampusPortal.benbuLibraryGroups()[0].portals[2].url, 'http://ic.lib.hit.edu.cn/');
 });
 
 test('campus links follow the preferred local session even when expired, and clear after logout', async () => {

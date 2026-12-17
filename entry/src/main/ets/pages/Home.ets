@@ -4150,8 +4150,9 @@ struct Home {
                 subtitle: CampusPortal.library(this.sessionInfo).title,
                 divider: true, onTap: () => {
                   const library = CampusPortal.library(this.sessionInfo);
-                  if (library === CampusPortal.weihaiLibrary) {
-                    this.getUIContext().getRouter().pushUrl({ url: 'pages/PortalsPage', params: { mode: 'weihaiLibrary' } });
+                  if (library === CampusPortal.weihaiLibrary || library === CampusPortal.benbuLibrary) {
+                    this.getUIContext().getRouter().pushUrl({ url: 'pages/CampusLibraryPage',
+                      params: { campus: library === CampusPortal.weihaiLibrary ? EasCampus.WEIHAI : EasCampus.BENBU } });
                     return;
                   }
                   this.getUIContext().getRouter().pushUrl({ url: 'pages/ShenzhenLibraryPage' });
