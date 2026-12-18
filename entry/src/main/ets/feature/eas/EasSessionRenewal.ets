@@ -17,13 +17,14 @@ const DOMAIN: number = 0x0000;
 
 /** 执行一次无界面网页登录；无法静默完成时返回 undefined。 */
 export type EasSilentLoginRunner = (campus: EasCampus, studentType: string,
-  webBaseUrl: string) => Promise<EasSession | undefined>;
+  webBaseUrl: string, onInteraction: () => void) => Promise<EasSession | undefined>;
 
 export class EasSessionRenewal {
   private static instance: EasSessionRenewal | undefined = undefined;
   private runner: EasSilentLoginRunner | undefined = undefined;
   private pending: Map<string, Promise<EasSession | undefined>> = new Map<string, Promise<EasSession | undefined>>();
-  /** 静默续期已失败的会话代数；同一代不再重试，等待用户手动登录。 */
+  // 威海临时故障只冷却一分钟。遇到登录表单则等待手动登录，不定时唤醒应用。
+  private retryAfter: Map<string, number> = new Map<string, number>();
   private failedGenerations: Map<string, number> = new Map<string, number>();
 
   static getInstance(): EasSessionRenewal {
@@ -50,7 +51,9 @@ export class EasSessionRenewal {
       return false;
     }
     const current: EasSession | undefined = await EasSessionStore.getInstance().load(session.campus);
-    if (current === undefined || current.demoMode || current.loginExpired ||
+    if (current === undefined || current.demoMode ||
+      (current.loginExpired && (current.campus !== EasCampus.WEIHAI || current.sessionGeneration !== session.sessionGeneration)) ||
+      !EasSessionRenewal.matchesAccount(session, current) ||
       current.getStudentType() !== session.getStudentType()) {
       return false;
     }
@@ -60,17 +63,19 @@ export class EasSessionRenewal {
       return true;
     }
     const key: string = EasSessionRenewal.keyOf(current);
-    if (this.failedGenerations.get(key) === current.sessionGeneration) {
+    const pendingKey: string = key + ':' + current.sessionGeneration.toString();
+    if (this.failedGenerations.get(key) === current.sessionGeneration &&
+      (!this.retryAfter.has(key) || Date.now() < (this.retryAfter.get(key) ?? 0))) {
       return false;
     }
-    let task: Promise<EasSession | undefined> | undefined = this.pending.get(key);
+    let task: Promise<EasSession | undefined> | undefined = this.pending.get(pendingKey);
     if (task === undefined) {
       hilog.info(DOMAIN, TAG, 'Silent renewal started: campus=%{public}s reason=%{public}s', key, reason);
       const started: Promise<EasSession | undefined> = this.renewStored(current, runner);
-      this.pending.set(key, started);
+      this.pending.set(pendingKey, started);
       started.then(() => {
-        if (this.pending.get(key) === started) {
-          this.pending.delete(key);
+        if (this.pending.get(pendingKey) === started) {
+          this.pending.delete(pendingKey);
         }
       });
       task = started;
@@ -86,15 +91,16 @@ export class EasSessionRenewal {
   private async renewStored(expected: EasSession, runner: EasSilentLoginRunner): Promise<EasSession | undefined> {
     const key: string = EasSessionRenewal.keyOf(expected);
     const store: EasSessionStore = EasSessionStore.getInstance();
+    let requiresInteraction: boolean = false;
     try {
       const login: EasSession | undefined = (await tryRenewShenzhenHttp(expected)) ??
-        (await runner(expected.campus, expected.getStudentType(), expected.webBaseUrl));
-      if (login !== undefined && (expected.campus !== EasCampus.SHENZHEN ||
-        expected.stuId.length === 0 || expected.stuId === login.stuId)) {
+        (await runner(expected.campus, expected.getStudentType(), expected.webBaseUrl, () => { requiresInteraction = true; }));
+      if (login !== undefined && !login.demoMode && !login.loginExpired && login.campus === expected.campus &&
+        login.getStudentType() === expected.getStudentType() && EasSessionRenewal.matchesAccount(expected, login)) {
         const renewed: EasSession | undefined = EasSession.decode(expected.encode());
         if (renewed !== undefined) {
           renewed.adoptWebLogin(login);
-          if (renewed.campus === EasCampus.SHENZHEN && renewed.stuId.length === 0) {
+          if ((renewed.campus === EasCampus.SHENZHEN || renewed.campus === EasCampus.WEIHAI) && renewed.stuId.length === 0) {
             renewed.stuId = login.stuId;
           }
           if (await store.save(renewed, expected)) {
@@ -107,15 +113,25 @@ export class EasSessionRenewal {
       const latest: EasSession | undefined = await store.load(expected.campus);
       if (latest !== undefined && !latest.demoMode && !latest.loginExpired &&
         latest.sessionGeneration !== expected.sessionGeneration &&
-        latest.getStudentType() === expected.getStudentType()) {
+        latest.getStudentType() === expected.getStudentType() && EasSessionRenewal.matchesAccount(expected, latest)) {
         return latest;
       }
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'Silent renewal error: %{public}s', String(e));
     }
     this.failedGenerations.set(key, expected.sessionGeneration);
+    if (expected.campus === EasCampus.WEIHAI && !requiresInteraction) {
+      this.retryAfter.set(key, Date.now() + 60000);
+    } else {
+      this.retryAfter.delete(key);
+    }
     hilog.info(DOMAIN, TAG, 'Silent renewal unavailable: campus=%{public}s', key);
     return undefined;
+  }
+
+  private static matchesAccount(expected: EasSession, candidate: EasSession): boolean {
+    return (expected.campus !== EasCampus.WEIHAI && expected.campus !== EasCampus.SHENZHEN) ||
+      expected.stuId.length === 0 || candidate.stuId === expected.stuId;
   }
 
   private static keyOf(session: EasSession): string {

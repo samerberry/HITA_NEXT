@@ -254,6 +254,28 @@ test('Weihai still falls back to WebVPN when its direct login stalls on CAS', as
   deactivatePage(page);
 });
 
+test('Weihai portal account error after CAS tries the VPN teaching entry once, then stops', async () => {
+  for (const direct of [true, false]) {
+    const h = setup();
+    h.state.onHttp = () => ({ responseCode: direct ? 302 : 503,
+      header: { Location: 'https://ids.hitwh.edu.cn/authserver/login' } });
+    const page = loginPage(h);
+    await flush();
+    page.firstPageLoaded = true;
+    const error = 'https://i.hitwh.edu.cn/common/nouserinsys?test=1';
+    page.watchPageLoad(error);
+    page.pageEnded(error);
+    assert.equal(page.config.dataBaseUrl, h.urls.WEIHAI_EAS_PREFIX);
+    assert.deepEqual(h.state.navigations, [h.urls.WEIHAI_EAS_PREFIX + '/loginCAS']);
+    page.watchPageLoad(error);
+    page.pageEnded(error);
+    assert.match(page.errorText, /未查询到当前用户/);
+    assert.equal(h.state.navigations.length, 1);
+    assert.equal(page.loginCompleted, false);
+    deactivatePage(page);
+  }
+});
+
 test('Weihai campus probe falls back to WebVPN on captive portal responses and on timeout', async () => {
   const h = setup();
   const { resolveEasLoginRoute } = h.load('feature/eas/webLogin/EasLoginRoute.ets');
@@ -281,6 +303,10 @@ test('Weihai undergraduate direct login verifies the teaching session and uses t
   assert.equal(h.state.exchanges, 0);
   assert.equal(h.state.finished[0].webBaseUrl, base);
   assert.equal(h.state.httpCalls[0].url, base + '/kbcx/queryGrkb');
+  const verify = h.state.httpCalls[0].options;
+  assert.equal(verify.maxRedirects, 0);
+  assert.equal(verify.usingCache, false);
+  assert.equal(verify.header.Cookie, h.state.cookie);
   const options = new EasApiClientOptions();
   options.weihaiRefererPath = '/emptyClassroom/queryEmptyClassRoom';
   await new EasApiClient().request(h.state.finished[0], easWebLoginConfigFor('WEIHAI', '1'),
@@ -1224,4 +1250,31 @@ test('closing confirmation during preparation discards the pending change', asyn
     await pending;
     assert.equal(saves, 0);
   }
+});
+
+test('Weihai WebVPN landing on direct loginCAS verifies terms on the landed host after navigation settles', async () => {
+  const h = setup();
+  const base = h.urls.WEIHAI_DIRECT_BASE;
+  h.state.cookie = 'JSESSIONID=direct-session';
+  h.ctrl.start('WEIHAI', '1');
+  await h.page(base + '/loginCAS');
+  assert.equal(h.state.httpCalls.length, 0);
+  await h.tick(850);
+  assert.equal(h.state.httpCalls.length, 1);
+  assert.equal(h.state.httpCalls[0].url, base + '/kbcx/queryGrkb');
+  assert.equal(h.state.finished[0].webBaseUrl, base);
+  assert.equal(h.state.exchanges, 0);
+  h.ctrl.stop();
+});
+
+test('a transient Weihai loginCAS cannot verify stale cookies after leaving for authentication', async () => {
+  const h = setup();
+  h.state.cookie = 'JSESSIONID=old';
+  h.ctrl.start('WEIHAI', '1');
+  await h.page(h.urls.WEIHAI_DIRECT_BASE + '/loginCAS');
+  await h.page('https://ids.hitwh.edu.cn/authserver/login');
+  await h.tick(1000);
+  assert.equal(h.state.httpCalls.length, 0);
+  assert.equal(h.state.finished.length, 0);
+  h.ctrl.stop();
 });

@@ -173,7 +173,7 @@ export class EasDataProvider {
 
   async getAllTerms(session: EasSession): Promise<EasTermItem[]> {
     if (DemoAccount.isSession(session)) return [DemoTimetableData.term()];
-    if (session.loginExpired) {
+    if (session.loginExpired && session.campus !== EasCampus.WEIHAI) {
       throw new Error('教务会话已失效，请重新登录');
     }
     if (session.campus === EasCampus.SHENZHEN) {

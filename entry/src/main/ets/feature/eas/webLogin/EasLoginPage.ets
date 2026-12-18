@@ -46,6 +46,7 @@ export struct EasLoginPage {
   private recoveryPending: boolean = false;
   private currentPageUrl: string = '';
   private config: EasCampusConfig | undefined = undefined;
+  private weihaiPortalRetried: boolean = false;
   private firstPageLoaded: boolean = false;
 
   @State progressValue: number = 0;
@@ -66,12 +67,16 @@ export struct EasLoginPage {
     const cfg: EasCampusConfig = easWebLoginConfigFor(campus, this.studentType);
     this.config = cfg;
     this.firstPageLoaded = false;
+    this.weihaiPortalRetried = false;
     this.campusDisplayName = cfg.displayName;
     if (this.campusCode === 'WEIHAI' || this.campusCode === 'SHENZHEN') {
       const generation: number = this.callbackGeneration;
       resolveEasLoginRoute(campus, this.studentType).then((selected: EasCampusConfig) => {
         if (!this.pageActive || generation !== this.callbackGeneration) return;
         this.config = selected;
+        if (this.campusCode === 'WEIHAI') {
+          hilog.info(DOMAIN, TAG, 'Weihai initial direct=%{public}s', String(isDirectEasBase(selected.dataBaseUrl)));
+        }
         this.initialUrl = selected.loginUrl;
       });
     } else {
@@ -190,6 +195,28 @@ export struct EasLoginPage {
       return;
     }
     this.clearPageLoadTimer();
+    // 门户错误页也触发加载完成，不能据此认定校园网教务可用。
+    if (this.campusCode === 'WEIHAI' && this.studentType === '1' &&
+      /^https:\/\/i\.hitwh\.edu\.cn\/common\/nouserinsys\/?(?:[?#]|$)/i.test(url)) {
+      if (!this.weihaiPortalRetried && this.config !== undefined) {
+        this.weihaiPortalRetried = true;
+        const vpn: EasCampusConfig = easWebLoginConfigFor(this.config.campus, this.studentType);
+        this.config = vpn;
+        this.errorText = '';
+        try {
+          hilog.info(DOMAIN, TAG, 'Weihai portal unavailable, switching to WebVPN teaching entry');
+          this.loginController.start(this.campusCode, this.studentType, vpn);
+          this.watchPageLoad(vpn.jwtsUrl);
+          this.webController.loadUrl(vpn.jwtsUrl);
+          return;
+        } catch (_) {
+          this.clearPageLoadTimer();
+        }
+      }
+      this.webReady = true;
+      this.errorText = '威海门户未查询到当前用户，请核对账号或重置网页登录';
+      return;
+    }
     this.firstPageLoaded = true;
     this.webReady = true;
     this.updateWebNavigation();
@@ -282,6 +309,7 @@ export struct EasLoginPage {
       webview.WebStorage.deleteAllData();
       this.webController.removeCache(true);
       this.recoveryBusy = false;
+      this.weihaiPortalRetried = false;
       const startUrl: string = this.config?.loginUrl ?? this.initialUrl;
       this.firstPageLoaded = false;
       this.loginController.start(this.campusCode, this.studentType, this.config);

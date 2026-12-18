@@ -48,6 +48,7 @@ export class EasSilentLogin {
   private readonly loginController: EasWebLoginController = new EasWebLoginController();
   private resolveResult: (session: EasSession | undefined) => void = () => {};
   private release: () => void = () => {};
+  requiresInteraction: boolean = false;
   private done: boolean = false;
   private started: boolean = false;
   private probing: boolean = false;
@@ -125,6 +126,7 @@ export class EasSilentLogin {
     }
     this.pageReady = true;
     if (isCredentialPromptPage(url) && !this.loginController.inOptionalSteps()) {
+      this.requiresInteraction = true;
       this.fail('sign-in required at ' + hostOf(url));
       return;
     }
@@ -219,6 +221,7 @@ export class EasSilentLogin {
       return;
     }
     if (isCredentialPromptPage(url)) {
+      this.requiresInteraction = true;
       this.fail('sign-in required at ' + hostOf(url));
       return;
     }
@@ -235,6 +238,7 @@ export class EasSilentLogin {
     probe.then((raw: string) => {
       this.probing = false;
       if (!this.done && raw !== undefined && raw !== null && raw.indexOf(PROMPT_FOUND) >= 0) {
+        this.requiresInteraction = true;
         this.fail('credential input at ' + hostOf(url));
       }
     }).catch(() => {

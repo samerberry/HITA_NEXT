@@ -4,6 +4,7 @@ export interface EasSessionResponse {
   /** 未跟随重定向时的 Location 头。 */
   location?: string;
   shenzhenBase?: string;
+  weihaiDirect?: boolean;
 }
 
 export enum EasSessionStatus {
@@ -116,6 +117,10 @@ function evidenceSnippet(match: RegExpExecArray | null): string {
 export function expiredEvidence(response: EasSessionResponse): string {
   if (response.statusCode === 401) {
     return 'http-401';
+  }
+  if (response.weihaiDirect && response.statusCode >= 300 && response.statusCode < 400 &&
+    /^(?:https?:)?\/\/ids\.hit(?:wh)?\.edu\.cn\/authserver\/login(?:[/?#]|$)/i.test((response.location ?? '').trim())) {
+    return 'login-redirect';
   }
   if (isShenzhenGatewayLoginRedirect(response) ||
     (response.shenzhenBase !== undefined && isShenzhenTeachingLoginRedirect(response, response.shenzhenBase))) {

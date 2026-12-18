@@ -5,6 +5,7 @@ import { webview } from '@kit.ArkWeb';
 import { BuilderNode, UIContext } from '@kit.ArkUI';
 import { EasCampus } from '../EasSession';
 import { EasSessionRenewal } from '../EasSessionRenewal';
+import { resolveEasLoginRoute } from './EasLoginRoute';
 import { EasSilentLogin, EasSilentWebMount } from './EasSilentLogin';
 
 /** 手机竖屏尺寸，让认证页脚本按正常视口布局。 */
@@ -74,6 +75,13 @@ function silentWebMount(uiContext: UIContext): EasSilentWebMount {
 /** 主页面就绪后调用，使教务请求遇到认证失效时先尝试静默续期。 */
 export function attachEasSilentRenewal(uiContext: UIContext): void {
   const mount: EasSilentWebMount = silentWebMount(uiContext);
-  EasSessionRenewal.getInstance().attach((campus: EasCampus, studentType: string, webBaseUrl: string) =>
-    new EasSilentLogin(campus, studentType, webBaseUrl).run(mount));
+  EasSessionRenewal.getInstance().attach(async (campus: EasCampus, studentType: string,
+    webBaseUrl: string, onInteraction: () => void) => {
+    const base: string = campus === EasCampus.WEIHAI ?
+      (await resolveEasLoginRoute(campus, studentType)).dataBaseUrl : webBaseUrl;
+    const login = new EasSilentLogin(campus, studentType, base);
+    const result = await login.run(mount);
+    if (login.requiresInteraction) onInteraction();
+    return result;
+  });
 }

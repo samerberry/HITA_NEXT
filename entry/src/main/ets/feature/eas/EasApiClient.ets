@@ -31,6 +31,7 @@ export class EasApiResponse implements EasSessionResponse {
   cookies: string = '';
   location: string = '';
   shenzhenBase?: string;
+  weihaiDirect?: boolean;
 }
 
 export class EasApiClientOptions {
@@ -75,9 +76,16 @@ export class EasApiClient {
     options: EasApiClientOptions): Promise<EasApiResponse> {
     // Demo data is supplied by local providers. Never send this session to a school endpoint.
     if (session.demoMode) throw new Error('暂无数据');
+    const relogin: EasReloginHandler | undefined = this.reloginHandler ?? EasApiClient.defaultReloginHandler;
+    // 已知过期时先走续期，仍然只允许一次续期和一次新会话请求。
+    const preflight: boolean = session.campus === EasCampus.WEIHAI && session.loginExpired;
+    if (preflight && (relogin === undefined || !await relogin(session, 'stored session expired'))) {
+      throw new Error('教务会话已失效，请重新登录');
+    }
     const attempts: number = 2;
-    for (let i = 0; i < attempts; i++) {
+    for (let i = preflight ? 1 : 0; i < attempts; i++) {
       // 续期可能改变线路，地址和请求头都使用当前会话。
+      const generation: number = session.sessionGeneration;
       const base: string = this.dataBaseUrl(session, cfg);
       const weihai: boolean = session.campus === EasCampus.WEIHAI;
       const directWeihai: boolean = weihai && isWeihaiDirect(base);
@@ -129,17 +137,24 @@ export class EasApiClient {
             header, switchToGet ? '' : options.body, options.timeoutMs, useCache, false);
         }
       }
+      if (directWeihai) resp.weihaiDirect = true;
       if (gatewayChecked) resp.shenzhenBase = base;
       const evidence: string = expiredEvidence(resp);
       if (evidence.length > 0) {
         hilog.info(DOMAIN, TAG, 'Auth failure campus=%{public}s path=%{public}s status=%{public}d attempt=%{public}d evidence=%{public}s',
           session.campus.toString(), EasApiClient.redirectTarget(path), resp.statusCode, i, evidence);
-        const relogin: EasReloginHandler | undefined = this.reloginHandler ?? EasApiClient.defaultReloginHandler;
-        if (relogin !== undefined && i + 1 < attempts && await relogin(session, 'session invalid on ' + path)) {
+        // 并发查询可能共用同一对象。迟到的旧响应不能再次续期或标记新会话。
+        if (weihai && generation !== session.sessionGeneration) {
+          if (i + 1 < attempts && !session.loginExpired) continue;
+          return resp;
+        }
+        if (relogin !== undefined && i + 1 < attempts && await relogin(session, 'session invalid on ' + EasApiClient.redirectTarget(path))) {
           continue; // 重登成功后用新凭据重试一次
         }
         hilog.warn(DOMAIN, TAG, 'Marking session expired campus=%{public}s path=%{public}s evidence=%{public}s',
           session.campus.toString(), EasApiClient.redirectTarget(path), evidence);
+        if (weihai && generation !== session.sessionGeneration) return resp;
+        if (weihai) session.loginExpired = true;
         await EasSessionStore.getInstance().markExpired(session,
           describeExpiredEvidence(evidence) + '（' + EasApiClient.redirectTarget(path) + '）');
       }
@@ -190,6 +205,7 @@ export class EasApiClient {
 
   static async doHttp(url: string, method: EasHttpMethod, header: Map<string, string>, body: string,
     timeoutMs: number, useCache: boolean = true, followRedirects: boolean = true): Promise<EasApiResponse> {
+    // 威海的校园网探测、登录校验和后续查询统一沿用 NetworkKit。
     if (!followRedirects && shenzhenTeachingBase(url).length > 0) {
       const firstHopHeaders: Map<string, string> = new Map<string, string>(header);
       if (!useCache) firstHopHeaders.set('Cache-Control', 'no-cache, no-store');

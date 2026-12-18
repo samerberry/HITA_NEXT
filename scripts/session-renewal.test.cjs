@@ -482,3 +482,102 @@ test('a failed mount settles immediately', async () => {
   const result = await new h.EasSilentLogin(h.EasCampus.WEIHAI, '1').run(() => { throw Error('no window'); });
   assert.equal(result, undefined);
 });
+
+test('Weihai retries transient renewal on demand after cooldown without sending expired cookies', async () => {
+  const h = setup();
+  const saved = h.session(h.EasCampus.WEIHAI, 'old');
+  await h.store.save(saved);
+  let calls = 0;
+  renewalWith(h, async campus => ++calls === 1 ? undefined : h.session(campus, 'fresh'));
+  const sent = serveOnly(h, 'fresh');
+  const api = new h.EasApiClient();
+  assert.equal((await h.request(api, saved)).statusCode, 401);
+  const expired = await h.store.load(saved.campus);
+  assert.equal(expired.loginExpired, true);
+  await assert.rejects(h.request(api, saved), /重新登录/);
+  await h.tick(59999);
+  await assert.rejects(h.request(api, expired), /重新登录/);
+  assert.equal(sent.length, 1);
+  await h.tick(1);
+  assert.equal((await h.request(api, expired)).body, terms);
+  assert.equal(sent.length, 2);
+  assert.equal(calls, 2);
+  assert.equal((await h.store.load(saved.campus)).loginExpired, false);
+});
+
+test('Weihai stops on interactive login and never renews a second time after preflight', async () => {
+  for (const prompt of [true, false]) {
+    const h = setup();
+    const saved = h.session(h.EasCampus.WEIHAI, 'old');
+    await h.store.save(saved);
+    await h.store.markExpired(saved);
+    let calls = 0;
+    renewalWith(h, async (campus, type, base, interaction) => {
+      calls++;
+      if (prompt) { interaction(); return undefined; }
+      return h.session(campus, 'fresh');
+    });
+    const sent = serveOnly(h, 'never');
+    const request = async () => h.request(new h.EasApiClient(), await h.store.load(saved.campus));
+    if (prompt) {
+      await assert.rejects(request(), /重新登录/);
+      await h.tick(120000);
+      await assert.rejects(request(), /重新登录/);
+      assert.equal(sent.length, 0);
+    } else {
+      assert.equal((await request()).statusCode, 401);
+      assert.equal(sent.length, 1);
+    }
+    assert.equal(calls, 1);
+  }
+});
+
+test('Weihai direct only renews for school login redirects and rejects other graduate identities', async () => {
+  const h = setup();
+  const saved = h.session(h.EasCampus.WEIHAI, 'old');
+  saved.stutype = h.load('feature/eas/EasSession.ets').EasStudentType.GRAD;
+  saved.stuId = 'first';
+  saved.webBaseUrl = h.EasCampusUrls.WEIHAI_GRADUATE_DIRECT_BASE;
+  await h.store.save(saved);
+  let calls = 0;
+  renewalWith(h, async campus => {
+    calls++;
+    const other = h.session(campus, 'fresh');
+    other.stutype = saved.stutype;
+    other.stuId = 'second';
+    return other;
+  });
+  const redirect = response('', 302);
+  redirect.location = 'https://example.org/authserver/login';
+  serveOnly(h, 'fresh', redirect);
+  const api = new h.EasApiClient();
+  await h.request(api, saved);
+  assert.equal(calls, 0);
+  redirect.location = 'https://ids.hit.edu.cn/authserver/login?service=example';
+  await h.request(api, saved);
+  assert.equal(calls, 1);
+  const stored = await h.store.load(saved.campus);
+  assert.equal(stored.stuId, 'first');
+  assert.equal(stored.loginExpired, true);
+});
+
+test('a late Weihai 401 on a shared session reuses the new login without another renewal', async () => {
+  const h = setup();
+  const saved = h.session(h.EasCampus.WEIHAI, 'old');
+  await h.store.save(saved);
+  let calls = 0;
+  renewalWith(h, async campus => { calls++; return h.session(campus, 'fresh'); });
+  let release;
+  let requests = 0;
+  h.EasApiClient.doHttp = async (url, method, headers) => {
+    if (++requests === 1) return new Promise(resolve => { release = resolve; });
+    return headers.get('Cookie').includes('JSESSIONID=fresh') ? response(terms) : response('', 401);
+  };
+  const api = new h.EasApiClient();
+  const delayed = h.request(api, saved);
+  assert.equal((await h.request(api, saved)).body, terms);
+  release(response('', 401));
+  assert.equal((await delayed).body, terms);
+  assert.equal(calls, 1);
+  assert.equal((await h.store.load(saved.campus)).loginExpired, false);
+});

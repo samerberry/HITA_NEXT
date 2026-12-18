@@ -214,8 +214,10 @@ test('missing terms and transient failures are distinguished from expiry and ret
   }
   for (const campus of Object.values(Campus)) {
     const saved = session(campus); saved.loginExpired = true;
-    const provider = new Provider({ request: async () => assert.fail('known expiry must ask for login directly') });
+    const before = requests.length;
+    const provider = new Provider(new EasApiClient());
     await assert.rejects(provider.getAllTerms(saved), /教务会话已失效，请重新登录/);
+    assert.equal(requests.length, before, 'no stale credentials sent when no renewal handler exists');
   }
 });
 
@@ -511,7 +513,7 @@ test('expiry evidence names the matched rule without tickets, and stays empty fo
 
 test('the client logs which rule marked a session expired, never its cookies', () => {
   const client = fs.readFileSync(path.join(root, 'feature/eas/EasApiClient.ets'), 'utf8');
-  const branch = client.slice(client.indexOf('if (evidence.length > 0)'), client.indexOf('return resp;'));
+  const branch = client.slice(client.indexOf('if (evidence.length > 0)'), client.indexOf('return new EasApiResponse();', client.indexOf('if (evidence.length > 0)')));
   assert.match(branch, /hilog\.info\(DOMAIN, TAG, 'Auth failure campus=%\{public\}s path=%\{public\}s status=%\{public\}d attempt=%\{public\}d evidence=%\{public\}s'/);
   assert.match(branch, /hilog\.warn\(DOMAIN, TAG, 'Marking session expired campus=%\{public\}s path=%\{public\}s evidence=%\{public\}s'[\s\S]*?markExpired\(session,\s*describeExpiredEvidence\(evidence\) \+ '（' \+ EasApiClient\.redirectTarget\(path\) \+ '）'\)/);
   assert.match(branch, /EasApiClient\.redirectTarget\(path\)/);

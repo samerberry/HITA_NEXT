@@ -334,6 +334,22 @@ export class EasWebLoginController {
     // 不在普通 page-end 上仅凭 Cookie 直接收尾。Android 端只在明确成功页
     // 或已经进入目标教务系统后通过轮询收尾，避免 CAS 中间页提前返回。
 
+    // 威海 WebVPN 在校园网内可能把浏览器送回直连教务。仅信任配置中的确切源，
+    // 先切换探测域，再从当前线路读取会话，不能把网关凭据带给直连站点。
+    if (this.cfg.campus === EasCampus.WEIHAI && this.cfg.studentType === '1') {
+      const direct: boolean = url.startsWith(EasCampusUrls.WEIHAI_DIRECT_BASE + '/');
+      const vpn: boolean = url.startsWith(EasCampusUrls.WEIHAI_EAS_PREFIX + '/');
+      if ((direct || vpn) && direct !== isWeihaiDirect(this.cfg.dataBaseUrl)) {
+        this.cfg = easWebLoginConfigFor(EasCampus.WEIHAI, '1', direct);
+        hilog.info(DOMAIN, TAG, 'Weihai teaching landing direct=%{public}s', String(direct));
+      }
+      // loginCAS 既可能短暂停留，也可能直接呈现教务首页。等待跳转稳定后仍需验证真实学期。
+      if (direct && /^\/loginCAS(?:[;/]|$)/i.test(pathOf(url))) {
+        await new Promise<void>((resolve) => { setTimeout(() => resolve(), 800); });
+        if (this.finished || generation !== this.navigationGeneration || loginGeneration !== this.loginGeneration) return;
+      }
+    }
+
     // 3. 通用页面判定（门户首页、认证成功、目标系统打开）
     if (isPortalHomePage(url, this.cfg.campus)) {
       hilog.info(DOMAIN, TAG, 'Portal home detected, auto opening JWTS...');
@@ -861,8 +877,7 @@ export class EasWebLoginController {
       }
       return path.endsWith('/authentication/main') || path.endsWith('/student_index');
     }
-    // The existing VPN flow also uses loginCAS responses to recover the inner teaching session.
-    return !isWeihaiDirect(this.cfg.dataBaseUrl) || !/\/(?:login(?:cas)?|reauth|logout)(?:[\/;]|$)/i.test(path);
+    return !isWeihaiDirect(this.cfg.dataBaseUrl) || !/\/(?:login|reauth|logout)(?:[\/;]|$)/i.test(path);
   }
 
   private canVerifyWeihaiSession(url: string, cookies: Map<string, string>): boolean {
