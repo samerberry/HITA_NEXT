@@ -87,9 +87,9 @@ test('week paging commits on a shorter drag or a quick flick', () => {
   assert.match(panEnd, /width \* TIMETABLE_SWIPE_RATIO/);
 });
 
-test('slower week slides finish before swapping data or accepting another gesture', () => {
+test('adjacent weeks slide once while distant weeks slide out and back in with a fade', () => {
   const home = read('pages/Home.ets');
-  const constant = home.match(/const TIMETABLE_SLIDE_MS: number = \d+;/)[0];
+  const constant = home.match(/const TIMETABLE_SLIDE_MS: number = \d+;/g).join('\n');
   const methods = home.slice(home.indexOf('  private resetTimetableAnimationState()'),
     home.indexOf('  private handleTimetablePanUpdate('));
   const output = ts.transpileModule(`${constant}
@@ -97,6 +97,7 @@ test('slower week slides finish before swapping data or accepting another gestur
       timetableWeek = 3;
       timetableAnimating = false;
       timetableDragOffset = -60;
+      distantWeekTransition = false;
       timetableDragLimit() { return 360; }
       shiftTimetableWeek(delta) { this.timetableWeek += delta; }
       ${methods}
@@ -105,6 +106,8 @@ test('slower week slides finish before swapping data or accepting another gestur
   const page = new Function('setTimeout', output + '; return new Host();')(
     (run, delay) => { queued.push({ run, delay }); return queued.length; });
   page.animateTimetableWeek(1);
+  assert.equal(page.weekContentOpacity(), 1);
+  assert.equal(page.timetableDragOffset, -360);
   const exit = queued.shift();
   assert.ok(exit.delay >= page.timetableAnimationDuration);
   assert.equal(page.timetableWeek, 3);
@@ -113,12 +116,11 @@ test('slower week slides finish before swapping data or accepting another gestur
   exit.run();
   assert.equal(page.timetableWeek, 4);
   assert.equal(page.timetableAnimationDuration, 0);
-  assert.equal(page.timetableDragOffset, 360);
-  queued.shift().run();
-  const enter = queued.shift();
-  assert.ok(enter.delay >= page.timetableAnimationDuration);
-  assert.equal(page.timetableAnimating, true);
-  enter.run();
+  assert.equal(queued.length, 0, 'incoming week must not need a second slide');
+  assert.equal((home.match(/\.clip\(this\.distantWeekTransition\)/g) || []).length, 2);
+  assert.match(home, /this\.weekNeighbour\(-1\)/);
+  assert.match(home, /this\.weekNeighbour\(1\)/);
+  assert.equal((home.match(/\.translate\(\{ x: this\.timetableDragOffset \}\)/g) || []).length, 2);
   assert.equal(page.timetableAnimating, false);
   assert.equal(page.timetableDragOffset, 0);
   page.timetableDragOffset = 30;
@@ -127,6 +129,27 @@ test('slower week slides finish before swapping data or accepting another gestur
   assert.ok(snap.delay >= page.timetableAnimationDuration);
   assert.equal(page.timetableAnimating, true);
   snap.run();
+  for (const delta of [-3, 3]) {
+    const start = page.timetableWeek;
+    page.animateTimetableWeek(delta);
+    assert.equal(page.timetableDragOffset, -Math.sign(delta) * 360);
+    assert.equal(page.weekContentOpacity(), 0);
+    assert.equal(page.distantWeekTransition, true);
+    assert.equal(page.timetableWeek, start);
+    queued.shift().run();
+    assert.equal(page.timetableWeek, start + delta);
+    assert.equal(page.timetableAnimationDuration, 0);
+    assert.equal(page.timetableDragOffset, Math.sign(delta) * 360);
+    assert.equal(page.weekContentOpacity(), 0);
+    queued.shift().run();
+    assert.ok(page.timetableAnimationDuration > 0);
+    assert.equal(page.weekContentOpacity(), 1);
+    assert.equal(page.timetableDragOffset, 0);
+    page.animateTimetableWeek(1);
+    assert.equal(queued.length, 1);
+    queued.shift().run();
+    assert.equal(page.timetableAnimating, false);
+  }
   assert.equal(page.timetableAnimating, false);
   assert.equal(page.timetableWeek, 4);
 });

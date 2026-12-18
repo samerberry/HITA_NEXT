@@ -357,6 +357,15 @@ struct Home {
   private dayKey: string = EasTimeTools.printDate(Date.now());
   private timetableCanvas: CanvasRenderingContext2D =
     new CanvasRenderingContext2D(new RenderingContextSettings(true));
+  private previousGrid = new CanvasRenderingContext2D(new RenderingContextSettings(true));
+  private nextGrid = new CanvasRenderingContext2D(new RenderingContextSettings(true));
+  private previousPainter = new TimetableCardPainter();
+  private nextPainter = new TimetableCardPainter();
+  @State private previousCards: TimetableCardSurface[] = [];
+  @State private nextCards: TimetableCardSurface[] = [];
+  @State private previousHeight: number = 0;
+  @State private nextHeight: number = 0;
+  @State private distantWeekTransition: boolean = false;
   private timetableCardPainter: TimetableCardPainter = new TimetableCardPainter();
   @State private timetableCardSurfaces: TimetableCardSurface[] = [];
   // @State: the fixed today column and header fade are laid out from these.
@@ -661,7 +670,7 @@ struct Home {
     this.stopClock();
     if (this.timetableAnimationTimer >= 0) {
       clearTimeout(this.timetableAnimationTimer);
-      this.timetableAnimationTimer = -1;
+      this.resetTimetableAnimationState();
     }
   }
 
@@ -975,6 +984,39 @@ struct Home {
     this.nextClass = selection.next;
   }
 
+  private pageWeek(side: number): number {
+    return this.timetableWeek + side;
+  }
+
+  private weekInRange(side: number): boolean {
+    const week = this.pageWeek(side);
+    return week >= 1 && week <= this.maxTimetableWeek();
+  }
+
+  // Prepare the two neighbours on layout/data changes, never in the pan-update path.
+  private drawWeekNeighbour(side: number): void {
+    const table = this.currentTimetable;
+    if (!table || this.timetableAreaW <= 0 || this.timetableAreaH <= 0 || !this.weekInRange(side)) return;
+    const week = this.pageWeek(side);
+    const events = eventsOfWeek(table, this.timetableEvents, week);
+    const axis = TimetableAxis.forEvents(table, events);
+    const height = axis.canvasHeight(this.timetableAreaH - this.timetableChromeH - this.timetableScrollEndInset(),
+      usesPhoneTimetable());
+    const layer = new TimetableCardLayer();
+    const grid = side < 0 ? this.previousGrid : this.nextGrid;
+    drawTimetableWeek(grid, this.timetableAreaW, height, table, events, week, table.getWeekNumber(this.nowTick) === week,
+      axis.hourHeight(height), 0, false, false, this.timetableInk('time'), this.darkMode, layer, this.timetableDisplay,
+      this.timetableBackdrop, this.hasTimetableBackground(), false, axis);
+    const cards = side < 0 ? this.previousCards : this.nextCards;
+    if (side < 0) this.previousHeight = height;
+    else this.nextHeight = height;
+    if (cards.length !== layer.surfaces.length || layer.surfaces.some((card: TimetableCardSurface, index: number) =>
+      card.renderKey() !== cards[index].renderKey())) {
+      if (side < 0) this.previousCards = layer.surfaces;
+      else this.nextCards = layer.surfaces;
+    }
+  }
+
   private drawTimetableNow(): void {
     this.refreshTimetableBackdrop();
     if (this.courseSkipAnimating) {
@@ -1017,6 +1059,8 @@ struct Home {
       this.stopTimetableMarquee();
       this.timetableMarqueeElapsedMs = 0;
     }
+    this.drawWeekNeighbour(-1);
+    this.drawWeekNeighbour(1);
     this.timetablePlaceLabels = labels;
     this.drawTimetablePlaceFrame();
     this.startTimetableMarquee();
@@ -1265,17 +1309,17 @@ struct Home {
       '第 ' + event.fromNumber.toString() + ' - ' + event.lastNumber.toString() + ' 节';
   }
 
-  private timetableOpacity(): number {
-    const ratio: number = Math.abs(this.timetableDragOffset) / this.timetableDragLimit();
-    // Android uses alpha = 1 - abs(offset) / pageWidth while paging.
-    return 1 - Math.min(1, ratio);
-  }
-
   private resetTimetableAnimationState(): void {
+    this.distantWeekTransition = false;
     this.timetableAnimationDuration = 0;
     this.timetableDragOffset = 0;
     this.timetableAnimating = false;
     this.timetableAnimationTimer = -1;
+  }
+
+  private weekContentOpacity(): number {
+    if (!this.distantWeekTransition) return 1;
+    return 1 - Math.min(1, Math.abs(this.timetableDragOffset) / this.timetableDragLimit());
   }
 
   private animateTimetableSnapBack(): void {
@@ -1295,27 +1339,32 @@ struct Home {
     if (this.timetableAnimating) {
       return;
     }
-    const width: number = this.timetableDragLimit();
-    const exitOffset: number = delta > 0 ? -width : width;
-    const entryOffset: number = -exitOffset;
     this.timetableAnimating = true;
+    const width = this.timetableDragLimit();
+    const exitOffset = delta > 0 ? -width : width;
+    this.distantWeekTransition = Math.abs(delta) > 1;
     this.timetableAnimationDuration = TIMETABLE_SLIDE_MS;
     this.timetableDragOffset = exitOffset;
-
-    // Swap the week after the outgoing page has left, then bring the new page
-    // in from the opposite edge. A zero-duration reposition prevents a reverse
-    // animation through the center between the outgoing and incoming legs.
-    this.timetableAnimationTimer = setTimeout(() => {
-      this.timetableAnimationDuration = 0;
-      this.shiftTimetableWeek(delta);
-      this.timetableDragOffset = entryOffset;
+    if (this.distantWeekTransition) {
+      // Reposition invisibly between the outgoing and incoming slides.
       this.timetableAnimationTimer = setTimeout(() => {
-        this.timetableAnimationDuration = TIMETABLE_SLIDE_MS;
-        this.timetableDragOffset = 0;
+        this.timetableAnimationDuration = 0;
+        this.shiftTimetableWeek(delta);
+        this.timetableDragOffset = -exitOffset;
         this.timetableAnimationTimer = setTimeout(() => {
-          this.resetTimetableAnimationState();
-        }, TIMETABLE_SLIDE_MS + 20);
-      }, 20);
+          this.timetableAnimationDuration = TIMETABLE_SLIDE_MS;
+          this.timetableDragOffset = 0;
+          this.timetableAnimationTimer = setTimeout(() => {
+            this.resetTimetableAnimationState();
+          }, TIMETABLE_SLIDE_MS + 20);
+        }, 20);
+      }, TIMETABLE_SLIDE_MS + 10);
+      return;
+    }
+    // The destination already fills the viewport. Recenter all three slots without an entry animation.
+    this.timetableAnimationTimer = setTimeout(() => {
+      this.resetTimetableAnimationState();
+      this.shiftTimetableWeek(delta);
     }, TIMETABLE_SLIDE_MS + 10);
   }
 
@@ -1325,7 +1374,9 @@ struct Home {
     }
     const width: number = this.timetableDragLimit();
     this.timetableAnimationDuration = 0;
-    this.timetableDragOffset = Math.max(-width, Math.min(width, event.offsetX));
+    const min = this.timetableWeek < this.maxTimetableWeek() ? -width : 0;
+    const max = this.timetableWeek > 1 ? width : 0;
+    this.timetableDragOffset = Math.max(min, Math.min(max, event.offsetX));
   }
 
   private handleTimetablePanEnd(event: GestureEvent): void {
@@ -1480,27 +1531,27 @@ struct Home {
       });
   }
 
-  private timetableHeaderMonth(): string {
+  private timetableHeaderMonth(side: number): string {
     if (this.currentTimetable === undefined) {
       return '';
     }
-    const monday: Date = new Date(this.currentTimetable.startTime + (this.timetableWeek - 1) * 7 * DAY_MS);
+    const monday: Date = new Date(this.currentTimetable.startTime + (this.pageWeek(side) - 1) * 7 * DAY_MS);
     return (monday.getMonth() + 1).toString() + '月';
   }
 
-  private timetableHeaderDate(dayIndex: number): string {
+  private timetableHeaderDate(dayIndex: number, side: number): string {
     if (this.currentTimetable === undefined) {
       return '';
     }
-    const monday: number = this.currentTimetable.startTime + (this.timetableWeek - 1) * 7 * DAY_MS;
+    const monday: number = this.currentTimetable.startTime + (this.pageWeek(side) - 1) * 7 * DAY_MS;
     return new Date(monday + dayIndex * DAY_MS).getDate().toString();
   }
 
-  private timetableHeaderIsToday(dayIndex: number): boolean {
+  private timetableHeaderIsToday(dayIndex: number, side: number = 0): boolean {
     if (this.currentTimetable === undefined) {
       return false;
     }
-    return this.currentTimetable.getWeekNumber(this.nowTick) === this.timetableWeek &&
+    return this.currentTimetable.getWeekNumber(this.nowTick) === this.pageWeek(side) &&
       EasTimetable.dowOfMs(Date.now()) === dayIndex + 1;
   }
 
@@ -2752,7 +2803,7 @@ struct Home {
         // Latch the region at touch-down, before either recognizer starts.
         // Crossing the date row later cannot turn week paging into page paging.
         this.weekGestureActive = this.currentTab === TAB_TIMETABLE && this.currentTimetable !== undefined &&
-          event.touches[0].windowY >= this.timetableDateBottom;
+          event.touches[0].windowY >= this.timetableDateBottom - TIMETABLE_HEADER_HEIGHT;
       }
       return HitTestMode.Default;
     })
@@ -3766,9 +3817,9 @@ struct Home {
   }
 
   @Builder
-  timetableDateHeader() {
+  weekDates(side: number) {
     Row() {
-      Text(this.timetableHeaderMonth())
+      Text(this.timetableHeaderMonth(side))
         .width(TIMETABLE_GUTTER_WIDTH)
         .fontSize(TIMETABLE_HEADER_EMPHASIS_FONT)
         .fontWeight(FontWeight.Medium)
@@ -3777,10 +3828,10 @@ struct Home {
       ForEach(DOW_NAMES, (name: string, dayIndex: number) => {
         Column() {
           Text(name)
-            .fontSize(this.timetableHeaderIsToday(dayIndex) ? TIMETABLE_HEADER_EMPHASIS_FONT : TIMETABLE_HEADER_FONT)
+            .fontSize(this.timetableHeaderIsToday(dayIndex, side) ? TIMETABLE_HEADER_EMPHASIS_FONT : TIMETABLE_HEADER_FONT)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.timetableInk('date'))
-          Text(this.timetableHeaderDate(dayIndex))
+          Text(this.timetableHeaderDate(dayIndex, side))
             .fontSize(TIMETABLE_HEADER_FONT)
             .fontColor(this.timetableInk('date'))
             .margin({ top: 4 })
@@ -3788,16 +3839,76 @@ struct Home {
         .layoutWeight(1)
         .height('100%')
         .justifyContent(FlexAlign.Center)
-        .backgroundColor(this.timetableHeaderIsToday(dayIndex) ? this.timetableBackdrop.todayHeader : Color.Transparent)
+        .backgroundColor(this.timetableHeaderIsToday(dayIndex, side) ? this.timetableBackdrop.todayHeader : Color.Transparent)
       }, (name: string, dayIndex: number) => dayIndex.toString() + name)
     }
     .width('100%')
     .height(TIMETABLE_HEADER_HEIGHT)
     .alignItems(VerticalAlign.Center)
     .backgroundColor(Color.Transparent)
+    .translate({ x: side * this.timetableAreaW })
+  }
+
+  @Builder
+  timetableDateHeader() {
+    Stack() {
+      Stack() {
+        if (this.weekInRange(-1)) {
+          this.weekDates(-1)
+        }
+        this.weekDates(0)
+        if (this.weekInRange(1)) {
+          this.weekDates(1)
+        }
+      }.width('100%').height(TIMETABLE_HEADER_HEIGHT)
+      .clip(this.distantWeekTransition)
+      .translate({ x: this.timetableDragOffset })
+      .opacity(this.weekContentOpacity())
+      .animation({ duration: this.timetableAnimationDuration, curve: Curve.EaseOut })
+    }.width('100%').height(TIMETABLE_HEADER_HEIGHT).clip(true)
+    .hitTestBehavior(HitTestMode.None)
     .onAreaChange((oldValue: Area, newValue: Area) => {
       this.timetableDateBottom = (newValue.globalPosition.y as number) + (newValue.height as number);
     })
+  }
+
+  private neighbourHeight(side: number): number {
+    return side < 0 ? this.previousHeight : this.nextHeight;
+  }
+
+  private neighbourScroll(side: number): number {
+    const limit = this.timetableChromeH + this.neighbourHeight(side) + this.timetableScrollEndInset() - this.timetableAreaH;
+    return Math.min(this.timetableScrollY, Math.max(0, limit));
+  }
+
+  @Builder
+  weekNeighbour(side: number) {
+    Stack({ alignContent: Alignment.TopStart }) {
+      if (this.currentTimetable?.getWeekNumber(this.nowTick) === this.pageWeek(side)) {
+        Column().width(this.timetableTodayColumnWidth())
+          .height(Math.max(0, this.neighbourHeight(side) - this.neighbourScroll(side) - 4))
+          .position({ x: TIMETABLE_GUTTER_WIDTH + (EasTimetable.dowOfMs(this.nowTick) - 1) *
+            this.timetableTodayColumnWidth(), y: this.timetableChromeH })
+          .backgroundColor(this.timetableBackdrop.todayHeader)
+      }
+      Stack({ alignContent: Alignment.TopStart }) {
+        Canvas(side < 0 ? this.previousGrid : this.nextGrid)
+          .width('100%').height('100%')
+          .onReady(() => { this.drawWeekNeighbour(side); })
+        TimetableCardMaterials({
+          cards: side < 0 ? this.previousCards : this.nextCards,
+          contentHeight: this.neighbourHeight(side),
+          painter: side < 0 ? this.previousPainter : this.nextPainter
+        })
+      }.width('100%').height(this.neighbourHeight(side))
+      .translate({ y: this.timetableChromeH - this.neighbourScroll(side) })
+      if (!this.hasTimetableBackground()) {
+        HeaderFadeMask({ maskOpacity: this.timetableFadeOpacity, rgb: COLOR_SURFACE_RGB,
+          headerHeight: this.timetableChromeH })
+      }
+    }.width('100%').height('100%').clip(true)
+    .translate({ x: side * this.timetableAreaW })
+    .hitTestBehavior(HitTestMode.None).accessibilityLevel('no-hide-descendants')
   }
 
   @Builder
@@ -3853,91 +3964,104 @@ struct Home {
         .height('100%');
       } else {
         Stack({ alignContent: Alignment.Top }) {
-          // Today column lives outside the scroll and starts below the date header,
-          // so scrolled content never adds a second tint under the header's today cell.
-          if (this.timetableTodayColumn() >= 0) {
-            Column()
-              .width(this.timetableTodayColumnWidth())
-              .height(this.timetableTodayMaskVisibleHeight())
-              .position({
-                x: TIMETABLE_GUTTER_WIDTH + this.timetableTodayColumn() * this.timetableTodayColumnWidth(),
-                y: this.timetableChromeH
-              })
-              .backgroundColor(this.timetableBackdrop.todayHeader)
-              .hitTestBehavior(HitTestMode.None)
-          }
-          Scroll(this.timetableScroller) {
-            Column() {
-              Blank().height(this.timetableChromeH);
-              Stack({ alignContent: Alignment.TopStart }) {
-                Canvas(this.timetableCanvas)
-                  .width('100%')
-                  .height('100%')
-                  .backgroundColor(Color.Transparent)
-                  .hitTestBehavior(HitTestMode.None)
-                  .onReady(() => {
-                    this.drawTimetableNow();
-                  })
-                TimetableCardMaterials({
-                  cards: this.timetableCardSurfaces,
-                  contentHeight: this.timetableCanvasHeight,
-                  painter: this.timetableCardPainter,
-                  deleteEffects: this.courseDeleteEffects,
-                  onCardClick: (key: string) => this.openCourseCard(key)
+          Stack({ alignContent: Alignment.Top }) {
+            if (this.weekInRange(-1)) {
+              this.weekNeighbour(-1)
+            }
+            if (this.weekInRange(1)) {
+              this.weekNeighbour(1)
+            }
+            // Today column lives outside the scroll and starts below the date header,
+            // so scrolled content never adds a second tint under the header's today cell.
+            if (this.timetableTodayColumn() >= 0) {
+              Column()
+                .width(this.timetableTodayColumnWidth())
+                .height(this.timetableTodayMaskVisibleHeight())
+                .position({
+                  x: TIMETABLE_GUTTER_WIDTH + this.timetableTodayColumn() * this.timetableTodayColumnWidth(),
+                  y: this.timetableChromeH
                 })
+                .backgroundColor(this.timetableBackdrop.todayHeader)
+                .hitTestBehavior(HitTestMode.None)
+            }
+            Scroll(this.timetableScroller) {
+              Column() {
+                Blank().height(this.timetableChromeH);
+                Stack({ alignContent: Alignment.TopStart }) {
+                  Canvas(this.timetableCanvas)
+                    .width('100%')
+                    .height('100%')
+                    .backgroundColor(Color.Transparent)
+                    .hitTestBehavior(HitTestMode.None)
+                    .onReady(() => {
+                      this.drawTimetableNow();
+                    })
+                  TimetableCardMaterials({
+                    cards: this.timetableCardSurfaces,
+                    contentHeight: this.timetableCanvasHeight,
+                    painter: this.timetableCardPainter,
+                    deleteEffects: this.courseDeleteEffects,
+                    onCardClick: (key: string) => this.openCourseCard(key)
+                  })
+                }
+                .width('100%')
+                .height(this.timetableCanvasHeight)
+                .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+                // Keep the grid hit target when a native material host does not dispatch its card's click.
+                .onClick((event: ClickEvent) => {
+                  this.openCourseAt(event.x, event.y);
+                })
+                .onDisAppear(() => {
+                  this.stopTimetableMarquee();
+                })
+                Blank().height(this.timetableScrollEndInset())
+                  .onSizeChange((oldSize: SizeOptions, newSize: SizeOptions) => {
+                    if (oldSize.height !== newSize.height) this.drawTimetableNow();
+                  });
               }
               .width('100%')
-              .height(this.timetableCanvasHeight)
-              .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
-              // Keep the grid hit target when a native material host does not dispatch its card's click.
-              .onClick((event: ClickEvent) => {
-                this.openCourseAt(event.x, event.y);
-              })
-              .onDisAppear(() => {
-                this.stopTimetableMarquee();
-              })
-              Blank().height(this.timetableScrollEndInset())
-                .onSizeChange((oldSize: SizeOptions, newSize: SizeOptions) => {
-                  if (oldSize.height !== newSize.height) this.drawTimetableNow();
-                });
             }
             .width('100%')
-          }
-          .width('100%')
-          .height('100%')
-          .scrollable(ScrollDirection.Vertical)
-          .scrollBar(BarState.Off)
-          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
-          .onDidScroll(() => {
-            this.timetableScrollY = this.timetableScroller.currentOffset().yOffset;
-            this.updateEveningCourseHint();
-            if (this.hasTimetableBackground()) {
-              this.timetableFadeOpacity = 0;
-              return;
-            }
-            this.timetableFadeOpacity = HeaderFade.opacity(this.timetableScroller.currentOffset().yOffset);
-          })
+            .height('100%')
+            .scrollable(ScrollDirection.Vertical)
+            .scrollBar(BarState.Off)
+            .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+            .onDidScroll(() => {
+              this.timetableScrollY = this.timetableScroller.currentOffset().yOffset;
+              this.updateEveningCourseHint();
+              if (this.hasTimetableBackground()) {
+                this.timetableFadeOpacity = 0;
+                return;
+              }
+              this.timetableFadeOpacity = HeaderFade.opacity(this.timetableScroller.currentOffset().yOffset);
+            })
 
-          if (!this.hasTimetableBackground()) {
-            HeaderFadeMask({
-              maskOpacity: this.timetableFadeOpacity,
-              rgb: COLOR_SURFACE_RGB,
-              headerHeight: this.timetableChromeH,
-              // Under the header the fade uses page + today tint, so the fixed today
-              // column below stays one even tint instead of a washed-out second band.
-              highlight: this.timetableTodayColumn() >= 0 ? this.timetableBackdrop.todayHeader : 0,
-              highlightLeft: TIMETABLE_GUTTER_WIDTH + this.timetableTodayColumn() * this.timetableTodayColumnWidth(),
-              highlightWidth: this.timetableTodayColumnWidth(),
-              highlightTop: this.timetableChromeH,
-              maskWidth: this.timetableAreaW
-            });
+            if (!this.hasTimetableBackground()) {
+              HeaderFadeMask({
+                maskOpacity: this.timetableFadeOpacity,
+                rgb: COLOR_SURFACE_RGB,
+                headerHeight: this.timetableChromeH,
+                // Under the header the fade uses page + today tint, so the fixed today
+                // column below stays one even tint instead of a washed-out second band.
+                highlight: this.timetableTodayColumn() >= 0 ? this.timetableBackdrop.todayHeader : 0,
+                highlightLeft: TIMETABLE_GUTTER_WIDTH + this.timetableTodayColumn() * this.timetableTodayColumnWidth(),
+                highlightWidth: this.timetableTodayColumnWidth(),
+                highlightTop: this.timetableChromeH,
+                maskWidth: this.timetableAreaW
+              });
+            }
           }
+          .width('100%').height('100%')
+          .clip(this.distantWeekTransition)
+          .translate({ x: this.timetableDragOffset })
+          .opacity(this.weekContentOpacity())
+          .animation({ duration: this.timetableAnimationDuration, curve: Curve.EaseOut })
         }
         .width(this.railContentWidth())
         .height('100%')
         .backgroundColor(Color.Transparent)
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
-        .clip(false)
+        .clip(true)
         .onAreaChange((oldValue: Area, newValue: Area) => {
           const width: number = newValue.width as number;
           const height: number = newValue.height as number;
@@ -3945,9 +4069,6 @@ struct Home {
             this.onTimetableArea(width, height);
           }
         })
-        .translate({ x: this.timetableDragOffset, y: 0 })
-        .opacity(this.timetableOpacity())
-        .animation({ duration: this.timetableAnimationDuration, curve: Curve.EaseOut })
         .priorityGesture(
           PanGesture({ direction: PanDirection.Horizontal, distance: 10 })
             .tag('timetable-week')
