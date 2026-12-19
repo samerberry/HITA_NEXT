@@ -168,6 +168,7 @@ node scripts/static-checks.cjs
 
 使用和验证说明：
 
+- [1.1.2 版本说明](docs/release-1.1.2.md)
 - [0.4.0 版本说明](docs/release-0.4.0.md)
 - [0.3.0 版本说明](docs/release-0.3.0.md)
 - [0.2.1 版本说明](docs/release-0.2.1.md)
