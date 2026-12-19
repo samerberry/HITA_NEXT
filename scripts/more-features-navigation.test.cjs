@@ -578,11 +578,15 @@ test('the complete blog list stops pagination while notifications still load sub
   assert.deepEqual(page.items.map(item => item.url), ['10/0', '10/1']);
 });
 
-test('card access needs an active non-demo Shenzhen web session', () => {
+test('card access requires an active supported campus and excludes demo sessions', () => {
   const { CampusPortal } = campusPortals();
   const active = { campus: 'SHENZHEN', hasShenzhenWebSession: () => true };
   assert.equal(CampusPortal.canUseCampusCard(active), true);
-  for (const session of [undefined, { ...active, campus: 'BENBU' }, { ...active, campus: 'WEIHAI' },
+  const main = { campus: 'BENBU', stuId: 'test-id', isLogin: () => true };
+  assert.equal(CampusPortal.canUseCampusCard(main), true);
+  assert.equal(CampusPortal.canUseCampusCard({ ...main, stuId: '' }), true);
+  for (const session of [undefined, { ...main, isLogin: () => false },
+    { ...main, demoMode: true }, { ...main, loginExpired: true }, { ...active, campus: 'WEIHAI' },
     { ...active, demoMode: true }, { ...active, loginExpired: true }, { ...active, hasShenzhenWebSession: () => false }]) {
     assert.equal(CampusPortal.canUseCampusCard(session), false);
   }

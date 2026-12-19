@@ -4301,9 +4301,8 @@ struct Home {
           Column() {
             HitaListRow({ symbol: $r('sys.symbol.creditcard'), title: '校园卡',
               disabled: !CampusPortal.canUseCampusCard(this.sessionInfo),
-              subtitle: this.sessionInfo?.campus === EasCampus.BENBU ? '本部暂不支持' :
-                (this.sessionInfo?.campus === EasCampus.WEIHAI ? '威海校区暂不支持' :
-                (CampusPortal.canUseCampusCard(this.sessionInfo) ? '查询余额与卡片状态' : '请先登录深圳校区教务')),
+              subtitle: this.sessionInfo?.campus === EasCampus.WEIHAI ? '威海校区暂不支持' :
+                (CampusPortal.canUseCampusCard(this.sessionInfo) ? '查询余额与消费统计' : '请先登录本部或深圳校区教务'),
               onTap: () => {
                 this.getUIContext().getRouter().pushUrl({ url: 'pages/CampusCardPage' });
               } });

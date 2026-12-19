@@ -116,8 +116,9 @@ export class CampusPortal {
   static readonly weihaiLibrary: CampusPortal = new CampusPortal('威海校区图书馆', 'https://lib.hitwh.edu.cn/', $r('sys.symbol.book'));
 
   static canUseCampusCard(session: EasSession | undefined): boolean {
-    return !!session && !session.demoMode && !session.loginExpired &&
-      session.campus === EasCampus.SHENZHEN && session.hasShenzhenWebSession();
+    if (!session || session.demoMode || session.loginExpired) return false;
+    if (session.campus === EasCampus.BENBU) return session.isLogin();
+    return session.campus === EasCampus.SHENZHEN && session.hasShenzhenWebSession();
   }
 
   static library(session: EasSession | undefined): CampusPortal {
