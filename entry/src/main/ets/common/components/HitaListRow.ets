@@ -21,6 +21,7 @@ export struct HitaListRow {
   @Prop value: string = '';
   @Prop divider: boolean = false;
   @Prop expanded: boolean = false;
+  @Prop disabled: boolean = false;
   accessory: HitaRowAccessory = HitaRowAccessory.CHEVRON;
   onTap: () => void = () => {};
 
@@ -76,6 +77,7 @@ export struct HitaListRow {
             .margin({ left: HitaDesign.spaceXs, right: HitaDesign.space2xs });
         }
         SymbolGlyph($r('sys.symbol.chevron_right'))
+          .visibility(this.disabled ? Visibility.None : Visibility.Visible)
           .fontSize(HitaDesign.iconXs)
           .fontColor([HitaColors.onSurfaceVariant])
           .width(HitaDesign.iconSm)
@@ -91,8 +93,9 @@ export struct HitaListRow {
       .alignItems(VerticalAlign.Center)
       .accessibilityDescription(this.accessory === HitaRowAccessory.DISCLOSURE ?
         (this.expanded ? '已展开' : '已收起') : '')
+      .enabled(!this.disabled)
       .onClick(() => {
-        this.onTap();
+        if (!this.disabled) this.onTap();
       });
     }
     .width('100%');

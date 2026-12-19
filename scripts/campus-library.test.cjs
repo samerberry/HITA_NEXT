@@ -30,3 +30,40 @@ test('search follows the campus form without allowing extra query parameters',()
     assert.equal(url.searchParams.has('a'),false);
   }
 });
+
+test('debug library menu replaces the current page in all six directions and respects cancellation', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/feature/portal/LibraryCampusSwitch.ets'), 'utf8');
+  const body = source.slice(source.indexOf('  private title('), source.indexOf('  build()'));
+  const js = ts.transpileModule('class Switch {\n' + body + '\n}', {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 }
+  }).outputText;
+  const campus = { BENBU: 'BENBU', WEIHAI: 'WEIHAI', SHENZHEN: 'SHENZHEN' };
+  const labels = { BENBU: '本部图书馆', WEIHAI: '威海校区图书馆', SHENZHEN: '深圳大学城图书馆' };
+  const create = debug => new Function('DEBUG', 'EasCampus', '$r', js + ';return new Switch()')(debug, campus, x => x);
+  for (const current of Object.values(campus)) {
+    const destinations = Object.values(campus).filter(value => value !== current);
+    for (const index of [0, 1, -1]) {
+      const item = create(true);
+      item.campus = current;
+      const routes = [];
+      let buttons;
+      item.getUIContext = () => ({
+        getPromptAction: () => ({ showActionMenu: async menu => {
+          buttons = menu.buttons.map(button => button.text);
+          if (index < 0) throw Error('cancel');
+          return { index };
+        } }),
+        getRouter: () => ({ replaceUrl: route => routes.push(route) })
+      });
+      await item.choose();
+      assert.deepEqual(buttons, destinations.map(value => labels[value]));
+      const dest = destinations[index];
+      assert.deepEqual(routes, index < 0 ? [] : [dest === campus.SHENZHEN ?
+        {url: 'pages/ShenzhenLibraryPage'} : {url: 'pages/CampusLibraryPage', params: {campus: dest}}]);
+    }
+  }
+  await create(false).choose();
+  const disabled = create(true);
+  disabled.disabled = true;
+  await disabled.choose();
+});

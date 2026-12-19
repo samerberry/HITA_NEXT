@@ -1,3 +1,5 @@
+import { LibraryBanner, LibraryShortcut } from '../feature/portal/LibraryVisuals';
+import { LibraryCampusSwitch } from '../feature/portal/LibraryCampusSwitch';
 import { DEBUG } from 'BuildProfile';
 import { HeaderBackButton } from '../common/components/HeaderBackButton';
 import { HeaderActionButton } from '../common/components/HeaderActionButton';
@@ -205,7 +207,7 @@ struct ShenzhenLibraryPage {
   @Builder
   services() {
     Column() {
-      Row({ space: HitaDesign.spaceXs }) {
+      GridRow({ columns: 3, gutter: HitaDesign.spaceXs }) {
         this.discoveryTile('电子期刊', $r('sys.symbol.doc_text'),
           'https://utsz.resourcemap.com.cn/resourceList?datatype=%7B%22id%22%3A1%2C%22paramsKey%22%3A%22datatype%22%2C%22tipName%22%3A%22%22%7D&locale=zh_CN', '电子期刊')
         this.discoveryTile('数据库', $r('sys.symbol.square_grid_2x2'),
@@ -226,24 +228,9 @@ struct ShenzhenLibraryPage {
 
   @Builder
   discoveryTile(label: string, symbol: Resource, url: string, title: string) {
-    Column({ space: HitaDesign.spaceXs }) {
-      Stack() {
-        SymbolGlyph(symbol).fontSize(HitaDesign.iconMd).fontColor([$r('app.color.library_accent')]);
-      }
-      .width(HitaDesign.listIconSize)
-      .height(HitaDesign.listIconSize)
-      .borderRadius(HitaDesign.radiusMd)
-      .backgroundColor($r('app.color.library_accent_soft'))
-      .alignContent(Alignment.Center);
-      Text(label).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurface)
-        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+    GridCol({ span: 1 }) {
+      LibraryShortcut({ label: label, icon: symbol, onTap: () => this.open(title, url) })
     }
-    .layoutWeight(1)
-    .height(HitaDesign.libraryTileHeight)
-    .justifyContent(FlexAlign.Center)
-    .backgroundColor($r('app.color.hita_surface'))
-    .borderRadius(HitaDesign.cardRadius)
-    .onClick(() => this.open(title, url));
   }
 
   @Builder
@@ -253,57 +240,8 @@ struct ShenzhenLibraryPage {
 
   @Builder
   librarySectionHero(title: string, subtitle: string, detail: string, showLink: boolean = false) {
-    Stack({ alignContent: Alignment.BottomStart }) {
-      Image($r('app.media.library_banner'))
-        .width('100%')
-        .height(HitaDesign.libraryHeroHeight)
-        .objectFit(ImageFit.Cover);
-      Column({ space: HitaDesign.space2xs }) {
-        Text(title)
-          .fontSize(HitaDesign.section).fontWeight(FontWeight.Bold).fontColor(Color.White)
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
-        Text(subtitle)
-          .fontSize(HitaDesign.label).fontWeight(FontWeight.Medium).fontColor(Color.White)
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
-        Row({ space: HitaDesign.space2xs }) {
-          Text(detail)
-            .fontSize(HitaDesign.caption).fontColor(Color.White);
-          if (showLink) {
-            SymbolGlyph($r('sys.symbol.arrow_up_right'))
-              .fontSize(HitaDesign.iconXs).fontColor([Color.White]);
-          }
-        }
-        .alignItems(VerticalAlign.Center)
-        .onClick(() => {
-          if (showLink) this.open('深圳大学城图书馆', LIBRARY_SITE);
-        });
-      }
-      .width('100%')
-      .padding(HitaDesign.inset)
-      .linearGradient({
-        angle: 90,
-        colors: [[Color.Transparent, 0.0], [$r('app.color.library_hero_scrim'), 1.0]]
-      });
-    }
-    .width('100%')
-    .height(HitaDesign.libraryHeroHeight)
-    .borderRadius(HitaDesign.cardRadius)
-    .clip(true);
-  }
-
-  @Builder
-  previewLinks() {
-    Column({ space: HitaDesign.spaceXs }) {
-      Text('其他校区图书馆 · 调试预览').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
-      Row({ space: HitaDesign.spaceXs }) {
-        HitaButton({ label: '本部', variant: HitaButtonVariant.NEUTRAL, onTap: () => {
-          this.getUIContext().getRouter().pushUrl({ url: 'pages/CampusLibraryPage', params: { campus: EasCampus.BENBU } });
-        } }).layoutWeight(1)
-        HitaButton({ label: '威海', variant: HitaButtonVariant.NEUTRAL, onTap: () => {
-          this.getUIContext().getRouter().pushUrl({ url: 'pages/CampusLibraryPage', params: { campus: EasCampus.WEIHAI } });
-        } }).layoutWeight(1)
-      }.width('100%')
-    }.alignItems(HorizontalAlign.Start).width('100%')
+    LibraryBanner({ photo: $r('app.media.library_banner'), title: title, subtitle: subtitle, detail: detail, showLink: showLink,
+      onTap: () => this.open('深圳大学城图书馆', LIBRARY_SITE) })
   }
 
   @Builder
@@ -406,7 +344,6 @@ struct ShenzhenLibraryPage {
             if (this.tab === 0) {
               this.libraryHero()
               this.services()
-              this.previewLinks()
             } else {
               if (this.tab === 1) {
                 this.librarySectionHero('静音仓预约', 'QUIET STUDY PODS', '选择日期，查看可用空间')
@@ -458,7 +395,8 @@ struct ShenzhenLibraryPage {
         Row({ space: HitaDesign.spaceSm }) {
           HeaderBackButton({ onBack: () => this.getUIContext().getRouter().back() })
           Text('深圳大学城图书馆').fontSize(HitaDesign.section).fontWeight(FontWeight.Bold)
-            .fontColor(HitaColors.onSurface).layoutWeight(1)
+            .fontColor(HitaColors.onSurface).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          LibraryCampusSwitch({ campus: EasCampus.SHENZHEN, disabled: this.sending })
           HeaderActionButton({ label: '刷新', onTap: () => {
             if (DEBUG && !this.sending && !this.busy) { void this.refreshStats(); void this.reload(); }
           } })

@@ -4143,7 +4143,10 @@ struct Home {
             this.moreSectionTitle('校园生活');
             Column() {
               HitaListRow({ symbol: $r('sys.symbol.creditcard'), title: '校园卡',
-                subtitle: '深圳校区 · 查询余额与卡片状态', onTap: () => {
+                disabled: this.sessionInfo?.campus === EasCampus.BENBU || this.sessionInfo?.campus === EasCampus.WEIHAI,
+                subtitle: this.sessionInfo?.campus === EasCampus.BENBU ? '本部暂不支持' :
+                  (this.sessionInfo?.campus === EasCampus.WEIHAI ? '威海校区暂不支持' : '查询余额与卡片状态'),
+                onTap: () => {
                   this.getUIContext().getRouter().pushUrl({ url: 'pages/CampusCardPage' });
                 } });
               HitaListRow({ symbol: $r('sys.symbol.book'), title: '图书馆',
