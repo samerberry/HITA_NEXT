@@ -403,20 +403,48 @@ test('campus links display URLs and support mutually exclusive tap and long-pres
   assert.deepEqual(ui.clipboard, []);
 });
 
-test('library routes active campuses separately and defaults to Shenzhen', async () => {
+test('card access requires an active supported campus and excludes demo sessions', () => {
+  const { CampusPortal } = campusPortals();
+  const active = { campus: 'SHENZHEN', hasShenzhenWebSession: () => true };
+  assert.equal(CampusPortal.canUseCampusCard(active), true);
+  const main = { campus: 'BENBU', stuId: 'test-id', isLogin: () => true };
+  assert.equal(CampusPortal.canUseCampusCard(main), true);
+  assert.equal(CampusPortal.canUseCampusCard({ ...main, stuId: '' }), true);
+  for (const session of [undefined, { ...main, isLogin: () => false },
+    { ...main, demoMode: true }, { ...main, loginExpired: true }, { ...active, campus: 'WEIHAI' },
+    { ...active, demoMode: true }, { ...active, loginExpired: true }, { ...active, hasShenzhenWebSession: () => false }]) {
+    assert.equal(CampusPortal.canUseCampusCard(session), false);
+  }
+});
+
+test('library routes active campuses separately and defaults to Shenzhen', () => {
   const { CampusPortal } = campusPortals();
   const wh = { campus: 'WEIHAI' };
+  const bb = { campus: 'BENBU' };
   assert.equal(CampusPortal.library(wh), CampusPortal.weihaiLibrary);
-  assert.equal(CampusPortal.library({ campus: 'BENBU' }), CampusPortal.benbuLibrary);
-  for (const session of [undefined, { campus: 'BENBU', loginExpired: true }, { campus: 'SHENZHEN' },
+  assert.equal(CampusPortal.library(bb), CampusPortal.benbuLibrary);
+  for (const session of [undefined, { ...bb, loginExpired: true }, { ...bb, demoMode: true }, { campus: 'SHENZHEN' },
     { ...wh, loginExpired: true }, { ...wh, demoMode: true }]) {
     assert.equal(CampusPortal.library(session).url, 'https://www.utszlib.edu.cn/');
   }
-  const groups = CampusPortal.weihaiLibraryGroups();
-  assert.deepEqual(groups[0].portals.map(p => new URL(p.url).host),
-    ['libopac.hitwh.edu.cn:8080', 'libopac.hitwh.edu.cn:8080', '172.26.50.21', 'libspace.hitwh.edu.cn']);
-  assert.ok(groups[1].portals.every(p => p.url.startsWith('https://lib.hitwh.edu.cn/')));
   assert.equal(CampusPortal.benbuLibraryGroups()[0].portals[2].url, 'http://ic.lib.hit.edu.cn/');
+  const home = read('pages/Home.ets');
+  const life = home.slice(home.indexOf("this.moreSectionTitle('校园生活')"), home.indexOf("this.moreSectionTitle('设置')"));
+  const routes = JSON.parse(fs.readFileSync(path.join(root, '../resources/base/profile/main_pages.json'))).src;
+  assert.doesNotMatch(life, /DEBUG/);
+  for (const page of ['pages/CampusLibraryPage', 'pages/ShenzhenLibraryPage']) {
+    assert.ok(life.includes(`url: '${page}'`) && routes.includes(page));
+  }
+});
+
+test('the existing Weihai library directory remains usable via its previous route', async () => {
+  const { Page } = pageClass('PortalsPage', { params: { mode: 'weihaiLibrary' } });
+  const page = new Page();
+  page.aboutToAppear();
+  assert.equal(page.loading, false);
+  assert.deepEqual(page.groups[0].portals.map(p => new URL(p.url).host),
+    ['libopac.hitwh.edu.cn:8080', 'libopac.hitwh.edu.cn:8080', '172.26.50.21', 'libspace.hitwh.edu.cn']);
+  assert.ok(page.groups[1].portals.every(p => p.url.startsWith('https://lib.hitwh.edu.cn/')));
 });
 
 test('campus links follow the preferred local session even when expired, and clear after logout', async () => {

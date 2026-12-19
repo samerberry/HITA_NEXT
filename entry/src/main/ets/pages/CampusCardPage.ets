@@ -1,14 +1,32 @@
 import { DEBUG } from 'BuildProfile';
-import { webview } from '@kit.ArkWeb';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { common } from '@kit.AbilityKit';
+import { EasWebLoginController } from '../feature/eas/webLogin/EasWebLoginController';
+import { BenbuSpending, spendingScript, parseSpending, spendingError } from '../feature/portal/BenbuSpending';
+import { EasCampus } from '../feature/eas/EasSession';
+import { BENBU_PORTAL_HOME, BENBU_CARD_SCRIPT, BENBU_CARD_URL,
+  isBenbuHome, isBenbuCardPage, normalizeBalanceReply, parseBenbuCard } from '../feature/portal/BenbuCard';
+import { CampusPortal } from '../feature/portal/CampusPortal';
+import { webview, WebNetErrorList } from '@kit.ArkWeb';
 import { HeaderBackButton } from '../common/components/HeaderBackButton';
 import { HeaderActionButton } from '../common/components/HeaderActionButton';
-import { HitaButton } from '../common/components/HitaButton';
+import { HeaderFadeMask } from '../common/components/HeaderFadeMask';
+import { HitaButton, HitaButtonVariant } from '../common/components/HitaButton';
+import { HitaTag } from '../common/components/HitaTag';
 import { ImmersiveHeader } from '../common/components/ImmersiveHeader';
+import { CompatibleLightModifier } from '../common/theme/CompatibleLightModifier';
+import { HeaderFade } from '../common/theme/HeaderFade';
 import { HitaDesign } from '../common/theme/HitaDesign';
 import { HitaColors } from '../common/theme/HitaColors';
 import { NAV_BAR_INSET_FALLBACK, STATUS_BAR_INSET_FALLBACK } from '../common/theme/StatusBarInset';
 import { EasSessionStore, EAS_SESSION_REVISION_KEY } from '../feature/eas/EasSessionStore';
-import { CARD_LOGIN, CampusCardClient, CardBalance, portalCallback } from '../feature/portal/CampusCard';
+import { CARD_LOGIN, CampusCardClient, CardBalance, ShenzhenBills, ShenzhenSpending, portalCallback, shanghaiTime,
+  todayBillsPending } from '../feature/portal/CampusCard';
+import { CardTransaction, HistoryRange, HistoryView, LedgerCheckpoint, ShenzhenLedger } from '../feature/portal/ShenzhenLedger';
+import { ShenzhenLedgerStore } from '../feature/portal/ShenzhenLedgerStore';
+import { ShenzhenCardHistory } from '../feature/portal/ShenzhenCardHistory';
+
+const CARD_TEXT_INSET: Padding = { left: HitaDesign.spaceLg, right: HitaDesign.spaceLg };
 
 @Entry
 @Component
@@ -16,13 +34,51 @@ struct CampusCardPage {
   @StorageProp('hita_status_bar_vp') topInset: number = STATUS_BAR_INSET_FALLBACK;
   @StorageProp('hita_nav_bar_vp') bottomInset: number = NAV_BAR_INSET_FALLBACK;
   @StorageProp(EAS_SESSION_REVISION_KEY) @Watch('reset') revision: number = 0;
+  private pageScroller: Scroller = new Scroller();
+  @State fadeOpacity: number = 0;
   @State phase: string = 'loading';
   @State card: CardBalance | undefined = undefined;
   @State errorText: string = '';
   @State privateLogin: boolean = false;
+  @State benbu: boolean = false;
+  @State balanceHint: string = '';
+  @State offerDetail: boolean = false;
+  private manualBalance: boolean = false;
+  private openedDetail: boolean = false;
+  @State shenzhenSpending: ShenzhenSpending | undefined = undefined;
+  @State deadline: number = -1;
+  @State portalVisible: boolean = false;
+  @State loginAttempt: number = 0;
+  @State loginPending: boolean = false;
+  private loginTimer: number = -1;
+  private loginUrl: string = '';
+  private ledger: ShenzhenLedger | undefined = undefined;
+  private ledgerStore: ShenzhenLedgerStore | undefined = undefined;
+  @State history: HistoryView | undefined = undefined;
+  @State localBalance: string = '';
+  @State historyError: string = '';
+  @State memoryOnly: boolean = false;
+  @State trendDays: number[] = [];
+  @State trendBusy: boolean = false;
+  @State trendMessage: string = '';
+  @State balanceBusy: boolean = false;
+  @State todayPending: boolean = false;
+  @State latestBillDay: string = '';
+  @State selectedDay: number = 6;
+  private trendTime: number = 0;
+  private trendRevision: number = 0;
+  private readTimer: number = -1;
+  private pageRevision: number = 0;
+  @State spending: BenbuSpending | undefined = undefined;
+  @State spendingMessage: string = '';
+  @State spendingBusy: boolean = false;
+  private spendingRevision: number = 0;
+  private spendingTimer: number = -1;
+  private spendingDeadline: number = -1;
   private controller = new webview.WebviewController();
   private client = new CampusCardClient();
   private studentId: string = '';
+  private sessionGeneration: number = 0;
   private generation: number = 0;
 
   aboutToAppear(): void {
@@ -30,121 +86,781 @@ struct CampusCardPage {
   }
 
   aboutToDisappear(): void {
+    this.stopLoginWait();
+    this.clearSpending();
+    this.stopCardRead();
     this.generation++;
     this.client = new CampusCardClient();
     this.card = undefined;
   }
 
   private async reset(): Promise<void> {
+    this.stopLoginWait();
+    this.clearSpending();
+    this.fadeOpacity = 0;
+    this.ledger = undefined;
+    this.ledgerStore = undefined;
+    this.history = undefined;
+    this.localBalance = '';
+    this.historyError = '';
+    this.memoryOnly = false;
+    this.errorText = '';
+    this.balanceBusy = false;
+    this.stopCardRead();
     const attempt = ++this.generation;
     this.phase = 'loading';
     this.card = undefined;
     this.client = new CampusCardClient();
-    if (!DEBUG) {
+    const session = await EasSessionStore.getInstance().loadPreferred();
+    if (attempt !== this.generation) return;
+    if (!session || !CampusPortal.canUseCampusCard(session)) {
+      this.studentId = '';
       this.phase = 'blocked';
       return;
     }
-    const session = await EasSessionStore.getInstance().loadPreferred();
-    if (attempt !== this.generation) return;
-    this.studentId = session && !session.demoMode && !session.loginExpired && session.hasShenzhenWebSession()
-      ? session.stuId : '';
+
+    this.openedDetail = false;
+    this.benbu = session.campus === EasCampus.BENBU;
+    this.portalVisible = false;
+    EasWebLoginController.configureWebCookies();
+    this.studentId = session.stuId.trim();
+    this.sessionGeneration = session.sessionGeneration;
+    if (!this.benbu && this.studentId && this.sessionGeneration > 0) {
+      const ledger = new ShenzhenLedger();
+      const store = new ShenzhenLedgerStore(this.studentId, this.sessionGeneration);
+      try {
+        await store.open(this.getUIContext().getHostContext() as common.Context, ledger);
+        if (attempt !== this.generation) return;
+        this.ledgerStore = store;
+      } catch (_) {
+        if (attempt !== this.generation) return;
+        this.memoryOnly = true;
+      }
+      this.ledger = ledger;
+      if (ledger.state && !this.privateLogin) {
+        this.card = ledger.state.card;
+        this.localBalance = shanghaiTime(ledger.state.balanceAt).slice(0, 16);
+        this.showLedger();
+      }
+    }
+    // Use the same Web profile as teaching sign-in. Keep an isolated retry for switching accounts.
     this.controller = new webview.WebviewController();
     this.phase = 'login';
+    if (!this.benbu) {
+      this.loginAttempt = attempt;
+      this.waitForLogin(attempt, CARD_LOGIN);
+    }
   }
 
-  private handleNavigation(target: string): boolean {
-    const ticket = portalCallback(target);
-    if (!ticket) return false;
-    if (this.phase === 'login') void this.refresh(ticket);
-    return true;
+  private stopCardRead(): void {
+    this.pageRevision++;
+    if (this.deadline !== -1) clearTimeout(this.deadline);
+    this.deadline = -1;
+    this.balanceHint = '';
+    this.offerDetail = false;
+    if (this.readTimer !== -1) clearTimeout(this.readTimer);
+    this.readTimer = -1;
   }
 
-  private async refresh(ticket: string = ''): Promise<void> {
-    const attempt = ++this.generation;
-    const client = this.client;
-    this.phase = 'loading';
+  private openBenbuDetail(): void {
+    this.stopCardRead();
     try {
-      if (ticket) await client.login(ticket);
-      if (attempt !== this.generation) return;
-      const result = await client.balance(this.studentId);
-      if (attempt !== this.generation) return;
-      this.card = result;
-      this.phase = 'ready';
-    } catch (error) {
-      if (attempt !== this.generation) return;
-      this.errorText = (error as Error).message;
+      this.openedDetail = true;
+      this.controller.loadUrl(BENBU_CARD_URL);
+    } catch (_) {
+      this.errorText = '无法打开校园卡详情，请重新登录门户';
       this.phase = 'failed';
     }
   }
 
+  private startBalanceRead(delay: number, manual: boolean = false): void {
+    this.stopCardRead();
+    this.manualBalance = manual;
+
+    const revision = this.pageRevision;
+    this.readTimer = setTimeout(() => {
+      void this.readBenbuCard(revision, 40);
+    }, delay);
+  }
+
+  private showBalanceError(message: string): void {
+    this.stopCardRead();
+    this.offerDetail = true;
+    if (this.manualBalance) this.balanceHint = message;
+  }
+
+  private async readBenbuCard(revision: number, remaining: number): Promise<void> {
+    if (revision !== this.pageRevision || !this.benbu || this.phase !== 'login') return;
+    let raw: string = '';
+    try {
+      const url = this.controller.getUrl();
+      if (isBenbuHome(url)) {
+        if (!this.openedDetail || this.manualBalance) this.openBenbuDetail();
+        else this.showBalanceError('门户未能进入校园卡详情，请重试');
+        return;
+      }
+      if (!isBenbuCardPage(url)) {
+        if (!/^https:\/\/i\.hit\.edu\.cn(?::443)?\//.test(url)) return;
+      } else {
+        if (this.deadline === -1) {
+          if (this.manualBalance) this.balanceHint = '正在查询校园卡余额…';
+          this.deadline = setTimeout(() => {
+            if (revision === this.pageRevision) this.showBalanceError('余额查询超时，请重试');
+          }, 12000);
+        }
+        raw = normalizeBalanceReply(await this.controller.runJavaScript(BENBU_CARD_SCRIPT));
+        if (revision !== this.pageRevision) return;
+        if (!isBenbuCardPage(this.controller.getUrl())) raw = '';
+      }
+    } catch (_) {
+      raw = '';
+    }
+    if (revision !== this.pageRevision) return;
+    try {
+      const result = parseBenbuCard(raw, this.studentId);
+      if (result) {
+        this.stopCardRead();
+        this.card = result;
+        this.phase = 'ready';
+        this.loadSpending();
+        return;
+      }
+    } catch (error) {
+      this.stopCardRead();
+      this.errorText = (error as Error).message;
+      this.phase = 'failed';
+      return;
+    }
+    if (remaining === 0) {
+      this.showBalanceError('暂未读到余额，请重试或查看校园卡详情');
+      return;
+    }
+    this.readTimer = setTimeout(() => {
+      void this.readBenbuCard(revision, remaining - 1);
+    }, 300);
+  }
+
+  private stopSpending(): void {
+    this.spendingRevision++;
+    clearTimeout(this.spendingTimer);
+    clearTimeout(this.spendingDeadline);
+    this.spendingBusy = false;
+  }
+
+  private clearSpending(): void {
+    this.trendRevision++;
+    this.trendBusy = false;
+    this.trendDays = [];
+    this.trendMessage = '';
+    this.todayPending = false;
+    this.latestBillDay = '';
+    this.stopSpending();
+    this.spending = undefined;
+    this.shenzhenSpending = undefined;
+    this.spendingMessage = '';
+  }
+
+  private loadSpending(entering: boolean = false): void {
+    const now = Date.now();
+    if (!this.benbu && this.ledger && this.card && this.client.canKeepHistory) {
+      const state = this.ledger.state;
+      this.historyError = '';
+      this.spendingMessage = '';
+      if (entering && state?.complete && !state.until && state.card.processedAt &&
+        state.card.processedAt === this.card.processedAt && now >= state.updatedAt && now - state.updatedAt < 60000 &&
+        shanghaiTime(now).slice(0, 10) === shanghaiTime(state.updatedAt).slice(0, 10)) {
+        this.showLedger();
+        return;
+      }
+      this.ledger.begin(this.card, now);
+      this.spendingBusy = true;
+      void this.syncLedger(this.ledger, ++this.spendingRevision);
+      return;
+    }
+    // Without an account match only show live aggregates, never persist a ledger.
+    this.history = undefined;
+    const cached = !this.benbu && this.card ? this.client.cachedBills(now) : undefined;
+    const keepSelection = cached && this.trendDays.length === 7;
+    this.clearSpending();
+    this.trendTime = now;
+    if (!keepSelection) this.selectedDay = 6;
+    this.spendingBusy = true;
+    const revision = this.spendingRevision;
+    if (!this.benbu) {
+      if (cached) this.showBills(cached);
+      if (entering && cached && this.client.cachedBills(now, true)) {
+        this.stopSpending();
+        return;
+      }
+      if (cached) this.spendingMessage = '上次查询 ' + this.client.cachedTime(now) + '，正在更新';
+      void this.loadTrend();
+      return;
+    }
+    this.spendingDeadline = setTimeout(() => {
+      if (revision === this.spendingRevision) {
+        this.spendingMessage = '等待门户返回统计结果超时';
+        this.stopSpending();
+      }
+    }, 30000);
+    void this.pollSpending(revision);
+  }
+
+  private showLedger(selection: HistoryView = this.history ?? new HistoryView()): void {
+    if (!this.ledger) return;
+    this.trendTime = Date.now();
+    this.history = this.ledger.query(selection, this.trendTime);
+    const bills = this.ledger.bills(this.trendTime);
+    if (bills) this.showBills(bills);
+  }
+
+  private changeHistory(range: HistoryRange, year: number, month: number, page: number): void {
+    const selected = new HistoryView();
+    selected.range = range;
+    selected.year = year;
+    selected.month = month;
+    selected.page = page;
+    this.showLedger(selected);
+  }
+
+  private async syncLedger(ledger: ShenzhenLedger, revision: number): Promise<void> {
+    const active = (): boolean => revision === this.spendingRevision && ledger === this.ledger;
+    try {
+      await ledger.sync(this.client, active, async (state: LedgerCheckpoint, rows: CardTransaction[], restart: boolean) => {
+        if (!active()) return;
+        this.showLedger();
+        if (!this.ledgerStore) return;
+        try {
+          await this.ledgerStore.save(state, rows, restart);
+        } catch (_) {
+          if (!active()) return;
+          this.ledgerStore = undefined;
+          this.memoryOnly = true;
+        }
+      });
+    } catch (error) {
+      if (!active()) return;
+      this.historyError = (error as Error).message || '交易明细同步失败';
+    } finally {
+      if (active()) this.stopSpending();
+    }
+  }
+
+  private showBills(bills: ShenzhenBills): void {
+    this.trendDays = bills.daily;
+    this.shenzhenSpending = bills.summary;
+    this.latestBillDay = bills.latestDay;
+    this.todayPending = todayBillsPending(this.card?.processedAt ?? '', bills.latestDay, this.trendTime);
+  }
+
+  private async loadTrend(): Promise<void> {
+    const revision = ++this.trendRevision;
+    this.trendBusy = true;
+    try {
+      const bills = await this.client.trend(this.trendTime, () => revision === this.trendRevision);
+      if (revision !== this.trendRevision) return;
+      this.showBills(bills);
+      this.spendingMessage = '';
+      this.stopSpending();
+    } catch (error) {
+      if (revision !== this.trendRevision) return;
+      if (this.trendDays.length === 7) {
+        this.spendingMessage = '刷新失败，显示上次结果';
+        this.stopSpending();
+        return;
+      }
+      this.trendMessage = (error as Error).message || '消费明细暂不可用';
+      // getCountYkt can return placeholder zeros even when purchases exist.
+      void this.loadShenzhenSpending(this.spendingRevision);
+    } finally {
+      if (revision === this.trendRevision) this.trendBusy = false;
+    }
+  }
+
+  private async loadShenzhenSpending(revision: number): Promise<void> {
+    try {
+      const result = await this.client.spending();
+      if (revision !== this.spendingRevision) return;
+      if ([result.yesterday, result.week, result.month].some((value: string) => Number(value) > 0)) {
+        this.shenzhenSpending = result;
+      } else {
+        this.spendingMessage = '门户汇总为零，暂时无法核对消费明细';
+      }
+    } catch (error) {
+      if (revision !== this.spendingRevision) return;
+      this.spendingMessage = (error as Error).message || '消费汇总加载失败';
+    }
+    this.stopSpending();
+  }
+
+  private async pollSpending(revision: number): Promise<void> {
+    if (revision !== this.spendingRevision) return;
+    try {
+      const raw = normalizeBalanceReply(await this.controller.runJavaScript(spendingScript(revision)));
+      if (revision !== this.spendingRevision) return;
+      if (!raw) {
+        this.spendingTimer = setTimeout(() => { void this.pollSpending(revision); }, 350);
+        return;
+      }
+      this.spending = parseSpending(raw);
+      if (this.spending) this.trendDays = this.spending.daily;
+      else this.spendingMessage = spendingError(raw);
+    } catch (_) {
+      if (revision !== this.spendingRevision) return;
+      this.spendingMessage = '门户页面未就绪，请刷新校园卡';
+    }
+    this.stopSpending();
+  }
+
+  private reportPage(stage: string, url: string): void {
+    if (!DEBUG || !this.benbu) return;
+    const kind = isBenbuHome(url) ? 'home' : isBenbuCardPage(url) ? 'card' :
+      /^https:\/\/ids\.hit\.edu\.cn\//i.test(url) ? 'auth' : 'other';
+    hilog.info(0, 'HitaCard', '%{public}s %{public}s', stage, kind);
+  }
+
+  private stopLoginWait(): void {
+    if (this.loginTimer !== -1) clearTimeout(this.loginTimer);
+    this.loginTimer = -1;
+    this.loginPending = false;
+    this.loginUrl = '';
+  }
+
+  private isLoggingIn(attempt: number): boolean {
+    return this.phase === 'login' && !this.benbu && attempt === this.generation;
+  }
+
+  private waitForLogin(attempt: number, url: string): void {
+    if (!this.isLoggingIn(attempt)) return;
+    this.loginUrl = url;
+    // Redirects share one deadline. Once content is painted, allow unlimited time for user input.
+    if (this.loginPending) return;
+    this.loginPending = true;
+    this.loginTimer = setTimeout(() => {
+      if (this.loginPending) this.failLogin(attempt, '门户加载超时，请重试');
+    }, 15000);
+  }
+
+  private failLogin(attempt: number, message: string): void {
+    if (!this.isLoggingIn(attempt)) return;
+    this.stopLoginWait();
+    this.errorText = message;
+    this.phase = this.card && this.history ? 'ready' : 'failed';
+  }
+
+  private loginError(attempt: number, url: string, code: number): void {
+    if (!this.isLoggingIn(attempt) || code === WebNetErrorList.ERR_ABORTED) return;
+    if (this.loginUrl && this.loginUrl !== url) return;
+    this.failLogin(attempt, '门户页面加载失败，请检查网络后重试');
+  }
+
+  private handleNavigation(attempt: number, target: string): boolean {
+    if (!this.isLoggingIn(attempt)) return false;
+    const ticket = portalCallback(target);
+    if (!ticket) return false;
+    this.stopLoginWait();
+    void this.refresh(ticket);
+    return true;
+  }
+
+  private async refresh(ticket: string = ''): Promise<void> {
+    if (this.balanceBusy || this.trendBusy || this.spendingBusy) return;
+    const attempt = ++this.generation;
+    const client = this.client;
+    this.balanceBusy = true;
+    this.phase = this.card ? 'ready' : 'loading';
+    try {
+      if (ticket) await client.login(ticket);
+      if (attempt !== this.generation) return;
+      const result = await client.balance(this.studentId, this.sessionGeneration);
+      if (attempt !== this.generation) return;
+      this.card = result;
+      this.localBalance = '';
+      this.errorText = '';
+      this.phase = 'ready';
+      this.loadSpending(!!ticket);
+    } catch (error) {
+      if (attempt !== this.generation) return;
+      this.errorText = (error as Error).message;
+      if (this.card && this.history && !this.errorText.includes('账号不一致')) {
+        this.phase = 'ready';
+        this.localBalance = shanghaiTime(this.ledger?.state?.balanceAt ?? Date.now()).slice(0, 16);
+      } else {
+        this.phase = 'failed';
+      }
+    } finally {
+      if (attempt === this.generation) this.balanceBusy = false;
+    }
+  }
+
+  @Builder
+  shenzhenPortal(attempt: number) {
+    Stack() {
+      Web({ src: CARD_LOGIN, controller: this.controller, incognitoMode: this.privateLogin })
+        .width('100%').height('100%').javaScriptAccess(true).domStorageAccess(true)
+        .onConsole(() => true)
+        .onOverrideUrlLoading((request: WebResourceRequest): boolean => {
+          return request.isMainFrame() && this.handleNavigation(attempt, request.getRequestUrl());
+        })
+        .onPageBegin((event) => {
+          if (event && !this.handleNavigation(attempt, event.url)) this.waitForLogin(attempt, event.url);
+        })
+        .onPageEnd((event) => {
+          if (event) this.handleNavigation(attempt, event.url);
+        })
+        .onLoadFinished((event) => {
+          if (!event || !this.isLoggingIn(attempt)) return;
+          // A hash-only callback can finish without a corresponding onPageEnd.
+          try {
+            if (this.controller.getUrl() === event.url) this.handleNavigation(attempt, event.url);
+          } catch (_) {}
+        })
+        .onFirstContentfulPaint(() => {
+          if (this.isLoggingIn(attempt)) this.stopLoginWait();
+        })
+        .onErrorReceive((event) => {
+          if (event?.request.isMainFrame()) {
+            this.loginError(attempt, event.request.getRequestUrl(), event.error.getErrorCode());
+          }
+        })
+        .onHttpErrorReceive((event) => {
+          if (event?.request.isMainFrame()) {
+            this.loginError(attempt, event.request.getRequestUrl(), event.response.getResponseCode());
+          }
+        })
+        .onRenderExited(() => this.failLogin(attempt, '门户页面加载异常，请重试'))
+      if (this.loginPending && !this.card) {
+        Column({ space: HitaDesign.spaceMd }) {
+          LoadingProgress().width(HitaDesign.iconXl).height(HitaDesign.iconXl).color(HitaColors.primary)
+          Text('正在连接综合信息门户…').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+        }.width('100%').height('100%').justifyContent(FlexAlign.Center)
+        .backgroundColor($r('app.color.hita_page'))
+      }
+    }.width('100%').layoutWeight(1)
+  }
+
+  private dayLabel(index: number): string {
+    if (index === 6) return '今天';
+    const date = new Date(this.trendTime + 28800000 - (6 - index) * 86400000);
+    return (date.getUTCMonth() + 1) + '/' + date.getUTCDate();
+  }
+
+  private dayValue(index: number): string {
+    if (index === 6 && this.todayPending) return '待同步';
+    return '¥ ' + (this.trendDays[index] / 100).toFixed(2);
+  }
+
+  private barHeight(cents: number): number {
+    const max = this.trendDays.reduce((a: number, b: number) => Math.max(a, b), 1);
+    return cents === 0 ? 2 : Math.max(HitaDesign.space2xs, cents * 96 / max);
+  }
+
+  @Builder
+  trendChart() {
+    Column({ space: HitaDesign.spaceSm }) {
+      Row() {
+        Text('近七天消费趋势').fontSize(HitaDesign.section).fontWeight(FontWeight.Medium)
+          .fontColor(HitaColors.onSurface)
+        Blank()
+        if (this.trendDays.length === 7) {
+          Text(this.dayLabel(this.selectedDay) + '  ' + this.dayValue(this.selectedDay))
+            .fontSize(HitaDesign.caption).fontColor(HitaColors.primary)
+        }
+      }.width('100%').padding(CARD_TEXT_INSET)
+      if (this.trendBusy && this.trendDays.length !== 7) {
+        Text('正在加载消费趋势…').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+          .margin(CARD_TEXT_INSET)
+      } else if (this.trendDays.length === 7) {
+        Row() {
+          ForEach(this.trendDays, (cents: number, index: number) => {
+            Column({ space: HitaDesign.spaceXs }) {
+              Blank()
+              if (index === 6 && this.todayPending) {
+                Text('—').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+              } else {
+                Row().width('52%').height(this.barHeight(cents)).borderRadius(HitaDesign.radiusSm)
+                  .backgroundColor(HitaColors.primary)
+                  .opacity(this.selectedDay === index ? 1 : 0.35)
+              }
+              Text(this.dayLabel(index)).fontSize(HitaDesign.caption).maxLines(1)
+                .fontColor(this.selectedDay === index ? HitaColors.primary : HitaColors.onSurfaceVariant)
+            }.layoutWeight(1).height(136).accessibilityText(this.dayLabel(index) + '消费' +
+              (index === 6 && this.todayPending ? '待同步' : (cents / 100).toFixed(2) + '元'))
+            .onClick(() => { this.selectedDay = index; })
+          }, (cents: number, index: number) => index + '-' + cents)
+        }.width('100%').padding({ left: HitaDesign.inset, right: HitaDesign.inset })
+      } else {
+        Row() {
+          Text(this.trendMessage).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant).layoutWeight(1)
+          HitaButton({ label: '重试', fitContent: true, onTap: () => this.loadSpending() })
+        }.width('100%').padding(CARD_TEXT_INSET)
+      }
+    }.width('92%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
+    .alignItems(HorizontalAlign.Start).padding({ top: HitaDesign.spaceMd, bottom: HitaDesign.spaceMd })
+    .backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.heroRadius)
+  }
+
   build() {
-    Column() {
+    Stack({ alignContent: Alignment.Top }) {
+      this.portalBody()
+      if (this.card && (this.phase === 'ready' || (this.phase === 'login' && this.loginPending))) {
+        this.cardContent()
+        HeaderFadeMask({ maskOpacity: this.fadeOpacity, headerHeight: HitaDesign.headerHeight })
+      }
       ImmersiveHeader({ barHeight: HitaDesign.headerHeight }) {
         Row({ space: HitaDesign.spaceSm }) {
           HeaderBackButton({ onBack: () => this.getUIContext().getRouter().back() })
-          Text(this.phase === 'login' ? '深圳综合信息门户' : '校园卡')
+          Text(this.phase === 'login' && !(this.loginPending && this.card) ?
+            (this.benbu ? '本部校园门户' : '深圳综合信息门户') : '校园卡')
             .fontSize(HitaDesign.section).fontWeight(FontWeight.Bold)
-            .fontColor(HitaColors.onSurface).layoutWeight(1)
-          if (this.phase === 'ready') {
-            HeaderActionButton({ label: '刷新', onTap: () => { void this.refresh(); } })
+            .fontColor(HitaColors.onSurface).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (!this.benbu && this.phase === 'login') {
+            HeaderActionButton({ label: '刷新', onTap: () => { void this.reset(); } })
+          } else if (this.benbu && this.phase === 'login' && !this.portalVisible) {
+            HeaderActionButton({ label: '刷新', onTap: () => {
+              try {
+                this.controller.refresh();
+              } catch (_) {
+                void this.reset();
+              }
+            } })
+          } else if (this.benbu && this.phase === 'login') {
+            if (this.offerDetail && !this.balanceHint) {
+              HeaderActionButton({ label: '查看详情', onTap: () => this.openBenbuDetail() })
+            }
+            HeaderActionButton({ label: '查看余额', onTap: () => this.startBalanceRead(0, true) })
+          } else if (this.phase === 'ready' && this.history && this.spendingBusy) {
+            HeaderActionButton({ label: '暂停同步', onTap: () => this.stopSpending() })
+          } else if (this.phase === 'ready') {
+            HeaderActionButton({ label: !this.benbu && (this.balanceBusy || this.spendingBusy) ? '刷新中' : '刷新',
+              disabled: !this.benbu && (this.balanceBusy || this.spendingBusy), onTap: () => {
+              if (this.benbu || this.errorText || this.historyError.includes('登录')) void this.reset();
+              else void this.refresh();
+            } })
           }
         }
-        .width('100%').padding({ left: HitaDesign.inset, right: HitaDesign.inset })
+        .width('100%').height(HitaDesign.headerHeight)
+        .padding({ left: HitaDesign.inset, right: HitaDesign.inset })
+        .hitTestBehavior(HitTestMode.Transparent)
+        .attributeModifier(new CompatibleLightModifier(0, true, true))
       }
-      if (this.phase === 'login') {
-        Web({ src: CARD_LOGIN, controller: this.controller, incognitoMode: this.privateLogin })
+    }.width('100%').height('100%').backgroundColor($r('app.color.hita_page'))
+    .padding({ top: this.topInset })
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+  }
+
+  @Builder
+  portalBody() {
+    Column() {
+      if (!this.benbu && this.phase === 'login') {
+        // Even two resets in the same frame must bind a new Web controller and callbacks.
+        ForEach([this.loginAttempt], (attempt: number) => {
+          this.shenzhenPortal(attempt)
+        }, (attempt: number) => attempt.toString())
+      } else if (this.benbu && (this.phase === 'login' || this.phase === 'ready')) {
+        if (this.balanceHint) {
+          Row({ space: HitaDesign.spaceSm }) {
+            Text(this.balanceHint).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurface).layoutWeight(1)
+            if (this.deadline === -1) {
+              HitaButton({ label: '查看详情', fitContent: true, onTap: () => this.openBenbuDetail() })
+            }
+          }.width('100%').padding(HitaDesign.inset)
+        }
+        Web({ src: BENBU_PORTAL_HOME, controller: this.controller, incognitoMode: this.privateLogin })
+          .visibility(this.phase === 'ready' ? Visibility.None : Visibility.Visible)
           .width('100%').layoutWeight(1).javaScriptAccess(true).domStorageAccess(true)
-          .onOverrideUrlLoading((request: WebResourceRequest): boolean => {
-            return request.isMainFrame() && this.handleNavigation(request.getRequestUrl());
+          .multiWindowAccess(this.benbu)
+          .allowWindowOpenMethod(this.benbu)
+          .onHttpErrorReceive((event) => {
+            if (DEBUG && this.benbu && event) {
+              this.reportPage('http-' + event.response.getResponseCode(), event.request.getRequestUrl());
+            }
+          })
+          .onConsole((event) => {
+            if (DEBUG && this.benbu && event) {
+              const category = /TypeError|ReferenceError|SyntaxError|SecurityError|QuotaExceededError|NetworkError|Failed to fetch|Content Security Policy|CORS|ERR_[A-Z_]+/.exec(event.message.getMessage());
+              if (category) hilog.info(0, 'HitaCard', 'web %{public}s', category[0]);
+            }
+            return true;
+          })
+          .onWindowNew((event) => {
+            if (event) this.reportPage('popup', event.targetUrl ?? '');
+            if (!this.benbu || this.phase !== 'login' || !event?.targetUrl) return;
+            if (/^https:\/\/(?:ids|i)\.hit\.edu\.cn(?::443)?\//i.test(event.targetUrl)) {
+              try {
+                this.controller.loadUrl(event.targetUrl);
+              } catch (_) {
+                this.errorText = '无法打开认证页面，请重新登录门户';
+                this.phase = 'failed';
+              }
+            }
           })
           .onPageBegin((event) => {
-            if (event) this.handleNavigation(event.url);
+            if (this.phase !== 'login') return;
+            this.stopCardRead();
+            this.portalVisible = false;
+            if (event) {
+              this.reportPage('begin', event.url);
+              if (/^https:\/\/ids\.hit\.edu\.cn\//.test(event.url)) this.openedDetail = false;
+            }
           })
           .onPageEnd((event) => {
-            if (event && this.phase === 'login') this.handleNavigation(event.url);
+            if (!event || this.phase !== 'login') return;
+            if (this.benbu) {
+              this.reportPage('end', event.url);
+              this.portalVisible = isBenbuHome(event.url) || isBenbuCardPage(event.url);
+              if (this.portalVisible) this.startBalanceRead(isBenbuHome(event.url) ? 1500 : 300);
+            }
           })
           .onErrorReceive((event) => {
             if (this.phase === 'login' && event?.request.isMainFrame()) {
+              this.stopCardRead();
               this.errorText = '门户页面加载失败，请检查网络后重试';
               this.phase = 'failed';
             }
           })
-      } else if (this.phase === 'ready' && this.card) {
-        Column({ space: HitaDesign.spaceSm }) {
-          Row() {
-            Text('校园卡余额（元）').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
-            Blank()
-            Text(this.card.status).fontSize(HitaDesign.caption).fontColor(HitaColors.primary)
-          }.width('100%')
-          Text('¥ ' + this.card.amount).fontSize(HitaDesign.display)
-            .fontWeight(FontWeight.Bold).fontColor(HitaColors.onSurface)
-          if (this.card.processedAt) {
-            Text('入账时间  ' + this.card.processedAt).fontSize(HitaDesign.caption)
-              .fontColor(HitaColors.onSurfaceVariant)
-          }
-        }
-        .width('92%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
-        .alignItems(HorizontalAlign.Start).padding(HitaDesign.spaceLg)
-        .backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.heroRadius)
-        .margin({ top: HitaDesign.spaceMd })
-      } else {
+      }
+      if (this.phase !== 'ready' && this.phase !== 'login') {
         Column({ space: HitaDesign.spaceMd }) {
           if (this.phase === 'loading') {
             LoadingProgress().width(HitaDesign.iconXl).height(HitaDesign.iconXl).color(HitaColors.primary)
             Text('正在查询校园卡余额…').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
           } else if (this.phase === 'failed') {
             Text(this.errorText).fontSize(HitaDesign.body).fontColor(HitaColors.onSurface)
-            HitaButton({ label: '重新登录门户', fitContent: true, onTap: () => {
+            if (!this.benbu) {
+              HitaButton({ label: '重试', fitContent: true, onTap: () => { void this.reset(); } })
+            }
+            HitaButton({ label: '重新登录门户', fitContent: true,
+              variant: this.benbu ? HitaButtonVariant.PRIMARY : HitaButtonVariant.SECONDARY, onTap: () => {
               this.privateLogin = true;
               void this.reset();
             } })
           } else {
-            Text('校园卡仅在调试版开放').fontSize(HitaDesign.body).fontColor(HitaColors.onSurface)
+            Text('请先登录本部或深圳校区教务').fontSize(HitaDesign.body).fontColor(HitaColors.onSurface)
           }
-        }.layoutWeight(1).justifyContent(FlexAlign.Center)
+        }.layoutWeight(1).justifyContent(FlexAlign.Center).padding({ left: HitaDesign.inset, right: HitaDesign.inset })
       }
     }
-    .width('100%').height('100%').backgroundColor($r('app.color.hita_page'))
-    .padding({ top: this.topInset, bottom: this.bottomInset })
+    .width('100%').height('100%')
+    .padding({ top: HitaDesign.headerHeight, bottom: this.bottomInset })
+  }
+
+  @Builder
+  cardContent() {
+    if (this.card) {
+        Scroll(this.pageScroller) {
+          Column({ space: HitaDesign.spaceMd }) {
+            Column({ space: HitaDesign.spaceSm }) {
+              Row() {
+                Text('校园卡余额（元）').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+                Blank()
+                if (this.benbu) {
+                  Text(this.card.status).fontSize(HitaDesign.caption).fontColor(HitaColors.primary)
+                } else if (this.card.status) {
+                  HitaTag({ text: this.card.status })
+                }
+              }.width('100%')
+              Text('¥ ' + this.card.amount).fontSize(HitaDesign.display)
+                .fontWeight(FontWeight.Bold).fontColor(HitaColors.onSurface)
+              if (this.card.processedAt) {
+                Text('入账时间  ' + this.card.processedAt).fontSize(HitaDesign.caption)
+                  .fontColor(HitaColors.onSurfaceVariant)
+              }
+              if (this.localBalance) {
+                Text('上次查询  ' + this.localBalance + (this.loginPending || this.balanceBusy ? '，正在刷新' : ''))
+                  .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+              }
+              if (this.history && this.history.progress) {
+                Text(this.history.progress + (this.spendingBusy ? '，同步中' : '，未完成'))
+                  .fontSize(HitaDesign.caption).fontColor(HitaColors.primary)
+              }
+              if (this.memoryOnly && this.history) {
+                Text('本地账本不可用，明细仅本次可见').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+              }
+              if (this.history && (this.errorText || this.historyError)) {
+                Text(this.errorText || this.historyError).fontSize(HitaDesign.caption).fontColor(HitaColors.error)
+              }
+            }
+            .width('92%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
+            .alignItems(HorizontalAlign.Start).padding(HitaDesign.spaceLg)
+            .backgroundColor(this.benbu ? $r('app.color.hita_surface') : HitaColors.selected)
+            .borderRadius(HitaDesign.heroRadius)
+            Column({ space: HitaDesign.spaceSm }) {
+              Text(this.history && !this.history.complete && this.shenzhenSpending ? '消费统计（已同步部分）' : '消费统计')
+                .fontSize(HitaDesign.section).fontWeight(FontWeight.Medium)
+                .fontColor(HitaColors.onSurface)
+              if (this.spendingBusy && !this.shenzhenSpending) {
+                Text('正在加载消费统计…').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+              } else if (this.shenzhenSpending) {
+                Row() {
+                  SpendingCell({ label: '昨日消费', amount: this.shenzhenSpending.yesterday }).layoutWeight(1)
+                  SpendingCell({ label: '本周消费', amount: this.shenzhenSpending.week }).layoutWeight(1)
+                  SpendingCell({ label: '本月消费', amount: this.shenzhenSpending.month }).layoutWeight(1)
+                }.width('100%')
+                if (this.todayPending) {
+                  Text((this.latestBillDay ? '最新流水 ' + this.latestBillDay.slice(5) + '，' : '') + '今日明细待同步')
+                    .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+                }
+                if (this.spendingMessage) {
+                  Text(this.spendingMessage).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+                }
+              } else if (this.history) {
+                Text('交易明细尚未同步').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+              } else if (this.spending) {
+                if (this.spending.skipped > 0) {
+                  Text('仅统计已识别消费，另有 ' + this.spending.skipped + ' 笔未计入')
+                    .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+                }
+                Row() {
+                  SpendingCell({ label: '今日消费', amount: this.spending.today }).layoutWeight(1)
+                  SpendingCell({ label: '昨日消费', amount: (this.spending.daily[5] / 100).toFixed(2) }).layoutWeight(1)
+                }.width('100%')
+                Row() {
+                  SpendingCell({ label: '本周消费', amount: this.spending.week }).layoutWeight(1)
+                  SpendingCell({ label: '本月消费', amount: this.spending.month }).layoutWeight(1)
+                }.width('100%')
+                Text(this.spending.count === 0 ? '近七天暂无消费' :
+                  '近七天共 ' + this.spending.count + ' 笔，合计 ¥ ' + this.spending.total)
+                  .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+              } else {
+                Row() {
+                  Text(this.spendingMessage).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+                    .layoutWeight(1)
+                  HitaButton({ label: '重试', fitContent: true, onTap: () => this.loadSpending() })
+                }.width('100%')
+              }
+            }
+            .width('92%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
+            .alignItems(HorizontalAlign.Start).padding(HitaDesign.spaceLg)
+            .backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.heroRadius)
+            if ((!this.benbu && (!this.history || this.trendDays.length === 7)) || this.spending) {
+              this.trendChart()
+            }
+            if (this.history && !this.benbu) {
+              ShenzhenCardHistory({ view: this.history, onChange: (range: HistoryRange, year: number,
+                month: number, page: number) => this.changeHistory(range, year, month, page) })
+            }
+          }.width('100%').padding({ top: HitaDesign.headerHeight + HitaDesign.spaceMd,
+            bottom: this.bottomInset + HitaDesign.spaceLg })
+        }.height('100%').width('100%').align(Alignment.Top).backgroundColor($r('app.color.hita_page'))
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+        .onDidScroll(() => {
+          this.fadeOpacity = HeaderFade.opacity(this.pageScroller.currentOffset().yOffset);
+        })
+    }
+  }
+}
+
+@Component
+struct SpendingCell {
+  @Prop label: string = '';
+  @Prop amount: string = '';
+
+  build() {
+    Column({ space: HitaDesign.spaceXs }) {
+      Text(this.label).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+      Text(this.amount ? '¥ ' + this.amount : '—').fontSize(HitaDesign.title)
+        .minFontSize(HitaDesign.label).maxFontSize(HitaDesign.title).maxLines(1)
+        .fontWeight(FontWeight.Bold).fontColor(HitaColors.onSurface)
+    }.alignItems(HorizontalAlign.Start)
   }
 }

@@ -87,16 +87,18 @@ test('week paging commits on a shorter drag or a quick flick', () => {
   assert.match(panEnd, /width \* TIMETABLE_SWIPE_RATIO/);
 });
 
-test('slower week slides finish before swapping data or accepting another gesture', () => {
+test('adjacent weeks slide together once, distant weeks fade out and back in', () => {
   const home = read('pages/Home.ets');
   const constant = home.match(/const TIMETABLE_SLIDE_MS: number = \d+;/)[0];
   const methods = home.slice(home.indexOf('  private resetTimetableAnimationState()'),
-    home.indexOf('  private handleTimetablePanUpdate('));
+    home.indexOf('  private handleTimetablePanEnd('));
   const output = ts.transpileModule(`${constant}
     class Host {
       timetableWeek = 3;
       timetableAnimating = false;
-      timetableDragOffset = -60;
+      timetableDragOffset = 0;
+      distantWeekTransition = false;
+      maxTimetableWeek() { return 8; }
       timetableDragLimit() { return 360; }
       shiftTimetableWeek(delta) { this.timetableWeek += delta; }
       ${methods}
@@ -104,23 +106,31 @@ test('slower week slides finish before swapping data or accepting another gestur
   const queued = [];
   const page = new Function('setTimeout', output + '; return new Host();')(
     (run, delay) => { queued.push({ run, delay }); return queued.length; });
-  page.animateTimetableWeek(1);
-  const exit = queued.shift();
-  assert.ok(exit.delay >= page.timetableAnimationDuration);
-  assert.equal(page.timetableWeek, 3);
-  page.animateTimetableWeek(1);
-  assert.equal(queued.length, 0, 'extra gestures must not queue a second transition');
-  exit.run();
-  assert.equal(page.timetableWeek, 4);
-  assert.equal(page.timetableAnimationDuration, 0);
-  assert.equal(page.timetableDragOffset, 360);
-  queued.shift().run();
-  const enter = queued.shift();
-  assert.ok(enter.delay >= page.timetableAnimationDuration);
-  assert.equal(page.timetableAnimating, true);
-  enter.run();
-  assert.equal(page.timetableAnimating, false);
-  assert.equal(page.timetableDragOffset, 0);
+  assert.match(home, /this\.weekNeighbour\(-1\)/);
+  assert.match(home, /this\.weekNeighbour\(1\)/);
+  assert.match(home, /this\.weekDates\(-1\)[\s\S]*this\.weekDates\(0\)[\s\S]*this\.weekDates\(1\)/);
+  assert.equal((home.match(/\.clip\(this\.distantWeekTransition\)/g) || []).length, 2);
+  assert.equal((home.match(/\.translate\(\{ x: this\.timetableDragOffset \}\)/g) || []).length, 2);
+  for (const delta of [1, -1]) {
+    const start = page.timetableWeek;
+    page.handleTimetablePanUpdate({ offsetX: -60 * delta });
+    assert.equal(page.timetableDragOffset, -60 * delta);
+    assert.equal(page.weekContentOpacity(), 1);
+    page.animateTimetableWeek(delta);
+    assert.equal(page.weekContentOpacity(), 1);
+    assert.equal(page.timetableDragOffset, -360 * delta);
+    const exit = queued.shift();
+    assert.ok(exit.delay >= page.timetableAnimationDuration);
+    assert.equal(page.timetableWeek, start);
+    page.animateTimetableWeek(delta);
+    assert.equal(queued.length, 0, 'extra gestures must not queue a second transition');
+    exit.run();
+    assert.equal(page.timetableWeek, start + delta);
+    assert.equal(page.timetableAnimationDuration, 0);
+    assert.equal(queued.length, 0, 'the incoming week is already in place');
+    assert.equal(page.timetableAnimating, false);
+    assert.equal(page.timetableDragOffset, 0);
+  }
   page.timetableDragOffset = 30;
   page.animateTimetableSnapBack();
   const snap = queued.shift();
@@ -128,7 +138,36 @@ test('slower week slides finish before swapping data or accepting another gestur
   assert.equal(page.timetableAnimating, true);
   snap.run();
   assert.equal(page.timetableAnimating, false);
-  assert.equal(page.timetableWeek, 4);
+  assert.equal(page.timetableWeek, 3);
+  for (const delta of [3, -3]) {
+    const start = page.timetableWeek;
+    page.animateTimetableWeek(delta);
+    assert.equal(page.timetableDragOffset, -Math.sign(delta) * 360);
+    assert.equal(page.weekContentOpacity(), 0);
+    assert.equal(page.timetableWeek, start);
+    queued.shift().run();
+    assert.equal(page.timetableWeek, start + delta);
+    assert.equal(page.timetableAnimationDuration, 0);
+    assert.equal(page.timetableDragOffset, Math.sign(delta) * 360);
+    assert.equal(page.weekContentOpacity(), 0);
+    queued.shift().run();
+    const enter = queued.shift();
+    assert.ok(enter.delay >= page.timetableAnimationDuration);
+    assert.equal(page.timetableAnimating, true);
+    assert.equal(page.weekContentOpacity(), 1);
+    assert.equal(page.timetableDragOffset, 0);
+    page.animateTimetableWeek(1);
+    assert.equal(queued.length, 0);
+    enter.run();
+    assert.equal(page.timetableAnimating, false);
+    assert.equal(page.distantWeekTransition, false);
+  }
+  page.timetableWeek = 1;
+  page.handleTimetablePanUpdate({ offsetX: 100 });
+  assert.equal(page.timetableDragOffset, 0);
+  page.timetableWeek = page.maxTimetableWeek();
+  page.handleTimetablePanUpdate({ offsetX: -100 });
+  assert.equal(page.timetableDragOffset, 0);
 });
 
 test('latched grid drags reject native horizontal page gestures but retain vertical scrolling', () => {

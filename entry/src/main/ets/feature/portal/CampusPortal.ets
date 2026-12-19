@@ -115,6 +115,12 @@ export class CampusPortal {
   static readonly benbuLibrary: CampusPortal = new CampusPortal('本部图书馆', 'https://lib.hit.edu.cn/', $r('sys.symbol.book'));
   static readonly weihaiLibrary: CampusPortal = new CampusPortal('威海校区图书馆', 'https://lib.hitwh.edu.cn/', $r('sys.symbol.book'));
 
+  static canUseCampusCard(session: EasSession | undefined): boolean {
+    if (!session || session.demoMode || session.loginExpired) return false;
+    if (session.campus === EasCampus.BENBU) return session.isLogin();
+    return session.campus === EasCampus.SHENZHEN && session.hasShenzhenWebSession();
+  }
+
   static library(session: EasSession | undefined): CampusPortal {
     if (session && !session.loginExpired && !session.demoMode) {
       if (session.campus === EasCampus.BENBU) return CampusPortal.benbuLibrary;

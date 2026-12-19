@@ -1,4 +1,6 @@
-import { DEBUG } from 'BuildProfile';
+import { LibraryBanner, LibraryShortcut } from '../feature/portal/LibraryVisuals';
+import { HeaderFadeMask } from '../common/components/HeaderFadeMask';
+import { HeaderFade } from '../common/theme/HeaderFade';
 import { HeaderBackButton } from '../common/components/HeaderBackButton';
 import { HeaderActionButton } from '../common/components/HeaderActionButton';
 import { HitaButton, HitaButtonVariant } from '../common/components/HitaButton';
@@ -23,6 +25,8 @@ struct CampusLibraryPage {
   @State notices: LibraryLine[] = [];
   @State loadingHours: boolean = true;
   @State loadingNews: boolean = true;
+  private pageScroller: Scroller = new Scroller();
+  @State fadeOpacity: number = 0;
   private weihai: boolean = false;
   private groups: CampusPortalGroup[] = [];
   private library: CampusPortal = CampusPortal.benbuLibrary;
@@ -43,7 +47,6 @@ struct CampusLibraryPage {
   }
 
   private refresh(): void {
-    if (!DEBUG) return;
     const token = ++this.generation;
     this.loadingHours = true;
     this.loadingNews = true;
@@ -83,10 +86,12 @@ struct CampusLibraryPage {
   summary() {
     Column({ space: HitaDesign.spaceXs }) {
       Row() {
-        Text(this.weihai ? '开馆时间' : '春秋学期 · 自习区').fontSize(HitaDesign.section)
+        Text(this.weihai ? '开馆时间' : '自习区开放时间 · 春秋学期').fontSize(HitaDesign.section)
           .fontWeight(FontWeight.Bold).fontColor(HitaColors.onSurface)
         Blank()
-        HeaderActionButton({ label: '详情', onTap: () => { this.tab = 1; } })
+        if (this.tab !== 1) {
+          HeaderActionButton({ label: '详情', onTap: () => { this.tab = 1; this.pageScroller.scrollEdge(Edge.Top); } })
+        }
       }.width('100%')
       if (this.loadingHours || !this.hours.length) {
         Text(this.loadingHours ? '正在读取开放时间…' : '暂未获取开放时间，请查看官网')
@@ -115,18 +120,37 @@ struct CampusLibraryPage {
   }
 
   @Builder
+  shortcut(label: string, icon: Resource, item: CampusPortal) {
+    GridCol({ span: 1 }) {
+      LibraryShortcut({ label: label, icon: icon, onTap: () => this.open(item.title, item.url) })
+    }
+  }
+
+  @Builder
   services() {
+    LibraryBanner({ photo: this.weihai ? $r('app.media.library_weihai') : $r('app.media.library_benbu'),
+      title: this.library.title, subtitle: this.weihai ? 'HIT WEIHAI LIBRARY' : 'HIT LIBRARY · HARBIN',
+      detail: '访问图书馆官网', showLink: true, onTap: () => this.open(this.library.title, this.library.url) })
     Row({ space: HitaDesign.spaceXs }) {
       TextInput({ text: this.keyword, placeholder: '书名、作者或 ISBN' }).layoutWeight(1)
+        .backgroundColor($r('app.color.hita_surface')).fontColor(HitaColors.onSurface)
         .enterKeyType(EnterKeyType.Search).maxLength(100).onChange(value => { this.keyword = value; })
         .onSubmit(() => this.search())
       HitaButton({ label: '检索', fitContent: true, disabled: !this.keyword.trim(), onTap: () => this.search() })
     }.width('100%')
-    Text(this.weihai ? '馆藏、借阅和预约建议连接威海校园网' : '读者服务')
+    GridRow({ columns: 3, gutter: HitaDesign.spaceXs }) {
+      this.shortcut('我的借阅', $r('sys.symbol.book'), this.groups[0].portals[1])
+      this.shortcut(this.weihai ? '座位预约' : '座位与空间', $r('sys.symbol.calendar'), this.groups[0].portals[2])
+      if (this.weihai) {
+        this.shortcut('研讨间', $r('sys.symbol.square_grid_2x2'), this.groups[0].portals[3])
+      } else {
+        this.shortcut('数据库', $r('sys.symbol.square_grid_2x2'), this.groups[1].portals[5])
+      }
+    }.width('100%')
+    Text(this.weihai ? '检索、借阅和预约建议连接威海校园网' : '座位与空间预约需连接校内网络')
       .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
-    this.links(this.groups[0].portals.slice(1))
-    Text('入馆指南').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
-    this.links(this.groups[1].portals.slice(2))
+    Text('入馆指南').fontSize(HitaDesign.body).fontWeight(FontWeight.Medium).fontColor(HitaColors.onSurface)
+    this.links(this.groups[1].portals.slice(2, this.weihai ? 6 : 5))
   }
 
   @Builder
@@ -158,33 +182,40 @@ struct CampusLibraryPage {
   }
 
   build() {
-    Column() {
+    Stack({ alignContent: Alignment.Top }) {
+      Scroll(this.pageScroller) {
+        Column({ space: HitaDesign.spaceSm }) {
+          this.summary()
+          CourseModeSegment({ labels: ['服务', '开放时间', '公告'], selectedIndex: this.tab,
+            onSelect: (index: number) => { this.tab = index; } })
+          if (this.tab === 0) {
+            this.services()
+          } else {
+            LibraryBanner({ photo: this.weihai ? $r('app.media.library_weihai') : $r('app.media.library_benbu'),
+              title: this.tab === 1 ? '开放时间' : '馆内公告',
+              subtitle: this.tab === 1 ? 'OPENING HOURS' : 'LIBRARY NEWS',
+              detail: this.library.title })
+            this.details(this.tab === 1)
+          }
+        }.width('100%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
+        .padding({ top: HitaDesign.headerHeight + HitaDesign.inset, left: HitaDesign.inset,
+          right: HitaDesign.inset, bottom: HitaDesign.inset + this.bottomInset })
+      }.width('100%').height('100%').align(Alignment.Top)
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+      .onDidScroll(() => {
+        this.fadeOpacity = HeaderFade.opacity(this.pageScroller.currentOffset().yOffset);
+      })
+      HeaderFadeMask({ maskOpacity: this.fadeOpacity, headerHeight: HitaDesign.headerHeight })
       ImmersiveHeader({ barHeight: HitaDesign.headerHeight }) {
         Row({ space: HitaDesign.spaceSm }) {
           HeaderBackButton({ onBack: () => this.getUIContext().getRouter().back() })
           Text(this.library.title).fontSize(HitaDesign.section).fontWeight(FontWeight.Bold)
-            .fontColor(HitaColors.onSurface).layoutWeight(1)
+            .fontColor(HitaColors.onSurface).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           HeaderActionButton({ label: '刷新', onTap: () => this.refresh() })
-        }.width('100%').padding({ left: HitaDesign.inset, right: HitaDesign.inset })
-      }
-      if (DEBUG) {
-        Scroll() {
-          Column({ space: HitaDesign.spaceSm }) {
-            this.summary()
-            CourseModeSegment({ labels: ['服务', '开放时间', '公告'], selectedIndex: this.tab,
-              onSelect: (index: number) => { this.tab = index; } })
-            if (this.tab === 0) {
-              this.services()
-            } else {
-              this.details(this.tab === 1)
-            }
-            HitaButton({ label: '图书馆官网', variant: HitaButtonVariant.NEUTRAL,
-              onTap: () => this.open(this.library.title, this.library.url) })
-          }.alignItems(HorizontalAlign.Start).width('100%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
-          .padding(HitaDesign.inset)
-        }.width('100%').layoutWeight(1)
+        }.width('100%').height(HitaDesign.headerHeight).padding({ left: HitaDesign.inset, right: HitaDesign.inset })
       }
     }.width('100%').height('100%').backgroundColor($r('app.color.hita_page'))
-    .padding({ top: this.topInset, bottom: this.bottomInset })
+    .padding({ top: this.topInset })
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
   }
 }

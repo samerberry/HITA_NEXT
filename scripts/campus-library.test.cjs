@@ -30,3 +30,11 @@ test('search follows the campus form without allowing extra query parameters',()
     assert.equal(url.searchParams.has('a'),false);
   }
 });
+
+test('production library pages have no campus switch and keep refresh available', () => {
+  for (const name of ['CampusLibraryPage', 'ShenzhenLibraryPage']) {
+    const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages', name + '.ets'), 'utf8');
+    assert.doesNotMatch(source, /LibraryCampusSwitch|DEBUG/);
+    assert.match(source, /HeaderActionButton\(\{ label: '刷新'/);
+  }
+});
