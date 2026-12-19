@@ -47,8 +47,15 @@ async function portalGet(path: string, token: string = ''): Promise<Object> {
   return result.data;
 }
 
+function matchesCardAccount(sno: string, studentId: string): boolean {
+  if (sno === studentId) return true;
+  // Shenzhen issues 12-digit card numbers: 33 + 10-digit ID or 333 + 9-digit ID.
+  return /^\d{9,10}$/.test(studentId) && sno === studentId.padStart(12, '3');
+}
+
 export function parseCardBalance(data: Record<string, Object>, studentId: string): CardBalance {
-  if (studentId && data['sno'] && String(data['sno']).trim() !== studentId) {
+  const account = studentId.trim();
+  if (account && data['sno'] && !matchesCardAccount(String(data['sno']).trim(), account)) {
     throw new Error('门户账号与当前教务账号不一致，请切换账号');
   }
   const raw = String(data['cardbalance'] ?? '').trim();
