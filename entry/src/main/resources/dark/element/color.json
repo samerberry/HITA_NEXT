@@ -1,5 +1,6 @@
 {
   "color": [
+    { "name": "hita_live_capsule", "value": "#000000" },
     { "name": "hita_press_glow_edge", "value": "#00FFFFFF" },
     { "name": "widget_background", "value": "#101214" },
     { "name": "widget_event_glass", "value": "#80303A46" },
@@ -397,6 +398,18 @@
     {
       "name": "hita_dock_mask_clear",
       "value": "#00101214"
+    },
+    {
+      "name": "library_accent",
+      "value": "#F1A35F"
+    },
+    {
+      "name": "library_accent_soft",
+      "value": "#3D2B1E"
+    },
+    {
+      "name": "library_hero_scrim",
+      "value": "#B3000000"
     }
   ]
 }

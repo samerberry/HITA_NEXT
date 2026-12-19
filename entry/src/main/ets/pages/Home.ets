@@ -1,4 +1,5 @@
 import { HitaDesign } from '../common/theme/HitaDesign';
+import { CampusPortal } from '../feature/portal/CampusPortal';
 import { CalendarSyncStore } from '../feature/timetable/data/CalendarSyncStore';
 import { ScheduleSyncService } from '../feature/timetable/data/ScheduleSyncService';
 import { CourseDetailContent } from '../feature/timetable/views/CourseDetailContent';
@@ -331,7 +332,6 @@ struct Home {
   @State reminderMaterialHeight: number = 231;
   @State widgetMaterialHeight: number = 122;
   @State reminderLeadMinutes: number = 15;
-  @StorageLink('hita_timetable_reminder_error') reminderSyncError: string = '';
   @State timetableEvents: EasEventItem[] = [];
   @State timetableWeek: number = 1;
   // Week paging follows the Android timetable: drag the page with the finger,
@@ -4297,6 +4297,32 @@ struct Home {
           .backgroundColor(COLOR_CARD)
           .borderRadius(HitaDesign.cardRadius);
 
+          this.moreSectionTitle('校园生活');
+          Column() {
+            HitaListRow({ symbol: $r('sys.symbol.creditcard'), title: '校园卡',
+              disabled: !CampusPortal.canUseCampusCard(this.sessionInfo),
+              subtitle: this.sessionInfo?.campus === EasCampus.BENBU ? '本部暂不支持' :
+                (this.sessionInfo?.campus === EasCampus.WEIHAI ? '威海校区暂不支持' :
+                (CampusPortal.canUseCampusCard(this.sessionInfo) ? '查询余额与卡片状态' : '请先登录深圳校区教务')),
+              onTap: () => {
+                this.getUIContext().getRouter().pushUrl({ url: 'pages/CampusCardPage' });
+              } });
+            HitaListRow({ symbol: $r('sys.symbol.book'), title: '图书馆',
+              subtitle: CampusPortal.library(this.sessionInfo).title,
+              divider: true, onTap: () => {
+                const library = CampusPortal.library(this.sessionInfo);
+                if (library === CampusPortal.weihaiLibrary || library === CampusPortal.benbuLibrary) {
+                  this.getUIContext().getRouter().pushUrl({ url: 'pages/CampusLibraryPage',
+                    params: { campus: library === CampusPortal.weihaiLibrary ? EasCampus.WEIHAI : EasCampus.BENBU } });
+                  return;
+                }
+                this.getUIContext().getRouter().pushUrl({ url: 'pages/ShenzhenLibraryPage' });
+              } });
+          }
+          .width('100%')
+          .padding({ top: HitaDesign.space2xs, bottom: HitaDesign.space2xs })
+          .backgroundColor(COLOR_CARD)
+          .borderRadius(HitaDesign.cardRadius);
           this.moreSectionTitle('设置');
           Column() {
             this.classReminderSettings();
@@ -5035,20 +5061,11 @@ struct Home {
         Column() {
           Column() {
             Row() {
-              Column() {
-                Text('开启课程提醒')
-                  .fontSize(HitaDesign.body)
-                  .fontColor(CompatibleSheetMaterial.isEnabled() ? CompatibleMaterialModifier.foreground(COLOR_TEXT_PRIMARY) :
-                    COLOR_TEXT_PRIMARY)
-                  .maxLines(1);
-                Text(this.reminderSyncError || '系统按时提醒，无需保持应用运行。')
-                  .fontSize(HitaDesign.caption)
-                  .fontColor(COLOR_TEXT_SECONDARY)
-                  .margin({ top: 4 })
-                  .maxLines(2);
-              }
-              .layoutWeight(1)
-              .alignItems(HorizontalAlign.Start);
+              Text('开启课程提醒')
+                .fontSize(HitaDesign.body)
+                .fontColor(CompatibleSheetMaterial.isEnabled() ? CompatibleMaterialModifier.foreground(COLOR_TEXT_PRIMARY) :
+                  COLOR_TEXT_PRIMARY)
+                .layoutWeight(1);
               Toggle({ type: ToggleType.Switch, isOn: this.classReminderEnabled })
                 .selectedColor(COLOR_PRIMARY)
                 .margin(0)
@@ -5059,7 +5076,7 @@ struct Home {
                 });
             }
             .width('100%')
-            .constraintSize({ minHeight: 56 })
+            .constraintSize({ minHeight: 48 })
             .alignItems(VerticalAlign.Center);
             Row({ space: 8 }) {
               Text('提醒时间')

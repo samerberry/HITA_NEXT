@@ -29,7 +29,9 @@ const tokens = Object.fromEntries([...read('common/theme/HitaDesign.ets')
 function spacingLiterals(text) {
   const values = [];
   for (const m of text.matchAll(/\.(?:padding|margin)\(\s*(\{[^}]*\}|[^)]*)\)|\bspace:\s*([^,}\s]+)/g)) {
-    const chunk = m[1] !== undefined ? m[1] : m[2];
+    // In a bounded item count multiplied by a spacing token, the numeric arguments are counts, not vp.
+    const chunk = (m[1] ?? m[2]).replace(/\bMath\.min\(\s*\d+\s*,\s*[\w.]+\.length\s*-\s*\d+\s*\)\s*\*\s*(HitaDesign\.\w+)/g,
+      '$1');
     for (const n of chunk.matchAll(/(?<![\w.$])(?<!(?:===|!==|==|!=|<=|>=|<|>)\s*)\d+(?:\.\d+)?(?![\w.])/g)) {
       values.push(Number(n[0]));
     }
@@ -67,6 +69,8 @@ test('design tokens follow the documented type, spacing and corner scales', () =
   }
   // Row dividers start exactly where row text starts.
   assert.equal(tokens.listTextInset, tokens.inset + tokens.listIconSize + tokens.spaceSm);
+  assert.deepEqual(offGrid('.padding({ right: Math.min(2, this.items.length - 1) * HitaDesign.spaceXs, left: 3 })'), [3]);
+  assert.deepEqual(offGrid('.padding({ right: Math.min(2, this.items.length - 1) * 5 })'), [2, 1, 5]);
 });
 
 test('shared components use tokens only and never pair white text with an untinted material', () => {

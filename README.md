@@ -4,7 +4,7 @@
 
 # HITA NEXT
 
-当前版本：**1.1.1**。
+当前版本：**1.1.2**。
 
 HITA NEXT 是基于开源项目 [HITA Android](https://github.com/HIT-A/HITA_Android) 开发的 HarmonyOS NEXT 客户端，采用 ArkTS 与 ArkUI 原生实现，为哈尔滨工业大学一校三区学生提供课表查看、教务登录和本地学习信息管理功能。
 
@@ -13,6 +13,11 @@ HITA NEXT 是基于开源项目 [HITA Android](https://github.com/HIT-A/HITA_And
 ## 核心功能
 
 开发和 AI 修改请先阅读 [项目约定](AGENTS.md)。底部弹层统一使用 `SheetContent` 提供拖拽条下方的内容留白；相关检查见 `scripts/sheet-layout.test.cjs`。
+
+### 校园生活
+
+- 图书馆按教务登录校区展示开放时间、馆藏检索和常用服务，未登录时默认显示深圳大学城图书馆。
+- 深圳校区用户可通过综合信息门户查询校园卡余额和卡片状态。
 
 ### 今日
 

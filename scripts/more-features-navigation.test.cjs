@@ -76,7 +76,7 @@ function pageClass(name, mocks = {}) {
     getHostContext: () => ({}),
     setKeyboardAvoidMode: value => ui.modes.push(value),
     getFocusController: () => ({ clearFocus: () => { ui.cleared++; } }),
-    getRouter: () => ({ pushUrl: route => {
+    getRouter: () => ({ getParams: () => mocks.params, pushUrl: route => {
       ui.routes.push(route);
       if (mocks.openFails) return Promise.reject(Error('route unavailable'));
     } }),
@@ -403,6 +403,22 @@ test('campus links display URLs and support mutually exclusive tap and long-pres
   assert.deepEqual(ui.clipboard, []);
 });
 
+test('library routes active campuses separately and defaults to Shenzhen', async () => {
+  const { CampusPortal } = campusPortals();
+  const wh = { campus: 'WEIHAI' };
+  assert.equal(CampusPortal.library(wh), CampusPortal.weihaiLibrary);
+  assert.equal(CampusPortal.library({ campus: 'BENBU' }), CampusPortal.benbuLibrary);
+  for (const session of [undefined, { campus: 'BENBU', loginExpired: true }, { campus: 'SHENZHEN' },
+    { ...wh, loginExpired: true }, { ...wh, demoMode: true }]) {
+    assert.equal(CampusPortal.library(session).url, 'https://www.utszlib.edu.cn/');
+  }
+  const groups = CampusPortal.weihaiLibraryGroups();
+  assert.deepEqual(groups[0].portals.map(p => new URL(p.url).host),
+    ['libopac.hitwh.edu.cn:8080', 'libopac.hitwh.edu.cn:8080', '172.26.50.21', 'libspace.hitwh.edu.cn']);
+  assert.ok(groups[1].portals.every(p => p.url.startsWith('https://lib.hitwh.edu.cn/')));
+  assert.equal(CampusPortal.benbuLibraryGroups()[0].portals[2].url, 'http://ic.lib.hit.edu.cn/');
+});
+
 test('campus links follow the preferred local session even when expired, and clear after logout', async () => {
   let session;
   const { Page, ui } = pageClass('PortalsPage', { loadPreferred: async () => session });
@@ -560,4 +576,14 @@ test('the complete blog list stops pagination while notifications still load sub
   assert.equal(page.hasMore, false);
   assert.deepEqual(requests, [['blog', 0], ['10', 0], ['10', 1]]);
   assert.deepEqual(page.items.map(item => item.url), ['10/0', '10/1']);
+});
+
+test('card access needs an active non-demo Shenzhen web session', () => {
+  const { CampusPortal } = campusPortals();
+  const active = { campus: 'SHENZHEN', hasShenzhenWebSession: () => true };
+  assert.equal(CampusPortal.canUseCampusCard(active), true);
+  for (const session of [undefined, { ...active, campus: 'BENBU' }, { ...active, campus: 'WEIHAI' },
+    { ...active, demoMode: true }, { ...active, loginExpired: true }, { ...active, hasShenzhenWebSession: () => false }]) {
+    assert.equal(CampusPortal.canUseCampusCard(session), false);
+  }
 });
