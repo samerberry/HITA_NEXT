@@ -8,7 +8,7 @@ import { easWebLoginConfigFor, EasCampusUrls } from '../webLogin/EasWebLoginConf
 import { EasLegacyTimetableParser } from './EasLegacyTimetableParser';
 import { parseLegacyScores } from './ScoreData';
 
-const COURSE_ORIGIN: string = 'http://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080';
+const COURSE_ORIGIN: string = EasCampusUrls.GRADUATE_COURSE_BASE;
 const TIMETABLE_ENTRY: string = '/yjsgl/outInterface/grkb';
 const GRADE_ENTRY: string = '/yjsgl/outInterface/cjcx';
 const GRADE_PAGE: string = '/xscjb/queryXscjbByXh';

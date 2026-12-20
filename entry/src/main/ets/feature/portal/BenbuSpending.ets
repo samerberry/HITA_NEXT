@@ -1,3 +1,5 @@
+import { BillRow } from './CampusCard';
+
 export interface BenbuSpending {
   count: number;
   skipped: number;
@@ -6,10 +8,11 @@ export interface BenbuSpending {
   week: string;
   month: string;
   daily: number[];
+  rows?: BillRow[];
 }
 
-// Aggregate inside the portal. Only totals cross the WebView boundary.
-export function spendingScript(revision: number): string {
+// Request only the displayed fields needed for the ledger after the portal account matches.
+export function spendingScript(revision: number, details: boolean = false): string {
   return `(function () {
     if (location.origin !== 'https://i.hit.edu.cn' ||
         !['/portal/card/detail','/portal/card/detail/'].includes(location.pathname)) return 'route';
@@ -29,6 +32,7 @@ export function spendingScript(revision: number): string {
       const days = Array.from({length:7}, (_,i) =>
         new Date(now - (6-i)*86400000).toISOString().slice(0,10).replace(/-/g,''));
       const daily = Array(7).fill(0);
+      const ledger = ${details ? '[]' : 'null'};
       const monday = days[6 - (new Date(now).getUTCDay()+6)%7];
       let month = 0, week = 0;
       let skipped = 0, reason = "", count = 0, total = 0, today = 0, seen = 0, expected = -1;
@@ -61,9 +65,11 @@ export function spendingScript(revision: number): string {
         const headers = Array.from(table.querySelectorAll('thead th')).map(el => el.textContent.trim());
         const indexes = ['交易名称','交易时间','消费金额'].map(name => headers.indexOf(name));
         if (indexes.includes(-1)) return 'rows';
+        const shop = headers.findIndex(h => /^(商户名称|商户名|消费地点|交易地点|商户|交易商户)$/.test(h));
         const cells = Array.from(table.querySelectorAll('tbody tr')).filter(tr =>
           tr.cells.length >= headers.length && !tr.className.includes('measure'));
         const rows = cells.map(tr => ({
+          merchant: shop < 0 ? '' : tr.cells[shop].textContent.trim().slice(0,80),
           tranname: tr.cells[indexes[0]].textContent,
           occtime: tr.cells[indexes[1]].textContent,
           tranamt: tr.cells[indexes[2]].textContent
@@ -101,6 +107,12 @@ export function spendingScript(revision: number): string {
           const cents = Math.round(Math.abs(amount) * 100);
           if (!cents) continue;
           if (day > days[6]) continue;
+          if (ledger) {
+            const clock = time.match(/(?:[ T]|^\\d{8})([0-9]{2}):?([0-9]{2})(?::?([0-9]{2}))?/);
+            const stamp = /^[0-9]{10}$|^[0-9]{13}$/.test(time) ? time :
+              day + (clock ? clock[1]+clock[2]+(clock[3]||'00') : '');
+            ledger.push({effectdate:stamp,tranamt:-cents,tranname:name.slice(0,64),mercname:row.merchant});
+          }
           if (day.slice(0,6) === days[6].slice(0,6)) month += cents;
           if (day >= monday) week += cents;
           const index = days.indexOf(day);
@@ -113,7 +125,9 @@ export function spendingScript(revision: number): string {
         seen += rows.length;
         if (seen === expected) {
           if (!count && !month && skipped) return reason;
-          return JSON.stringify([count,total,today,skipped,week,month,...daily]);
+          const summary = [count,total,today,skipped,week,month,...daily];
+          if (ledger) summary.push(ledger);
+          return JSON.stringify(summary);
         }
         if (!rows.length) return 'incomplete';
         const next = document.querySelector('li[class*="pagination-next"] button');
@@ -130,15 +144,22 @@ export function parseSpending(raw: string): BenbuSpending | undefined {
   try {
     let data: Object = JSON.parse(raw) as Object;
     if (typeof data === 'string') data = JSON.parse(data as string) as Object;
-    if (!Array.isArray(data) || data.length !== 13) return undefined;
-    const fields = data as number[];
+    if (!Array.isArray(data) || (data.length !== 13 && data.length !== 14)) return undefined;
+    const rows = data.length === 14 ? data[13] as BillRow[] : undefined;
+    if (data.length === 14 && (!Array.isArray(rows) || rows.length > 500 ||
+      !rows.every((row: BillRow) => typeof row?.tranamt === 'number' && Number.isSafeInteger(row.tranamt) &&
+        row.tranamt < 0 && typeof row.effectdate === 'string' && typeof row.mercname === 'string' &&
+        typeof row.tranname === 'string'))) return undefined;
+    const fields = data.slice(0, 13) as number[];
     if (!fields.every((n: number) => Number.isSafeInteger(n) && n >= 0) ||
       fields[2] > fields[1] || fields[0] + fields[3] > 500 || (fields[0] === 0) !== (fields[1] === 0)) return undefined;
     const daily = fields.slice(6);
     if (daily[6] !== fields[2] || daily.reduce((a: number, b: number) => a + b, 0) !== fields[1] ||
       fields[4] > fields[1]) return undefined;
-    return { daily: daily, week: (fields[4] / 100).toFixed(2), month: (fields[5] / 100).toFixed(2),
+    const result: BenbuSpending = { daily: daily, week: (fields[4] / 100).toFixed(2), month: (fields[5] / 100).toFixed(2),
       count: fields[0], skipped: fields[3], total: (fields[1] / 100).toFixed(2), today: (fields[2] / 100).toFixed(2) };
+    if (rows) result.rows = rows;
+    return result;
   } catch (_) {
     return undefined;
   }

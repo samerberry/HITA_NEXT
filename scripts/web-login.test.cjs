@@ -81,7 +81,7 @@ function setup(apiVersion = 26) {
     });
   };
   const http = {
-    RequestMethod: { GET: 'GET', POST: 'POST' }, HttpDataType: { STRING: 'STRING' },
+    RequestMethod: { GET: 'GET', POST: 'POST' }, HttpDataType: { STRING: 'STRING', ARRAY_BUFFER: 'ARRAY_BUFFER' },
     createHttp: () => ({ request, destroy() {} })
   };
   const rcp = {
@@ -1277,4 +1277,32 @@ test('a transient Weihai loginCAS cannot verify stale cookies after leaving for 
   assert.equal(h.state.httpCalls.length, 0);
   assert.equal(h.state.finished.length, 0);
   h.ctrl.stop();
+});
+
+test('Weihai retries only known public CAS assets, without a session or redirects', async () => {
+  const h = setup();
+  const {loadWeihaiAsset} = h.load('feature/eas/webLogin/WeihaiLoginAssets.ets');
+  const url = 'https://ids.hit.edu.cn/authserver/cusWhnew/static/common/jquery-latest.min.js?v=20260910.204435';
+  for (const invalid of [url.replace('https:', 'http:'),url.replace('.cn/', '.cn.example.org/'),
+    url.replace('jquery-latest.min','unknown'),url+'&other=1','https://ids.hit.edu.cn/authserver/login']) {
+    assert.equal(await loadWeihaiAsset(invalid),undefined);
+  }
+  assert.equal(h.state.requests,0);
+  const bytes = new ArrayBuffer(32);
+  h.state.onHttp = () => h.state.requests === 1 ? {responseCode:404} : {
+    responseCode:200,header:{'content-type':'application/javascript;charset=UTF-8'},result:bytes};
+  assert.equal(await loadWeihaiAsset(url),bytes);
+  assert.equal(h.state.requests,2);
+  for (const call of h.state.httpCalls) {
+    assert.equal(call.url,url);
+    assert.equal(call.options.header,undefined);
+    assert.equal(call.options.method,'GET');
+    assert.equal(call.options.maxRedirects,0);
+  }
+  h.state.onHttp = () => ({responseCode:200,header:{'content-type':'text/html'},result:bytes});
+  assert.equal(await loadWeihaiAsset(url),undefined);
+  h.state.onHttp = () => ({responseCode:404});
+  const before = h.state.requests;
+  assert.equal(await loadWeihaiAsset(url),undefined);
+  assert.equal(h.state.requests - before,3);
 });

@@ -71,7 +71,7 @@ new Function('exports', ts.transpileModule(spendingSource, {compilerOptions: {
   module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020
 }}).outputText)(stats);
 
-async function runStats(pages, records) {
+async function runStats(pages, records, details = false) {
   class TestDate extends Date { static now() {return Date.parse('2026-02-01T16:05:00Z');} }
   const calls = [];
   const resources = [];
@@ -91,7 +91,7 @@ async function runStats(pages, records) {
   const ctx = vm.createContext({location:new URL(api.BENBU_CARD_URL),window:{},AbortController,Date:TestDate,
     setTimeout:(cb,ms)=>ms===160?queueMicrotask(cb):setTimeout(cb,ms),clearTimeout,document,
     performance:{getEntriesByType:()=>resources}});
-  const poll = () => vm.runInContext(stats.spendingScript(1),ctx);
+  const poll = () => vm.runInContext(stats.spendingScript(1, details),ctx);
   assert.equal(poll(),'');
   await new Promise(resolve=>setImmediate(resolve));
   const reply = poll();
@@ -132,4 +132,14 @@ test('seven days can cross a month without adding January bills to February',asy
   assert.equal(result.month,'1.00');
   assert.equal(result.total,'3.00');
   assert.deepEqual(result.daily,[100,0,0,0,100,0,100]);
+});
+
+test('verified main campus purchases keep time and cents across pages, excluding deposits', async () => {
+  const row = {tranname:'消费', tranamt:'3.20', occtime:'2026-02-01 08:05:02'};
+  const {result} = await runStats([[row,{...row, tranname:'充值'}],[row]],3,true);
+  assert.equal(result.rows.length,2);
+  assert.equal(result.rows[0].effectdate,'20260201080502');
+  assert.equal(result.rows[0].tranamt,-320);
+  assert.equal((await runStats([[row]],1)).result.rows, undefined);
+  assert.deepEqual((await runStats([[]],0,true)).result.rows,[]);
 });
