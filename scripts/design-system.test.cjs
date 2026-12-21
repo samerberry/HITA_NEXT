@@ -171,7 +171,7 @@ test('flat content cards stay distinct from the light page while keeping the dar
 const BASELINE = { offGridSpacing: 11, literalFontSizes: 20, literalRadii: 14, hexColors: 158 };
 
 // Drawing code whose sizes follow the canvas, the dock painter or the desktop card rather than the page scale.
-const DRAWING_EXEMPT = ['common/components/DockRail.ets', 'common/components/FrostedDock.ets',
+const DRAWING_EXEMPT = ['common/components/DockRail.ets',
   'feature/timetable/views/CourseColorEditor.ets', 'feature/widget/WidgetBackgroundPage.ets',
   'widget/pages/NextClassCard.ets'];
 

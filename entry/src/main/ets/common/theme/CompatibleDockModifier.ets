@@ -1,7 +1,5 @@
-import { deviceInfo } from '@kit.BasicServicesKit';
 import lazy { DockBarMaterial } from './ImmersiveDockModifier';
 
-/** Keep the API 26 material module unloaded on older systems. */
 export class CompatibleDockModifier implements AttributeModifier<TabsAttribute> {
   private bottomMargin: number;
   private hideMask: boolean;
@@ -18,15 +16,13 @@ export class CompatibleDockModifier implements AttributeModifier<TabsAttribute> 
   }
 
   applyNormalAttribute(instance: TabsAttribute): void {
-    if (deviceInfo.apiAvailable('26.0.0')) {
-      if (this.rail) {
-        // The side rail replaces the floating bar; clear its mask and margins too.
-        instance.barFloatingStyle(undefined);
-        return;
-      }
-      instance.barFloatingStyle(DockBarMaterial.floatingStyle(
-        this.bottomMargin, this.hideMask, this.darkMode,
-        0, this.handedness));
+    if (this.rail) {
+      // The side rail replaces the floating bar; clear its mask and margins too.
+      instance.barFloatingStyle(undefined);
+      return;
     }
+    instance.barFloatingStyle(DockBarMaterial.floatingStyle(
+      this.bottomMargin, this.hideMask, this.darkMode,
+      0, this.handedness));
   }
 }

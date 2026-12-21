@@ -14,7 +14,7 @@ export class CompatibleLightModifier implements AttributeModifier<CommonAttribut
   }
 
   applyNormalAttribute(instance: CommonAttribute): void {
-    if (this.enabled && deviceInfo.apiAvailable('26.0.0') && !deviceInfo.apiAvailable('27.0.0')) {
+    if (this.enabled && !deviceInfo.apiAvailable('27.0.0')) {
       try {
         ImmersiveLightFeedback.apply(instance, this.radius, this.panel);
       } catch (_) {

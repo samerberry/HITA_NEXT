@@ -208,7 +208,7 @@ test('panel bubbling cannot double the control glow; cancellation, hiding and re
 });
 
 test('new light binding evaluates native drawing only on API 26, including hardware fallbacks', () => {
-  for (const api of [23, 24, 25, 26, 27, 28]) {
+  for (const api of [26, 27, 28]) {
     const native = {};
     let calls = 0;
     Object.defineProperty(native, 'ImmersiveLightFeedback', { get() {

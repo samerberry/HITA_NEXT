@@ -195,8 +195,8 @@ test('latched grid drags reject native horizontal page gestures but retain verti
   assert.match(home, /this\.timetableDateBottom = \(newValue\.globalPosition\.y as number\) \+ \(newValue\.height as number\)/);
 });
 
-test('news, notices and the timetable fade content scrolling under their headers', () => {
-  for (const file of ['pages/NewsPage.ets', 'pages/NoticesPage.ets', 'pages/PortalsPage.ets']) {
+test('portals, notices and the timetable fade content scrolling under their headers', () => {
+  for (const file of ['pages/NoticesPage.ets', 'pages/PortalsPage.ets']) {
     const source = read(file);
     assert.match(source, /HeaderFadeMask\(\{ maskOpacity: this\.fadeOpacity/, file);
     assert.match(source, /\.onDidScroll\(\(\) => \{\s*this\.fadeOpacity = HeaderFade\.opacity\(/, file);

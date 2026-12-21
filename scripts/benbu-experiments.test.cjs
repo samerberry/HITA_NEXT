@@ -242,7 +242,7 @@ test('the experimental table is found inside layout tables just as with Android 
   assert.equal(courses[0].startTime, '15:40');
 });
 
-test('native HTTP exposes redirect location and all Set-Cookie values with API 23 redirect control', async () => {
+test('native HTTP exposes redirect location and all Set-Cookie values with API 26 redirect control', async () => {
   nativeRequests.length = 0;
   nativeResponse = { responseCode: 302, result: '', header: {
     Location: '/sso/callback', 'Set-Cookie': ['JSESSIONID=lab; Path=/', 'route=node; Path=/']

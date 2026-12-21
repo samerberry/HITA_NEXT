@@ -38,7 +38,7 @@ export class BenbuExperimentService {
     return headers;
   }
 
-  /** Follow each SSO hop explicitly: API 23 does not provide a shared HTTP cookie jar. */
+  /** Follow each SSO hop explicitly: the requests do not share an HTTP cookie jar. */
   private static async getWithCookies(target: string, session: EasSession,
     jars: Map<string, Map<string, string>>, timeoutMs: number): Promise<EasApiResponse> {
     const deadline: number = Date.now() + timeoutMs;

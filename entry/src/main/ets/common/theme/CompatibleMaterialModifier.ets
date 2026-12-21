@@ -1,4 +1,3 @@
-import { deviceInfo } from '@kit.BasicServicesKit';
 import lazy { HeaderMaterial } from './ImmersiveHeaderMaterial';
 
 export class CompatibleMaterialModifier implements AttributeModifier<CommonAttribute> {
@@ -18,14 +17,12 @@ export class CompatibleMaterialModifier implements AttributeModifier<CommonAttri
   }
 
   applyNormalAttribute(instance: CommonAttribute): void {
-    if (deviceInfo.apiAvailable('26.0.0')) {
-      if (this.enabled) {
-        HeaderMaterial.apply(instance, this.fallbackColor, this.blueSurface, this.tint, this.shadow);
-      }
+    if (this.enabled) {
+      HeaderMaterial.apply(instance, this.fallbackColor, this.blueSurface, this.tint, this.shadow);
     }
   }
 
   static foreground(fallbackColor: ResourceColor): ResourceColor {
-    return deviceInfo.apiAvailable('26.0.0') ? $r('sys.color.ohos_id_color_text_primary') : fallbackColor;
+    return $r('sys.color.ohos_id_color_text_primary');
   }
 }

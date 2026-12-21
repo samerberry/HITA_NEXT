@@ -18,7 +18,7 @@ function dock({ model = 'Pura 80', deviceType = 'phone', capable = true,
   }).outputText;
   const mod = { exports: {} }, loads = [], logs = [];
   new Function('require', 'module', 'exports', '$r', 'canIUse', compiled)(name => {
-    if (name === '@kit.BasicServicesKit') return { deviceInfo: { productModel: model, deviceType, sdkApiVersion: 23 } };
+    if (name === '@kit.BasicServicesKit') return { deviceInfo: { productModel: model, deviceType, sdkApiVersion: 26 } };
     if (name === '@kit.PerformanceAnalysisKit') return { hilog: { warn: (...args) => logs.push(args) } };
     if (name === './XiaoyiAssistantEntry') { loads.push(name); return load(); }
     throw new Error('Unexpected runtime dependency: ' + name);
@@ -51,7 +51,7 @@ test('unsupported devices do not load the native module', async () => {
   }
 });
 
-test('supported API 23 phones and tablets keep the native builder without raising the minimum API', async () => {
+test('supported API 26 phones and tablets keep the native builder without raising the minimum API', async () => {
   for (const deviceType of ['phone', 'tablet']) {
     const builder = { builder() {} };
     const h = dock({ deviceType, load: async () => ({ createXiaoyiAssistantBuilder: () => builder }) });

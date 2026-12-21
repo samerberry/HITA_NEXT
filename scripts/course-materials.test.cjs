@@ -34,7 +34,7 @@ function pickerCompatibility(api, supported) {
 test('course picker materials are restricted to supported API 26 devices and requested surfaces', () => {
   const onAccept = () => {};
   const options = Object.freeze({ range: ['A', 'B'], selected: 1, canLoop: false, onAccept });
-  for (const api of [23, 24, 25, 26, 27, 28]) {
+  for (const api of [26, 27, 28]) {
     for (const supported of [false, true]) {
       const { Picker, calls } = pickerCompatibility(api, supported);
       const enabled = api === 26 && supported;
@@ -148,8 +148,8 @@ function segment(api, immersive = false, material) {
   return { component, nativeCalls, render() { component.build(); return { options, width }; } };
 }
 
-test('both course modes use one native segment with authoritative selected indices on API 23-25', () => {
-  for (const api of [23, 24, 25, 27]) {
+test('both course modes use one native segment with authoritative selected indices on later APIs', () => {
+  for (const api of [27]) {
     for (const labels of [['具体时间', '按节次'], ['单日', '每周']]) {
       const h = segment(api);
       h.component.labels = labels;

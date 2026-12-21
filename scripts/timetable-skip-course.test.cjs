@@ -37,7 +37,7 @@ function harness() {
       showToast: options => state.toasts.push(options.message)
     })
   };
-  const binding = slice(home, '.bindSheet($$this.activeSheetVisible,', '\n  @Builder\n  compatibleDock()');
+  const binding = slice(home, '.bindSheet($$this.activeSheetVisible,', '\n  @Builder\n  activeSheet()');
   const disappear = binding.match(/onDisappear: \(\) => \{([\s\S]*?)\n      \}/)[1];
   const panCancel = home.match(/\.onActionCancel\(\(\) => \{\n(\s*if \(!this\.timetableAnimating\)[\s\S]*?)\n            \}\)/)[1];
   const code = `class Home {

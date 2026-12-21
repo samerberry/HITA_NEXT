@@ -19,7 +19,7 @@ export struct CourseModeSegment {
   }
 
   build() {
-    if (deviceInfo.apiAvailable('26.0.0') && !deviceInfo.apiAvailable('27.0.0')) {
+    if (!deviceInfo.apiAvailable('27.0.0')) {
       CourseControlHost({ barHeight: 44, onPressingChanged: this.onControlPressingChanged }) {
         ImmersiveCourseModeSegment({
           labels: this.labels, selectedIndex: this.selectedIndex, onSelect: this.onSelect

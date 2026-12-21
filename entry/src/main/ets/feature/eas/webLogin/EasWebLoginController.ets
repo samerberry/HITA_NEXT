@@ -13,8 +13,6 @@
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { http } from '@kit.NetworkKit';
-import { deviceInfo } from '@kit.BasicServicesKit';
-import { LegacyCookieReader } from './LegacyCookieReader';
 import { EasCampus, EasSession } from '../EasSession';
 import {
   EasCampusConfig,
@@ -1035,7 +1033,7 @@ export class EasWebLoginController {
     ];
     for (let i = 0; i < urls.length; i++) {
       EasWebLoginController.mergePutIfAbsent(cookies,
-        parseCookiesHeader(await EasWebLoginController.tryFetchCookieWithPartitioned(urls[i], this.lastUrl)));
+        parseCookiesHeader(await EasWebLoginController.tryFetchCookieWithPartitioned(urls[i])));
     }
     hilog.info(DOMAIN, TAG, 'Weihai browser cookie merge keys=%{public}s',
       EasWebLoginController.cookieKeys(cookies));
@@ -1052,7 +1050,7 @@ export class EasWebLoginController {
       // Read the cookies ArkWeb would actually send to the two business endpoints.
       const probes: string[] = [base + '/user/me', base + '/component/querydangqianxnxq'];
       const headers: string[] = await Promise.all(probes.map((probe: string): Promise<string> =>
-        EasWebLoginController.tryFetchCookieWithPartitioned(probe, url)));
+        EasWebLoginController.tryFetchCookieWithPartitioned(probe)));
       const termCookies: Map<string, string> = parseCookiesHeader(headers[1]);
       parseCookiesHeader(headers[0]).forEach((value: string, key: string) => {
         if (termCookies.get(key) === value) out.set(key, value);
@@ -1068,7 +1066,7 @@ export class EasWebLoginController {
       }
     }
     const headers: string[] = await Promise.all(urls.map((probe: string): Promise<string> =>
-      EasWebLoginController.tryFetchCookieWithPartitioned(probe, url)));
+      EasWebLoginController.tryFetchCookieWithPartitioned(probe)));
     for (let i = 0; i < urls.length; i++) {
       EasWebLoginController.mergePutIfAbsent(out, parseCookiesHeader(headers[i]));
     }
@@ -1389,7 +1387,7 @@ export class EasWebLoginController {
     return new Promise<string>((resolve) => {
       const timer: number = setTimeout(() => resolve(''), 3000);
       try {
-        const result: Promise<string> = partitioned && deviceInfo.apiAvailable('26.0.0') ?
+        const result: Promise<string> = partitioned ?
           webview.WebCookieManager.fetchCookie(url, false, true) :
           webview.WebCookieManager.fetchCookie(url);
         result.then((value: string) => {
@@ -1405,21 +1403,10 @@ export class EasWebLoginController {
       }
     });
   }
-  static async tryFetchCookieWithPartitioned(url: string, topLevelUrl: string = url): Promise<string> {
-    let includePartitioned: boolean = false;
-    try {
-      includePartitioned = deviceInfo.apiAvailable('26.0.0');
-    } catch (e) {}
-    if (!includePartitioned) {
-      const legacy: string[] = await Promise.all([
-        EasWebLoginController.tryFetchCookie(url),
-        LegacyCookieReader.read(url, topLevelUrl)
-      ]);
-      return LegacyCookieReader.merge(legacy[0], legacy[1]);
-    }
+  static async tryFetchCookieWithPartitioned(url: string): Promise<string> {
     const values: string[] = await Promise.all([
       EasWebLoginController.tryFetchCookie(url),
-      includePartitioned ? EasWebLoginController.tryFetchCookie(url, true) : Promise.resolve('')
+      EasWebLoginController.tryFetchCookie(url, true)
     ]);
     return values[1].length > 0 && values[1] !== values[0] ?
       values[0] + '; ' + values[1] : values[0];

@@ -100,7 +100,6 @@ test('vertical rail: the press light maps the rail length onto the shared 0-212 
 test('wiring: the rail replaces the bottom dock and every surface keeps clear of it', () => {
   const home = read('pages/Home.ets');
   assert.match(home, /if \(this\.railMode\(\)\) \{\s*this\.dockRail\(\);\s*\} else \{\s*this\.splitDock\(\);/);
-  assert.match(home, /if \(this\.railMode\(\)\) \{\s*this\.dockRail\(\);\s*\} else \{\s*this\.compatibleDock\(\);/);
   assert.match(home, /\.barHeight\(0\)/);
   assert.doesNotMatch(home, /new CompatibleDockModifier/);
   assert.match(home, /return this\.railMode\(\) \? this\.navBarInset : 64 \+ this\.navBarInset;/);
@@ -125,7 +124,7 @@ test('wiring: the rail replaces the bottom dock and every surface keeps clear of
   assert.equal(home.split('.tabPage(0, COLOR_SURFACE, this.railGutter(), this.railGutter())').length - 1, 2);
   assert.match(home, /TimetableFloatingActions\(\{[\s\S]*?leftInset: this\.floatingActionsInGutter\(\) \? 0 : this\.railGutter\(\),\s*rightInset: this\.floatingActionsInGutter\(\) \? 0 : this\.railGutter\(\),/);
   // The rail keeps hold-to-slide and the API 26 light, laid out along its height.
-  const rail = home.slice(home.indexOf('  dockRail() {'), home.indexOf('  compatibleDock() {'));
+  const rail = home.slice(home.indexOf('  dockRail() {'), home.indexOf('  activeSheet() {'));
   assert.match(rail, /this\.updateDockBounds\(area, 4, true\)/);
   assert.match(rail, /this\.observeDockTouch\(event, true\)/);
   // Drawn upright on its own canvas: a rotated 212×56 canvas was squeezed by the 56 vp column first.
@@ -138,9 +137,9 @@ test('wiring: the rail replaces the bottom dock and every surface keeps clear of
   // so the API 26+ capsule is hosted in a native title region enlarged for its shadow.
   const railUi = read('common/components/DockRail.ets');
   const host = railUi.slice(railUi.indexOf('  build() {'));
-  assert.match(host, /if \(this\.systemGlass\) \{[\s\S]*?ImmersiveHeader\(\{ barHeight: DOCK_WIDTH \+ RAIL_OVERFLOW \* 2 \}\) \{[\s\S]*?this\.capsule\(\);/);
+  assert.match(host, /ImmersiveHeader\(\{ barHeight: DOCK_WIDTH \+ RAIL_OVERFLOW \* 2 \}\) \{[\s\S]*?this\.capsule\(\);/);
   assert.ok(host.includes('.position({ x: -RAIL_OVERFLOW, y: -RAIL_OVERFLOW })'));
-  assert.match(host, /\} else \{\s*this\.capsule\(\);/);
+  assert.doesNotMatch(host, /\} else \{\s*this\.capsule\(\);/);
   assert.ok(railUi.includes('.attributeModifier(new CompatibleRailModifier(this.darkMode))'));
   // The rail retains the default material shadow inside its enlarged title host.
   const glass = read('common/theme/ImmersiveDockModifier.ets');
@@ -210,16 +209,16 @@ test('evening / return buttons sit beside a rail on their edge and fully clear i
   assert.ok(ui.includes('.translate({ x: this.travel(this.frame.returnX), y: -this.frame.returnLift })'));
 });
 
-test('rail glass: native material on API 26+, API 23 blur otherwise; native bar stands down', () => {
+test('rail glass: native material on API 26+, blur on unsupported hardware; native bar stands down', () => {
   const rail = read('common/theme/CompatibleRailModifier.ets');
   assert.match(rail, /import lazy \{ DockBarMaterial \}/);
-  assert.match(rail, /if \(deviceInfo\.apiAvailable\('26\.0\.0'\)\) \{\s*if \(DockBarMaterial\.applyRail/);
+  assert.match(rail, /if \(DockBarMaterial\.applyRail/);
   assert.match(rail, /backgroundEffect\(\{/);
   const dock = read('common/theme/CompatibleDockModifier.ets');
   assert.match(dock, /if \(this\.rail\) \{[\s\S]*?instance\.barFloatingStyle\(undefined\);\s*return;/);
   const view = read('common/components/DockRail.ets');
   assert.match(view, /'今日', 0\)[\s\S]*'时间表', 1\)[\s\S]*'更多', 2\)/);
-  assert.match(view, /blendMode\(BlendMode\.DIFFERENCE, BlendApplyType\.OFFSCREEN\)/);
+  assert.doesNotMatch(view, /blendMode\(BlendMode\.DIFFERENCE, BlendApplyType\.OFFSCREEN\)/);
 });
 
 test('rail selection only highlights the icon, like the native bottom bar', () => {
@@ -233,7 +232,7 @@ test('rail selection only highlights the icon, like the native bottom bar', () =
 
 test('bottom navigation, assistant and light share one grip transform', () => {
   const home = read('pages/Home.ets');
-  const shared = home.slice(home.indexOf('  splitDock() {'), home.indexOf('  compatibleDock() {'));
+  const shared = home.slice(home.indexOf('  splitDock() {'), home.indexOf('  activeSheet() {'));
   assert.match(shared, /Stack\([\s\S]*?SplitDock\([\s\S]*?DockLightOverlay\([\s\S]*?\.id\(DOCK_GROUP_ID\)/);
   assert.match(shared, /\.translate\(\{ x: this\.bottomDockOffset\(\) \+\s*\(this\.assistantDockVisible \? 0 : \(DOCK_NAV_WIDTH - DOCK_WIDTH\) \/ 2\)/);
   assert.match(shared, /\.margin\(\{ bottom: HitaDesign\.spaceSm \+ this\.navBarInset \}\)/);

@@ -186,12 +186,12 @@ test('cancelled Dock gestures skip further history work but still process releas
   assert.deepEqual(click(guard), [1]);
 });
 
-test('Home wires both renderers through the release target and deferred change guard', () => {
+test('Home wires native navigation through the release target and deferred change guard', () => {
   const home = fs.readFileSync(path.join(root, 'pages/Home.ets'), 'utf8');
   assert.match(home, /onContentWillChange[\s\S]*?return this\.dockNavigation\.allowsChange\(comingIndex\)/);
   assert.match(home, /onTabBarClick[\s\S]*?this\.requestDockClick\(index\)/);
   assert.match(home, /onSelect:[\s\S]*?this\.requestDockClick\(index\)/);
-  assert.match(home, /onDockTouch:[\s\S]*?this\.observeDockTouch\(event, true\)/);
+  assert.match(home, /onRailTouch:[\s\S]*?this\.observeDockTouch\(event, true\)/);
   assert.match(home, /releaseTarget\(\)[\s\S]*?this\.requestDockClick\(target\)/);
   assert.match(home, /setTimeout\(\(\) => \{\s*this\.dockNavigation\.commitClick/);
   // dock 提交路径一次；提醒通知深链打开课表再切换一次。

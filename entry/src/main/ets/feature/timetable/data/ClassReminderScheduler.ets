@@ -1,6 +1,6 @@
 import { common, wantAgent } from '@kit.AbilityKit';
 import { reminderAgentManager } from '@kit.BackgroundTasksKit';
-import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EasEventItem, EasEventType } from '../../../common/model/timetable/TimetableModels';
@@ -115,7 +115,7 @@ export class ClassReminderScheduler {
         displayed++;
       }
     }
-    const quota = deviceInfo.apiAvailable('26.0.0') ? 64 : 30;
+    const quota = 64;
     const capacity = Math.max(0, quota - (active.length - owned.length) - displayed);
     const unhandled = plans.filter((p: PlannedReminder): boolean => !history.has(p.key));
     const due = unhandled.filter((p: PlannedReminder): boolean => p.dueAt <= now);

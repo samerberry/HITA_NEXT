@@ -176,7 +176,7 @@ export struct WidgetBackgroundPage {
   }
 
   private usesApi26ImmersiveControls(): boolean {
-    return deviceInfo.apiAvailable('26.0.0') && !deviceInfo.apiAvailable('27.0.0');
+    return !deviceInfo.apiAvailable('27.0.0');
   }
 
   private frameHeight(): number {
@@ -547,11 +547,11 @@ export struct WidgetBackgroundPage {
   cardFace() {
     Column() {
       if (this.activeKind === WidgetKind.WEEK) {
-        WeekCardFace({ dimension: this.activeSize, highlight: deviceInfo.sdkApiVersion >= 26, hasBackground: !!this.sourceUri,
+        WeekCardFace({ dimension: this.activeSize, highlight: true, hasBackground: !!this.sourceUri,
           week: this.activeSize === WidgetSize.WIDE ? this.sampleWeek : this.sampleCalendar,
           selectedDay: this.activeSize === WidgetSize.WIDE ? this.sampleWeek.today : this.sampleCalendar.today })
       } else {
-        StudyCardFace({ dimension: this.activeSize, highlight: deviceInfo.sdkApiVersion >= 26, courseOnly: this.activeKind === WidgetKind.COUNTDOWN,
+        StudyCardFace({ dimension: this.activeSize, highlight: true, courseOnly: this.activeKind === WidgetKind.COUNTDOWN,
           course: this.sampleCourse, todaySchedule: this.sampleCalendar })
       }
     }

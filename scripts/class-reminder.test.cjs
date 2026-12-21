@@ -284,16 +284,15 @@ test('OS inventory recovers missing local records and missing future agents with
 
 test('respects OS quota by fire time, reserves other features’ slots and refills when slots free up', async t => {
   const h = await setup(t); await h.store.saveEnabled(true); await h.store.saveExamEnabled(true);
-  h.state.api = 23;
+  h.state.api = 26;
   h.agentRows.set(1000, { groupId: 'other-feature', notificationId: 1 });
   h.state.events = Array.from({ length: 80 }, (_, i) => h.event('c' + i, 180 + i));
   h.state.events.push(h.event('exam', 240, { type: 'EXAM' }));
-  await h.sync(); assert.equal(h.agentRows.size, 30); assert.ok(h.agentRows.has(1000));
+  await h.sync(); assert.equal(h.agentRows.size, 64); assert.ok(h.agentRows.has(1000));
   assert.ok(h.reqs().some(r => r.wantAgent?.parameters.hitaReminderEventId === 'exam'));
-  assert.ok(!h.reqs().some(r => r.wantAgent?.parameters.hitaReminderEventId === 'c28'));
+  assert.ok(!h.reqs().some(r => r.wantAgent?.parameters.hitaReminderEventId === 'c62'));
   h.state.events.shift(); await h.sync();
-  assert.ok(h.reqs().some(r => r.wantAgent?.parameters.hitaReminderEventId === 'c28'));
-  h.state.api = 26; await h.sync(); assert.equal(h.agentRows.size, 64);
+  assert.ok(h.reqs().some(r => r.wantAgent?.parameters.hitaReminderEventId === 'c62'));
   await h.store.saveEnabled(false); await h.store.saveExamEnabled(false); await h.sync();
   assert.deepEqual([...h.agentRows.keys()], [1000]);
 });

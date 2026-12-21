@@ -28,19 +28,6 @@ function compatible(api) {
   return { Modifier: mod.exports.CompatibleMaterialModifier, calls };
 }
 
-test('API 23-25 leave every legacy surface and foreground unchanged without touching new APIs', () => {
-  for (const api of [23, 24, 25]) {
-    const { Modifier, calls } = compatible(api);
-    const instance = new Proxy({}, { get() { throw new Error('legacy UI must not be modified'); } });
-    for (const color of ['blue', 'transparent', { id: 123 }]) {
-      new Modifier(color).applyNormalAttribute(instance);
-      new Modifier(color, true).applyNormalAttribute(instance);
-      assert.equal(Modifier.foreground(color), color);
-    }
-    assert.deepEqual(calls, []);
-  }
-});
-
 test('API 26 and newer apply material to the actual UI node and use invertible foreground resources', () => {
   for (const api of [26, 27]) {
     const { Modifier, calls } = compatible(api);
@@ -54,18 +41,18 @@ test('API 26 and newer apply material to the actual UI node and use invertible f
 });
 
 test('course tints reach the native material only on supported API levels', () => {
-  for (const api of [23, 24, 25, 26, 27]) {
+  for (const api of [26, 27]) {
     const { Modifier, calls } = compatible(api);
     const instance = {};
     const base = 0xFF346541;
     const tint = 0xE6346541;
     new Modifier(base, true, true, tint).applyNormalAttribute(instance);
-    assert.deepEqual(calls, api >= 26 ? [[instance, base, true, tint, undefined]] : []);
+    assert.deepEqual(calls, [[instance, base, true, tint, undefined]]);
   }
 });
 
 test('disabled control modifiers leave the node untouched even on API 26 and newer', () => {
-  for (const api of [23, 26, 27]) {
+  for (const api of [26, 27]) {
     const { Modifier, calls } = compatible(api);
     const instance = new Proxy({}, { get() { assert.fail('disabled material must not modify attributes'); } });
     new Modifier('legacy', false, false).applyNormalAttribute(instance);
@@ -206,14 +193,14 @@ test('later APIs retain the original native white light instead of the API 26 an
   }
 });
 
-test('title hosts only instantiate Navigation on API 26 and retain the original builder on API 23-25', () => {
+test('title hosts use Navigation unless material is disabled', () => {
   const source = read('common/components/ImmersiveHeader.ets')
     .replace('@Component', '')
     .replace('export struct', 'export class')
     .replace(/@(Prop|BuilderParam) /g, '')
     .replace('Navigation() {}', 'Navigation()');
-  for (const [api, enabled] of [[23, true], [24, true], [25, true], [26, true], [27, true],
-    [23, false], [26, false], [27, false]]) {
+  for (const [api, enabled] of [[26, true], [27, true],
+    [26, false], [27, false]]) {
     let title;
     let renders = 0;
     const calls = [];
@@ -232,7 +219,7 @@ test('title hosts only instantiate Navigation on API 26 and retain the original 
     header.materialEnabled = enabled;
     header.content = () => { renders++; };
     header.build();
-    if (api < 26 || !enabled) {
+    if (!enabled) {
       assert.equal(renders, 1);
       assert.deepEqual(calls, []);
     } else {
@@ -267,20 +254,17 @@ test('news floats its original full-width dock without extending the title blur 
   const page = read('pages/NewsPage.ets');
   assert.match(page, /import lazy \{ ImmersiveNewsLayout \}/);
   assert.match(page, /import lazy \{ ImmersiveNewsTabs \}/);
-  assert.match(page, /if \(deviceInfo\.apiAvailable\('26\.0\.0'\)\) \{\s*ImmersiveNewsLayout/);
-  assert.match(page, /else \{\s*this\.headerContent\(\);\s*this\.dockContent\(\);\s*this\.newsList\(\);/);
-  const dock = page.slice(page.indexOf('  dockContent()'), page.indexOf('  segment('));
+  assert.match(page, /ImmersiveNewsLayout/);
+  const dock = page.slice(page.indexOf('  dockContent()'), page.indexOf('  newsList('));
   assert.match(dock, /\.width\('100%'\)/);
   assert.match(dock, /padding\(\{ left: 16, right: 16, bottom: 8 \}\)/);
   assert.doesNotMatch(dock, /252|HeaderFadeMask/);
-  assert.match(dock, /if \(deviceInfo\.apiAvailable\('26\.0\.0'\)\) \{\s*ImmersiveNewsTabs/);
+  assert.match(dock, /ImmersiveNewsTabs/);
   assert.match(dock, /selectedIndex: this\.selected/);
   assert.match(dock, /onSelect: \(index: number\) => \{ this\.selectTab\(index\); \}/);
-  assert.match(dock, /else \{\s*Row\(\{ space: 4 \}\)/);
   assert.match(page, /titleHeight: 60 \+ this\.statusBarInset/);
   assert.match(page, /dock: \(\) => \{ this\.dockContent\(\); \}/);
   assert.match(page, /ListItem\(\) \{\s*Column\(\)\.height\(112 \+ this\.statusBarInset\)/);
-  assert.match(page, /if \(!deviceInfo\.apiAvailable\('26\.0\.0'\)\) \{\s*HeaderFadeMask/);
   const layout = read('common/components/ImmersiveNewsLayout.ets');
   assert.match(layout, /Stack\(\{ alignContent: Alignment\.Top \}\)/);
   assert.match(layout, /Column\(\) \{\s*this\.content\(\)/);

@@ -138,7 +138,7 @@ test('background editor uses a size segment and gates immersive materials and li
   assert.match(page, /CourseControlHost\(\{ barHeight: 40, itemWeight: 1 \}\) \{\s*ImmersiveFollowButton\(\{ label: label, isEnabled: !this\.busy, onPress: action \}\)/);
   assert.match(page, /CourseControlHost\(\{ barHeight: 40 \}\) \{\s*ImmersiveFollowButton\(\{\s*label: this\.busy \? '正在读取…' : '从图库选择'/);
   assert.equal((page.match(/if \(this\.usesApi26ImmersiveControls\(\)\) \{\s*(\/\/.*\s*)?(Column\(\) \{\s*)?CourseControlHost/g) || []).length, 2);
-  assert.match(page, /apiAvailable\('26\.0\.0'\) && !deviceInfo\.apiAvailable\('27\.0\.0'\)/);
+  assert.match(page, /!deviceInfo\.apiAvailable\('27\.0\.0'\)/);
   assert.match(page, /borderRadius\(HitaDesign\.cardRadius \* this\.frameWidth\(\) \/ this\.nominalWidth\(\)\)/);
   assert.match(page, /WeekCardFace\(\{ dimension: this\.activeSize/);
   assert.match(page, /StudyCardFace\(\{ dimension: this\.activeSize/);

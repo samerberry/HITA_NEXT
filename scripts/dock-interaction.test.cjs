@@ -152,8 +152,8 @@ test('a tap draws from the selected page and commits only after release dispatch
   assert.equal(h.page.dockHolding, false, 'the cancelled hold timer cannot brighten the released dock');
 });
 
-test('holds keep API 26 light active and release at the final icon on both renderers', () => {
-  for (const api of [23, 24, 25, 26, 27, 28]) {
+test('holds keep API 26 light active and release at the final icon on native navigation', () => {
+  for (const api of [26, 27, 28]) {
     const h = harness({ api });
     h.touch(TouchType.Down, 35);
     h.advance(179);
@@ -255,7 +255,7 @@ test('taps use native item indices even before dock geometry is available', () =
 });
 
 test('long press selection uses layout bounds when child touch coordinates are misleading', () => {
-  for (const api of [23, 26]) {
+  for (const api of [26, 27]) {
     for (const target of [0, 1, 2]) {
       const h = harness({ api, localPoint: { x: 2, y: 2 } });
       h.touch(TouchType.Down, 106);
@@ -284,27 +284,6 @@ test('repeated timestamps do not freeze hold motion or the next gesture', () => 
   h.advance(0);
   assert.deepEqual(h.changes, [2, 1]);
   assert.deepEqual(h.lights, [[2, 1]]);
-});
-
-test('older APIs never transfer or stop new light effects during taps, holds or lifecycle cleanup', () => {
-  for (const api of [23, 24, 25]) {
-    const h = harness({ api });
-    h.touch(TouchType.Down, 106);
-    h.advance(60);
-    h.touch(TouchType.Up, 106);
-    h.page.requestDockClick(1);
-    h.advance(0);
-    h.touch(TouchType.Down, 106);
-    h.advance(220);
-    h.touch(TouchType.Move, 177);
-    h.touch(TouchType.Up, 177);
-    h.advance(0);
-    h.page.resetDockInteraction();
-    assert.deepEqual(h.changes, [1, 2]);
-    assert.deepEqual(h.lights, []);
-    assert.deepEqual(h.stoppedLights, []);
-    assert.equal(h.page.dockHolding, false);
-  }
 });
 
 test('held feedback uses the shared continuous envelope, follows scrubbing, and fades after release', () => {

@@ -217,7 +217,7 @@ test('a late news response cannot update a page that was closed', async () => {
 test('news contains only the two news categories, with no campus links or portal tab', () => {
   const news = read('pages/NewsPage.ets');
   assert.doesNotMatch(news, /PORTAL_TAB|portalScroller|portalList|portalItems|常用入口|CampusPortal|NewsPortal/);
-  assert.match(news, /ForEach\(NewsService\.CATEGORIES/);
+  assert.match(read('common/components/ImmersiveNewsTabs.ets'), /NewsService\.CATEGORIES\.map/);
   assert.match(news, /this\.newsList\(\)/);
   assert.match(news, /accessibilityText\('刷新'\)/);
   assert.match(news, /Text\('博客与通知'\)/);

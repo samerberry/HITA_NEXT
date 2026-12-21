@@ -287,7 +287,7 @@ function observerHarness(options = {}) {
   const mod = { exports: {} };
   new Function('require', 'module', 'exports', 'setTimeout', 'clearTimeout', 'canIUse', 'console',
     compile(read('feature/timetable/data/HoldingHandObserver.ets')))(name => {
-    if (name === '@kit.BasicServicesKit') return { deviceInfo: { sdkApiVersion: options.api ?? 23 } };
+    if (name === '@kit.BasicServicesKit') return { deviceInfo: { sdkApiVersion: options.api ?? 26 } };
     if (name === '@kit.MultimodalAwarenessKit') return { motion };
     throw new Error(name);
   }, mod, mod.exports, timer.setTimeout, timer.clearTimeout, () => options.supported !== false, { warn() {} });
@@ -296,8 +296,8 @@ function observerHarness(options = {}) {
   return { observer, start, sides, subscriptions, removals, timer };
 }
 
-test('unsupported API, missing capability, unsupported models and service errors keep the right fallback', () => {
-  for (const options of [{ api: 19 }, { supported: false }, { error: 801 }, { error: 201 }, { error: 31500001 }]) {
+test('missing capability, unsupported models and service errors keep the right fallback', () => {
+  for (const options of [{ supported: false }, { error: 801 }, { error: 201 }, { error: 31500001 }]) {
     const h = observerHarness(options); h.start(); h.start();
     assert.deepEqual(h.sides, [false]);
     assert.equal(h.subscriptions.length, 0);
@@ -305,8 +305,8 @@ test('unsupported API, missing capability, unsupported models and service errors
   }
 });
 
-test('supported API 23+ devices subscribe exactly once and debounce unstable grips', () => {
-  for (const api of [23, 24, 25, 26, 27]) {
+test('supported API 26+ devices subscribe exactly once and debounce unstable grips', () => {
+  for (const api of [26, 27]) {
     const h = observerHarness({ api }); h.start(); h.start();
     assert.equal(h.subscriptions.length, 1);
     assert.equal(h.subscriptions[0].type, 'holdingHandChanged');
@@ -321,7 +321,7 @@ test('supported API 23+ devices subscribe exactly once and debounce unstable gri
 });
 
 test('the dock variant reports subscription and centres itself instead of falling back right', () => {
-  for (const options of [{ api: 19 }, { supported: false }, { error: 801 }, { error: 201 }]) {
+  for (const options of [{ supported: false }, { error: 801 }, { error: 201 }]) {
     const h = observerHarness(options);
     let unavailable = 0;
     assert.equal(h.observer.start(left => h.sides.push(left), () => unavailable++), false);

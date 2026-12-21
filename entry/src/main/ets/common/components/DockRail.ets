@@ -1,4 +1,3 @@
-import { deviceInfo } from '@kit.BasicServicesKit';
 import { HitaDesign } from '../theme/HitaDesign';
 import { CompatibleRailModifier } from '../theme/CompatibleRailModifier';
 import { ImmersiveHeader } from './ImmersiveHeader';
@@ -19,15 +18,10 @@ export struct DockRail {
   onSelect: (index: number) => void = () => {};
   onRailTouch: (event: TouchEvent) => void = () => {};
   onRailAreaChanged: (area: Area) => void = () => {};
-  /** API 26+ glass inverts its own foreground; older blur relies on a difference blend. */
-  private systemGlass: boolean = deviceInfo.apiAvailable('26.0.0');
 
   private glyphColor(index: number): ResourceColor {
-    if (this.systemGlass) {
-      return this.selectedIndex === index ? $r('sys.color.ohos_id_color_text_primary') :
-        $r('sys.color.ohos_id_color_text_secondary');
-    }
-    return this.selectedIndex === index ? '#FFFFFFFF' : '#B8FFFFFF';
+    return this.selectedIndex === index ? $r('sys.color.ohos_id_color_text_primary') :
+      $r('sys.color.ohos_id_color_text_secondary');
   }
 
   @Builder
@@ -62,13 +56,7 @@ export struct DockRail {
   capsule() {
     Stack({ alignContent: Alignment.Top }) {
       Column({ space: HitaDesign.spaceSm }) {
-        if (this.systemGlass) {
-          this.items();
-        } else {
-          Column({ space: HitaDesign.spaceSm }) { this.items() }
-            .width('100%')
-            .blendMode(BlendMode.DIFFERENCE, BlendApplyType.OFFSCREEN);
-        }
+        this.items();
       }
       .width(DOCK_RAIL_THICKNESS)
       .height(dockItemCenter(2, RAIL_PADDING) - dockItemCenter(0, RAIL_PADDING) + DOCK_RAIL_THICKNESS)
@@ -77,13 +65,7 @@ export struct DockRail {
       .attributeModifier(new CompatibleRailModifier(this.darkMode));
       if (this.assistant) {
         Stack() {
-          if (this.systemGlass) {
-            AssistantDockItem({ glyphTint: this.glyphColor(-1) }).height(HitaDesign.buttonHeight);
-          } else {
-            AssistantDockItem({ glyphTint: this.glyphColor(-1) })
-              .height(HitaDesign.buttonHeight)
-              .blendMode(BlendMode.DIFFERENCE, BlendApplyType.OFFSCREEN);
-          }
+          AssistantDockItem({ glyphTint: this.glyphColor(-1) }).height(HitaDesign.buttonHeight);
         }
         .width(DOCK_RAIL_THICKNESS)
         .height(DOCK_RAIL_THICKNESS)
@@ -105,32 +87,28 @@ export struct DockRail {
    * on every side for the shadow while the rail keeps its own layout bounds.
    */
   build() {
-    if (this.systemGlass) {
-      Stack({ alignContent: Alignment.TopStart }) {
-        Column() {
-          ImmersiveHeader({ barHeight: DOCK_WIDTH + RAIL_OVERFLOW * 2 }) {
-            Column() {
-              this.capsule();
-            }
-            .width('100%')
-            .height(DOCK_WIDTH + RAIL_OVERFLOW * 2)
-            .padding(RAIL_OVERFLOW)
-            .clip(false)
-            .hitTestBehavior(HitTestMode.Transparent)
+    Stack({ alignContent: Alignment.TopStart }) {
+      Column() {
+        ImmersiveHeader({ barHeight: DOCK_WIDTH + RAIL_OVERFLOW * 2 }) {
+          Column() {
+            this.capsule();
           }
+          .width('100%')
+          .height(DOCK_WIDTH + RAIL_OVERFLOW * 2)
+          .padding(RAIL_OVERFLOW)
+          .clip(false)
+          .hitTestBehavior(HitTestMode.Transparent)
         }
-        .width(DOCK_RAIL_THICKNESS + RAIL_OVERFLOW * 2)
-        .height(DOCK_WIDTH + RAIL_OVERFLOW * 2)
-        .position({ x: -RAIL_OVERFLOW, y: -RAIL_OVERFLOW })
-        .clip(false)
-        .hitTestBehavior(HitTestMode.Transparent)
       }
-      .width(DOCK_RAIL_THICKNESS)
-      .height(this.assistant ? DOCK_WIDTH : DOCK_LEGACY_NAV_WIDTH)
+      .width(DOCK_RAIL_THICKNESS + RAIL_OVERFLOW * 2)
+      .height(DOCK_WIDTH + RAIL_OVERFLOW * 2)
+      .position({ x: -RAIL_OVERFLOW, y: -RAIL_OVERFLOW })
       .clip(false)
       .hitTestBehavior(HitTestMode.Transparent)
-    } else {
-      this.capsule();
     }
+    .width(DOCK_RAIL_THICKNESS)
+    .height(this.assistant ? DOCK_WIDTH : DOCK_LEGACY_NAV_WIDTH)
+    .clip(false)
+    .hitTestBehavior(HitTestMode.Transparent)
   }
 }

@@ -12,7 +12,7 @@ export struct AssistantDockItem {
   private loadGeneration: number = 0;
 
   private supportsAssistant(): boolean {
-    // API 23 emulator images advertise AgentKit even though agentKitHsp is absent.
+    // Some emulator images advertise AgentKit even though agentKitHsp is absent.
     // Avoid resolving that system HSP: its loader can abort before a catch runs.
     return !deviceInfo.productModel.toLowerCase().includes('emulator') &&
       (deviceInfo.deviceType === 'phone' || deviceInfo.deviceType === 'tablet') &&

@@ -1,4 +1,4 @@
-import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import lazy { motion } from '@kit.MultimodalAwarenessKit';
 
 export const HOLDING_HAND_STABLE_DELAY: number = 80;
@@ -14,7 +14,7 @@ export class HoldingHandObserver {
   start(onSide: (left: boolean) => void, onUnavailable?: () => void): boolean {
     if (this.started) return this.callback !== undefined;
     this.started = true;
-    if (deviceInfo.sdkApiVersion < 20 || !canIUse('SystemCapability.MultimodalAwareness.Motion')) {
+    if (!canIUse('SystemCapability.MultimodalAwareness.Motion')) {
       if (onUnavailable !== undefined) onUnavailable(); else onSide(false);
       return false;
     }

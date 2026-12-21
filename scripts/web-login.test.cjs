@@ -451,7 +451,7 @@ test('school login uses the actual Web with no native credential fields or prefi
   assert.match(login, /\.onLoadFinished\(/);
 });
 
-for (const api of [23, 26]) {
+for (const api of [26, 27]) {
   for (const campus of ['BENBU', 'WEIHAI', 'SHENZHEN']) {
     test(`${campus} API ${api}: controller waits for school verification and only its successful redirect completes login`, async () => {
       const h = setup(api);
@@ -779,25 +779,6 @@ test('a hung reset times out without leaving the Web disabled forever', async ()
   page.aboutToDisappear();
 });
 
-function storedCookie(overrides = {}) {
-  return { name: 'JSESSIONID', value: 'session', domain: 'jwts.hit.edu.cn', path: '/',
-    isSessionCookie: true, isSecure: true, isHttpOnly: true, expiresDate: '', samesitePolicy: 0, ...overrides };
-}
-
-test('API 23 supplements URL-scoped cookies without replacing the authoritative session', async () => {
-  const h = setup(23);
-  const { EasWebLoginController } = h.load('feature/eas/webLogin/EasWebLoginController.ets');
-  const calls = [];
-  h.state.fetchCookie = (...args) => { calls.push(args); return Promise.resolve('JSESSIONID=current'); };
-  h.state.fetchAllCookies = async () => [storedCookie({ value: 'stale' }), storedCookie({ name: 'ticket', value: 'extra' })];
-  assert.equal(await EasWebLoginController.tryFetchCookieWithPartitioned('https://jwts.hit.edu.cn/index'),
-    'JSESSIONID=current; ticket=extra');
-  assert.deepEqual(calls, [['https://jwts.hit.edu.cn/index']]);
-  assert.equal(h.state.allReads, 1);
-  assert.equal(h.state.syncReads, 0);
-  assert.equal(h.timers.size, 0);
-});
-
 test('API 26 keeps partition-aware native reads and never enumerates the old cookie store', async () => {
   const h = setup(26);
   const { EasWebLoginController } = h.load('feature/eas/webLogin/EasWebLoginController.ets');
@@ -808,44 +789,8 @@ test('API 26 keeps partition-aware native reads and never enumerates the old coo
   assert.equal(h.state.allReads, 0);
 });
 
-test('legacy cookie selection respects domain, path case, Secure, expiry and ambiguous partition values', () => {
-  const { LegacyCookieReader } = setup(23).load('feature/eas/webLogin/LegacyCookieReader.ets');
-  const cookies = [
-    storedCookie({ name: 'good', path: '/EAS' }),
-    storedCookie({ name: 'httpOnly' }),
-    storedCookie({ name: 'parent', domain: '.hit.edu.cn' }),
-    storedCookie({ name: 'other', domain: 'evilhit.edu.cn' }),
-    storedCookie({ name: 'hostOnly', domain: 'hit.edu.cn' }),
-    storedCookie({ name: 'wrongCase', path: '/eas' }),
-    storedCookie({ name: 'prefix', path: '/EA' }),
-    storedCookie({ name: 'expired', isSessionCookie: false, expiresDate: '1970-01-01T00:00:01Z' }),
-    storedCookie({ name: 'badExpiry', isSessionCookie: false, expiresDate: 'bad' }),
-    storedCookie({ name: 'conflict', value: 'partition-a' }),
-    storedCookie({ name: 'conflict', value: 'partition-b' }),
-    storedCookie({ name: 'injected', value: 'value; another=bad' })
-  ];
-  assert.equal(LegacyCookieReader.select(cookies, 'https://jwts.hit.edu.cn/EAS/index', 10000),
-    'good=session; httpOnly=session; parent=session');
-  assert.equal(LegacyCookieReader.select(cookies, 'http://jwts.hit.edu.cn/EAS/index', 10000), '');
-});
-
-test('API 23 supplement stays on the active first-party host and times out without losing normal cookies', async () => {
-  const h = setup(23);
-  const { EasWebLoginController } = h.load('feature/eas/webLogin/EasWebLoginController.ets');
-  h.state.cookie = 'sid=normal';
-  assert.equal(await EasWebLoginController.tryFetchCookieWithPartitioned('https://jwts.hit.edu.cn/', 'https://ids.hit.edu.cn/'), 'sid=normal');
-  assert.equal(h.state.allReads, 0);
-  h.state.fetchAllCookies = () => new Promise(() => {});
-  const pending = EasWebLoginController.tryFetchCookieWithPartitioned('https://jwts.hit.edu.cn/');
-  await h.tick(3000);
-  assert.equal(await pending, 'sid=normal');
-  assert.equal(h.timers.size, 0);
-  h.state.fetchAllCookies = async () => [storedCookie()];
-  assert.equal(await EasWebLoginController.tryFetchCookieWithPartitioned('https://jwts.hit.edu.cn/'), 'sid=normal; JSESSIONID=session');
-});
-
 test('Benbu loginCAS can finish after the timetable endpoint verifies the current session', async () => {
-  for (const api of [23, 26]) {
+  for (const api of [26, 27]) {
     const h = setup(api);
     h.state.cookie = 'JSESSIONID=current; HIT=gateway';
     h.ctrl.start('BENBU', '1');
@@ -875,7 +820,7 @@ test('Benbu delayed cookies on a non-login EAS page are retried even without aut
 });
 
 test('Benbu verification can use a path-scoped JSESSIONID without a readable HIT cookie', async () => {
-  const h = setup(23);
+  const h = setup(26);
   h.state.fetchCookie = url => Promise.resolve(url.endsWith('/kbcx/queryGrkb') ? 'JSESSIONID=path-session' : '');
   h.ctrl.start('BENBU', '1');
   await h.page(h.urls.JWTS_BASE + '/index');
@@ -1053,7 +998,7 @@ async function enterSjjx(h, cookie = 'JSESSIONID=lab; HIT=gateway') {
 }
 
 test('Benbu WebView bridge saves a separate experiment session and supports repeated login', async () => {
-  for (const api of [23, 26]) {
+  for (const api of [26, 27]) {
     const h = setup(api);
     for (const value of ['first-lab', 'second-lab']) {
       await enterSjjx(h, 'JSESSIONID=' + value + '; HIT=gateway');

@@ -45,8 +45,8 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'Cannot read build-profile.json5.' }
   $Config = $ConfigJson | ConvertFrom-Json
   $ProductConfig = @($Config.app.products | Where-Object name -EQ $Product)
-  if ($ProductConfig.Count -ne 1 -or $ProductConfig[0].compatibleSdkVersion -ne '6.1.0(23)') {
-    throw 'This release must keep compatibleSdkVersion at 6.1.0(23).'
+  if ($ProductConfig.Count -ne 1 -or $ProductConfig[0].compatibleSdkVersion -ne '26.0.0') {
+    throw 'This release must keep compatibleSdkVersion at 26.0.0.'
   }
   $Signing = @($Config.app.signingConfigs | Where-Object name -EQ $SigningConfig)
   if ($Signing.Count -ne 1) { throw "Missing local signing configuration: $SigningConfig" }
@@ -87,8 +87,8 @@ try {
       throw 'Built package identity/version does not match AppScope/app.json5.'
     }
     foreach ($Module in $Info.summary.modules) {
-      if ($Module.apiVersion.compatible -ne 23) {
-        throw 'An app module does not declare API 23 compatibility.'
+      if ($Module.apiVersion.compatible -ne 26) {
+        throw 'An app module does not declare API 26 compatibility.'
       }
     }
     $Haps = @($Zip.Entries | Where-Object { $_.Name.EndsWith('.hap') })
@@ -109,10 +109,10 @@ try {
         $Manifest.app.versionName -ne $App.app.versionName) {
         throw 'Embedded HAP identity/version does not match the app package.'
       }
-      # HarmonyOS 6.1.0 / API 23 is encoded as 60100023 in the HAP manifest.
-      if ($Manifest.app.minAPIVersion -ne 60100023 -or
+      # HarmonyOS 7 / API 26 is encoded as 260000026 in the HAP manifest.
+      if ($Manifest.app.minAPIVersion -ne 260000026 -or
         $Manifest.app.minMinorAPIVersion -ne 0 -or $Manifest.app.minPatchAPIVersion -ne 0) {
-        throw 'Embedded HAP does not declare HarmonyOS 6.1.0 (API 23) compatibility.'
+        throw 'Embedded HAP does not declare HarmonyOS 7 (API 26) compatibility.'
       }
       if ($Manifest.app.debug -ne $false -or $Manifest.app.buildMode -ne 'release') {
         throw 'Embedded HAP is not a non-debug release build.'
@@ -130,7 +130,7 @@ try {
   $Destination = Join-Path $OutDir ("HITA-NEXT-" + $App.app.versionName + '-AGC-signed.app')
   Copy-Item -LiteralPath $Package -Destination $Destination -Force
   Write-Host "Verified AGC release: $Destination"
-  Write-Host 'Minimum system: HarmonyOS 6.1.0 (API 23)'
+  Write-Host 'Minimum system: HarmonyOS 7 (API 26)'
   Write-Host ("SHA256: " + (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash)
 } finally {
   [IO.File]::WriteAllBytes($ConfigPath, $OriginalConfig)

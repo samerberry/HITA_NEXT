@@ -113,7 +113,7 @@ test('smart grip: the native bar follows the hand only when asked, with the shar
   assert.equal(dockSideOffset(NaN, 1), 0);
 });
 
-test('smart grip wiring: observer lifecycle, and API 26 light / API 23 dock follow the bar', () => {
+test('smart grip wiring: observer lifecycle, and native light and dock follow the bar', () => {
   const home = read('pages/Home.ets');
   assert.match(home, /onPageShow\(\): Promise<void> \{\s*this\.pageVisible = true;\s*this\.syncDockLayout\(\);/);
   assert.match(home, /onPageHide\(\): void \{\s*this\.pageVisible = false;\s*this\.dockHandObserver\.stop\(\);/);
@@ -125,10 +125,6 @@ test('smart grip wiring: observer lifecycle, and API 26 light / API 23 dock foll
   // The shared parent carries both surfaces and the light.
   assert.match(home, /this\.homeWidth >= DOCK_RAIL_MIN_TABLET_WIDTH \? this\.dockOffset\(\) : 0/);
   assert.match(home, /\.translate\(\{ x: this\.bottomDockOffset\(\) \+/);
-  assert.match(home, /FrostedDock\(\{[\s\S]*?sideOffset: this\.dockOffset\(\) \+/);
-  const dock = read('common/components/FrostedDock.ets');
-  assert.match(dock, /\.offset\(\{ x: this\.sideOffset, y: 0 \}\)/);
-  assert.match(dock, /const left: number = \(this\.areaWidth - width\) \/ 2 \+ this\.sideOffset;/);
 });
 
 test('the API 26 canvas owns light timing while later APIs can retain native white feedback', () => {
@@ -188,7 +184,7 @@ test('the Dock has three page tabs followed by a native assistant action', () =>
   assert.doesNotMatch(shell, /assistantDockAction/);
   assert.match(shell, /SplitDock\(\{/);
   assert.match(read('common/components/SplitDock.ets'), /AssistantDockButton\([\s\S]*?DOCK_ACTION_START/);
-  for (const file of ['common/components/FrostedDock.ets', 'common/components/DockRail.ets']) {
+  for (const file of ['common/components/DockRail.ets']) {
     const dock = read(file);
     assert.match(dock, /AssistantDockItem\(\{ glyphTint:/);
   }

@@ -1,4 +1,3 @@
-import { deviceInfo } from '@kit.BasicServicesKit';
 
 /** API 26 only renders ordinary-component materials inside a native title bar. */
 @Component
@@ -8,7 +7,7 @@ export struct ImmersiveHeader {
   @BuilderParam content: () => void;
 
   build() {
-    if (this.materialEnabled && deviceInfo.apiAvailable('26.0.0')) {
+    if (this.materialEnabled) {
       Navigation() {}
         .title({ builder: () => { this.content(); }, height: this.barHeight }, {
           backgroundColor: Color.Transparent

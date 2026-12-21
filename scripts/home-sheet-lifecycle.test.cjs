@@ -45,7 +45,7 @@ function harness() {
     getPromptAction: () => ({ showToast: item => state.toasts.push(item.message) }),
     getRouter: () => ({ getState: () => ({ name: state.topPage }) })
   };
-  const binding = slice('.bindSheet($$this.activeSheetVisible,', '\n  @Builder\n  compatibleDock()');
+  const binding = slice('.bindSheet($$this.activeSheetVisible,', '\n  @Builder\n  activeSheet()');
   const sheetLayout = binding.slice(binding.indexOf('height:'), binding.indexOf('dragBar:'));
   const callback = name => {
     const match = binding.match(new RegExp(`${name}: \\(\\) => \\{([\\s\\S]*?)\\n      \\}`));

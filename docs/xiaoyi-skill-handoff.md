@@ -51,7 +51,7 @@
 
 ```powershell
 $env:NODE_PATH = 'C:\Program Files\Huawei\DevEco Studio\plugins\codelinter\node_modules'
-node --test scripts/campus-skill.test.cjs scripts/timetable-marquee.test.cjs scripts/database-integrity.test.cjs scripts/timetable-manager.test.cjs scripts/timetable-update.test.cjs scripts/home-sheet-lifecycle.test.cjs scripts/design-system.test.cjs scripts/sheet-layout.test.cjs scripts/api23-compatibility.test.cjs scripts/calendar-sync.test.cjs scripts/class-reminder.test.cjs scripts/next-class-widget.test.cjs scripts/reminder-navigation.test.cjs scripts/repository-hygiene.test.cjs
+node --test scripts/campus-skill.test.cjs scripts/timetable-marquee.test.cjs scripts/database-integrity.test.cjs scripts/timetable-manager.test.cjs scripts/timetable-update.test.cjs scripts/home-sheet-lifecycle.test.cjs scripts/design-system.test.cjs scripts/sheet-layout.test.cjs scripts/harmonyos7.test.cjs scripts/calendar-sync.test.cjs scripts/class-reminder.test.cjs scripts/next-class-widget.test.cjs scripts/reminder-navigation.test.cjs scripts/repository-hygiene.test.cjs
 ```
 
 DevEco 安装在其他目录时相应修改路径。这次交付未继续进行手机测试。

@@ -73,7 +73,7 @@ padding、margin 和 space 只用 4 的倍数；描边宽度和进度条粗细�
 - API 26 用 `CompatibleMaterialModifier` / `ImmersiveHeader` 表现层次，用了材质的表面不再加 `.shadow`。
 - 平铺在页面底上的内容卡片，材质下面先垫一层实心卡面：浅色是白色，深色是透明。材质本身是半透明的，
   浅色页面底上会和背景同色，卡片就看不出来了。
-- API 23 回退为实心面，不另加阴影。
+- 设备不支持材质时回退为实心面，不另加阴影。
 
 ## 7. 材质上的文字（硬规则）
 
@@ -120,7 +120,7 @@ API 26 及以上的底部导航、助手与流光放在同一个父容器，双�
 
 - 运行 `node --test scripts/design-system.test.cjs`。它检查：令牌刻度；公共组件只用令牌；按钮不把固定白字压在无着色材质上，宿主外的白图标按钮用实心底；
   除绘制例外以外的每个页面、弹层和对话框都没有 4 倍数以外的间距、写死的字号和圆角；全仓散值和硬编码颜色的数量只能减少。
-- 绘制例外（尺寸跟随画布、Dock 绘制或桌面卡片）：`DockRail`、`FrostedDock`、`CourseColorEditor`、`WidgetBackgroundPage`、
+- 绘制例外（尺寸跟随画布、Dock 绘制或桌面卡片）：`DockRail`、`CourseColorEditor`、`WidgetBackgroundPage`、
   `NextClassCard`，以及课表配色、背景和资讯头像配色这类颜色算法文件。
 - 改界面后，浅色和深色各截图验收。编译通过不等于验收通过。
 

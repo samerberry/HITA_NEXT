@@ -1,4 +1,3 @@
-import { deviceInfo } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { formBindingData, formProvider } from '@kit.FormKit';
@@ -15,7 +14,7 @@ import { WidgetBackgroundFiles, WidgetBackgroundStore } from './WidgetBackground
 
 /** Card storage: schedule fields plus the baked background for each card size. */
 class NextClassPayload extends NextClassSnapshot {
-  widgetHighlight: boolean = (deviceInfo?.sdkApiVersion ?? 0) >= 26;
+  widgetHighlight: boolean = true;
   courseOnly?: boolean;
   // Always sent so removing the background clears previously merged card storage.
   bgCompact: string = '';

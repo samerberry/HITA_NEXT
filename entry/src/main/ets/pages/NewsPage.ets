@@ -5,12 +5,9 @@ import { HitaButton, HitaButtonVariant } from '../common/components/HitaButton';
  */
 import { common } from '@kit.AbilityKit';
 import { HeaderBackButton } from '../common/components/HeaderBackButton';
-import { deviceInfo } from '@kit.BasicServicesKit';
 import lazy { ImmersiveNewsLayout } from '../common/components/ImmersiveNewsLayout';
 import lazy { ImmersiveNewsTabs } from '../common/components/ImmersiveNewsTabs';
 import { CompatibleMaterialModifier } from '../common/theme/CompatibleMaterialModifier';
-import { HeaderFadeMask } from '../common/components/HeaderFadeMask';
-import { HeaderFade } from '../common/theme/HeaderFade';
 import { NAV_BAR_INSET_FALLBACK, STATUS_BAR_INSET_FALLBACK } from '../common/theme/StatusBarInset';
 import { NewsCategory, NewsItem, NewsPage as NewsPageResult, NewsService } from '../feature/news/NewsService';
 import { NewsPresentation, NewsRowModel } from '../feature/news/NewsPresentation';
@@ -18,7 +15,6 @@ import { EasCampus } from '../feature/eas/EasSession';
 import { EasSessionStore } from '../feature/eas/EasSessionStore';
 
 const COLOR_PRIMARY: ResourceColor = $r('app.color.hita_primary');
-const SURFACE_RGB: string = '245,246,248';
 const COLOR_CARD: ResourceColor = $r('app.color.hita_surface');
 const COLOR_TEXT_PRIMARY: ResourceColor = $r('app.color.hita_text');
 const COLOR_TEXT_SECONDARY: ResourceColor = $r('app.color.hita_text_secondary');
@@ -38,7 +34,6 @@ struct NewsPage {
   @State hasMore: boolean = true;
   @State message: string = '';
   @State sourceUrl: string = '';
-  @State fadeOpacity: number = 0;
   @StorageProp('hita_status_bar_vp') statusBarInset: number = STATUS_BAR_INSET_FALLBACK;
   @StorageProp('hita_nav_bar_vp') navBarInset: number = NAV_BAR_INSET_FALLBACK;
   private page: number = 0;
@@ -67,7 +62,6 @@ struct NewsPage {
       return;
     }
     this.selected = index;
-    this.fadeOpacity = 0;
     this.newsScroller.scrollEdge(Edge.Top);
     this.reload();
   }
@@ -76,7 +70,6 @@ struct NewsPage {
     this.generation++;
     this.page = 0;
     this.items = [];
-    this.fadeOpacity = 0;
     this.hasMore = true;
     this.message = '';
     this.sourceUrl = '';
@@ -136,18 +129,12 @@ struct NewsPage {
 
   build() {
     Column() {
-      if (deviceInfo.apiAvailable('26.0.0')) {
-        ImmersiveNewsLayout({
-          titleHeight: 60 + this.statusBarInset,
-          header: () => { this.headerContent(); },
-          dock: () => { this.dockContent(); },
-          content: () => { this.newsList(); }
-        });
-      } else {
-        this.headerContent();
-        this.dockContent();
-        this.newsList();
-      }
+      ImmersiveNewsLayout({
+        titleHeight: 60 + this.statusBarInset,
+        header: () => { this.headerContent(); },
+        dock: () => { this.dockContent(); },
+        content: () => { this.newsList(); }
+      });
     }
     .width('100%')
     .height('100%')
@@ -197,22 +184,10 @@ struct NewsPage {
   @Builder
   dockContent() {
     Column() {
-      if (deviceInfo.apiAvailable('26.0.0')) {
-        ImmersiveNewsTabs({
-          selectedIndex: this.selected,
-          onSelect: (index: number) => { this.selectTab(index); }
-        });
-      } else {
-        Row({ space: 4 }) {
-          ForEach(NewsService.CATEGORIES, (category: NewsCategory, index: number) => {
-            this.segment(category.name, index);
-          }, (category: NewsCategory) => category.id);
-        }
-        .width('100%')
-        .padding(HitaDesign.space2xs)
-        .backgroundColor($r('app.color.hita_control_eaf0f7'))
-        .borderRadius(HitaDesign.cardRadius);
-      }
+      ImmersiveNewsTabs({
+        selectedIndex: this.selected,
+        onSelect: (index: number) => { this.selectTab(index); }
+      });
     }
     .width('100%')
     .alignItems(HorizontalAlign.Center)
@@ -220,30 +195,12 @@ struct NewsPage {
   }
 
   @Builder
-  segment(label: string, index: number) {
-    Text(label)
-      .fontSize(HitaDesign.caption)
-      .fontWeight(this.selected === index ? FontWeight.Medium : FontWeight.Regular)
-      .fontColor(this.selected === index ? COLOR_TEXT_PRIMARY : COLOR_TEXT_SECONDARY)
-      .textAlign(TextAlign.Center)
-      .layoutWeight(1)
-      .height(HitaDesign.compactControlHeight)
-      .borderRadius(HitaDesign.radiusMd)
-      .backgroundColor(this.selected === index ? COLOR_CARD : 'transparent')
-      .onClick(() => {
-        this.selectTab(index);
-      });
-  }
-
-  @Builder
   newsList() {
     Stack({ alignContent: Alignment.Top }) {
       Refresh({ refreshing: $$this.refreshing }) {
         List({ scroller: this.newsScroller }) {
-          if (deviceInfo.apiAvailable('26.0.0')) {
-            ListItem() {
-              Column().height(112 + this.statusBarInset);
-            }
+          ListItem() {
+            Column().height(112 + this.statusBarInset);
           }
           // One shared surface: the first and last rows round its corners.
           ForEach(this.items, (item: NewsItem, index: number) => {
@@ -271,9 +228,6 @@ struct NewsPage {
         .padding({ left: 16, right: 16 })
         .scrollBar(BarState.Off)
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
-        .onDidScroll(() => {
-          this.fadeOpacity = HeaderFade.opacity(this.newsScroller.currentOffset().yOffset);
-        })
         .onReachEnd(() => {
           if (this.hasMore && !this.loading && this.items.length > 0) {
             this.loadPage();
@@ -287,9 +241,6 @@ struct NewsPage {
         this.reload();
       });
 
-      if (!deviceInfo.apiAvailable('26.0.0')) {
-        HeaderFadeMask({ maskOpacity: this.fadeOpacity, rgb: SURFACE_RGB });
-      }
     }
     .width('100%')
     .layoutWeight(1)

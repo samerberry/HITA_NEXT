@@ -30,13 +30,12 @@ import { NAV_BAR_INSET_FALLBACK, STATUS_BAR_INSET_FALLBACK } from '../common/the
 import { CompatibleMaterialModifier } from '../common/theme/CompatibleMaterialModifier';
 import { CompatibleSheetMaterial } from '../common/theme/CompatibleSheetMaterial';
 import { CompatibleLightModifier } from '../common/theme/CompatibleLightModifier';
-import { FrostedDock } from '../common/components/FrostedDock';
 import { DockLightOverlay } from '../common/components/DockLightOverlay';
 import { DockLightController } from '../common/util/DockLightEffect';
 import { DOCK_HOLD_DELAY_MS, DockNavigationGuard } from '../common/util/DockNavigationGuard';
 import { display as screenDisplay } from '@kit.ArkUI';
 import { DOCK_ITEM_COUNT, DOCK_HANDEDNESS_DURATION, DOCK_RAIL_INSET, DOCK_RAIL_THICKNESS, DOCK_SIDE_MARGIN, DOCK_WIDTH,
-  DOCK_NAV_WIDTH, DOCK_LEGACY_NAV_WIDTH, DOCK_NATIVE_PADDING, DOCK_ACTION_START, DOCK_ACTION_SIZE,
+  DOCK_NAV_WIDTH, DOCK_NATIVE_PADDING, DOCK_ACTION_START, DOCK_ACTION_SIZE,
   DOCK_GUTTER_ACTION_EDGE, DOCK_RAIL_EXIT, DOCK_RAIL_MASK_WIDTH, DOCK_RAIL_MIN_TABLET_WIDTH, FoldRailPanel, dockRailMode, dockRailOnRight, dockWideFoldScreen, dockSideOffset,
   DOCK_ACTION_EXIT, dockPhoneNavShift } from '../common/util/DockHandedness';
 import { AssistantDockButton } from '../feature/assistant/AssistantDockButton';
@@ -2430,35 +2429,18 @@ struct Home {
   }
 
   build() {
-    if (deviceInfo.apiAvailable('26.0.0')) {
-      Stack({ alignContent: Alignment.Bottom }) {
-        this.homeTabs();
-        if (this.railMode()) {
-          this.dockRail();
-        } else {
-          this.splitDock();
-        }
+    Stack({ alignContent: Alignment.Bottom }) {
+      this.homeTabs();
+      if (this.railMode()) {
+        this.dockRail();
+      } else {
+        this.splitDock();
       }
-      .width('100%')
-      .height('100%')
-      .onAreaChange((_old: Area, area: Area) => this.onHomeArea(area))
-      .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.KEYBOARD], [SafeAreaEdge.BOTTOM])
-    } else {
-      // A Tabs overlay captures the page's input on API 23. Keep the dock a
-      // bounded sibling so content gestures and clicks reach the original tabs.
-      Stack({ alignContent: Alignment.Bottom }) {
-        this.homeTabs();
-        if (this.railMode()) {
-          this.dockRail();
-        } else {
-          this.compatibleDock();
-        }
-      }
-      .width('100%')
-      .height('100%')
-      .onAreaChange((_old: Area, area: Area) => this.onHomeArea(area))
-      .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.KEYBOARD], [SafeAreaEdge.BOTTOM])
     }
+    .width('100%')
+    .height('100%')
+    .onAreaChange((_old: Area, area: Area) => this.onHomeArea(area))
+    .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.KEYBOARD], [SafeAreaEdge.BOTTOM])
   }
 
   private judgeTimetableWeekPan(info: GestureInfo, event: BaseGestureEvent): GestureJudgeResult {
@@ -2495,7 +2477,7 @@ struct Home {
     // this dispatch completes; a held gesture always uses its release target.
     setTimeout(() => {
       this.dockNavigation.commitClick(sequence, index, (target: number) => {
-        if (this.dockLightEnabled() && !this.dockNavigation.isHolding()) {
+        if (!this.dockNavigation.isHolding()) {
           this.dockLight.transfer(source, target);
         }
         this.tabsController.changeIndex(target);
@@ -2510,13 +2492,9 @@ struct Home {
     }
   }
 
-  private dockLightEnabled(): boolean {
-    return deviceInfo.apiAvailable('26.0.0');
-  }
-
   private updateDockHoldLight(holding: boolean): void {
     const began: boolean = holding && !this.dockHolding;
-    this.dockHolding = this.dockLightEnabled() && holding;
+    this.dockHolding = holding;
     if (began && this.dockHolding) this.dockLight.move(this.dockLightPosition);
   }
 
@@ -2531,7 +2509,7 @@ struct Home {
     const subscribed: boolean = this.dockHandObserver.start((left: boolean) => {
       const side: number = left ? -1 : 1;
       if (side === this.dockSide) return;
-      if (this.dockLightEnabled()) this.dockLight.stop();
+      this.dockLight.stop();
       if (this.railFollowsHand()) {
         this.dockSide = side;
         this.moveRailTo(side > 0);
@@ -2597,8 +2575,7 @@ struct Home {
    * edge. Tablets, folds and wide windows keep the combined group and its existing grip offset.
    */
   private phoneDock(): boolean {
-    // API 23 keeps the blended FrostedDock, whose four items share one inverted layer.
-    return deviceInfo.apiAvailable('26.0.0') && deviceInfo.deviceType === 'phone' && !this.railMode() &&
+    return deviceInfo.deviceType === 'phone' && !this.railMode() &&
       this.foldRailPanel === FoldRailPanel.None && this.homeWidth > 0 && this.homeWidth < DOCK_RAIL_MIN_TABLET_WIDTH;
   }
 
@@ -2670,7 +2647,7 @@ struct Home {
 
   /** Read the shared rendered position only for hit testing, including during an interrupted slide. */
   private syncBottomDockBounds(): void {
-    if (!deviceInfo.apiAvailable('26.0.0') || this.railMode()) return;
+    if (this.railMode()) return;
     try {
       const group: FrameNode | null = this.getUIContext().getFrameNodeById(DOCK_GROUP_ID);
       if (group === null) return;
@@ -2689,9 +2666,7 @@ struct Home {
     this.clearDockHoldTimer();
     this.updateDockHoldLight(false);
     this.dockNavigation.reset();
-    if (this.dockLightEnabled()) {
-      this.dockLight.stop();
-    }
+    this.dockLight.stop();
   }
 
   private updateDockBounds(area: Area, padding: number = 0, vertical: boolean = false): void {
@@ -2711,7 +2686,7 @@ struct Home {
     if (this.dockNavigation.isRejected()) {
       this.clearDockHoldTimer();
       this.updateDockHoldLight(false);
-      if (this.dockLightEnabled()) this.dockLight.release(true);
+      this.dockLight.release(true);
       return;
     }
     if (event.type === TouchType.Down && event.touches.length === 1) {
@@ -2720,10 +2695,8 @@ struct Home {
       this.dockPressSource = actionTarget >= 0 ? actionTarget : this.selectedNav;
       this.dockLightPosition = this.dockNavigation.lightPosition(event) ??
         (this.dockPressSource + 0.5) * DOCK_WIDTH / DOCK_ITEM_COUNT;
-      if (this.dockLightEnabled()) {
-        this.dockLight.press(this.dockPressSource);
-        if (actionTarget >= 0) this.dockLight.move(this.dockLightPosition);
-      }
+      this.dockLight.press(this.dockPressSource);
+      if (actionTarget >= 0) this.dockLight.move(this.dockLightPosition);
       this.updateDockHoldLight(false);
       this.dockHoldTimer = setTimeout(() => {
         this.dockHoldTimer = -1;
@@ -2733,13 +2706,11 @@ struct Home {
     } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
       this.clearDockHoldTimer();
       this.updateDockHoldLight(false);
-      if (this.dockLightEnabled()) {
-        if (this.dockNavigation.isHolding()) {
-          const x: number | undefined = this.dockNavigation.lightPosition(event);
-          if (x !== undefined) this.dockLight.move(x);
-        }
-        this.dockLight.release(event.type === TouchType.Cancel);
+      if (this.dockNavigation.isHolding()) {
+        const x: number | undefined = this.dockNavigation.lightPosition(event);
+        if (x !== undefined) this.dockLight.move(x);
       }
+      this.dockLight.release(event.type === TouchType.Cancel);
       const target: number = this.dockNavigation.releaseTarget();
       if (target >= 0) {
         this.requestDockClick(target);
@@ -2958,12 +2929,10 @@ struct Home {
           this.requestDockClick(index);
         }
       })
-      if (this.dockLightEnabled()) {
-        // The bottom-dock light drawn along the upright rail: slot 0 is the top item.
-        DockLightOverlay({ controller: this.dockLight, vertical: true, itemPadding: 4,
-          navOnly: !this.assistantDockVisible })
-          .hitTestBehavior(HitTestMode.None)
-      }
+      // The bottom-dock light drawn along the upright rail: slot 0 is the top item.
+      DockLightOverlay({ controller: this.dockLight, vertical: true, itemPadding: 4,
+        navOnly: !this.assistantDockVisible })
+        .hitTestBehavior(HitTestMode.None)
     }
     .width(DOCK_RAIL_THICKNESS)
     .height(DOCK_WIDTH)
@@ -3083,29 +3052,6 @@ struct Home {
     .onGestureRecognizerJudgeBegin((event: BaseGestureEvent, current: GestureRecognizer) => {
       return this.judgePagePan(current, true);
     }, true);
-  }
-
-  @Builder
-  compatibleDock() {
-    if (!deviceInfo.apiAvailable('26.0.0')) {
-      FrostedDock({
-        selectedIndex: this.selectedNav,
-        bottomInset: this.navBarInset,
-        darkMode: this.darkMode,
-        assistant: this.assistantDockVisible,
-        assistantExitX: this.homeWidth / 2 + DOCK_ACTION_EXIT - this.dockOffset(),
-        hideMask: this.selectedNav === TAB_TIMETABLE && this.hasTimetableBackground(),
-        sideOffset: this.dockOffset() + (this.assistantDockVisible ? 0 : (DOCK_LEGACY_NAV_WIDTH - DOCK_WIDTH) / 2),
-        onDockAreaChanged: (area: Area) => this.updateDockBounds(area, 4),
-        onDockTouch: (event: TouchEvent) => {
-          this.dockNavigation.begin(event, true);
-          this.observeDockTouch(event, true);
-        },
-        onSelect: (index: number) => {
-          this.requestDockClick(index);
-        }
-      })
-    }
   }
 
   @Builder

@@ -1,5 +1,5 @@
 import { common, wantAgent } from '@kit.AbilityKit';
-import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { liveViewManager } from '@kit.LiveViewKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EasEventItem, EasEventType } from '../../../common/model/timetable/TimetableModels';
@@ -54,9 +54,7 @@ export class ReminderLiveView {
     const card = new TimetableLiveCard(before, exam, name, place,
       EasTimeTools.printTime(event.from), EasTimeTools.printTime(event.to), boundary - at);
     const payload = card.liveView(context, action, id);
-    if (deviceInfo.sdkApiVersion >= 24) {
-      payload.liveViewData.primary.aliveTime = Math.min(28800, Math.max(15, Math.ceil((event.to - at) / 1000)));
-    }
+    payload.liveViewData.primary.aliveTime = Math.min(28800, Math.max(15, Math.ceil((event.to - at) / 1000)));
     // Create first for new occurrences. On process restart the system may already own this ID.
     let create = !ReminderLiveView.applied.get(id);
     let result: liveViewManager.LiveViewResult;

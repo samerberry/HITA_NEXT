@@ -31,7 +31,7 @@ function harness() {
       await state.cleanup();
     }
   };
-  const binding = slice('.bindSheet($$this.activeSheetVisible,', '\n  @Builder\n  compatibleDock()');
+  const binding = slice('.bindSheet($$this.activeSheetVisible,', '\n  @Builder\n  activeSheet()');
   const disappear = binding.match(/onDisappear: \(\) => \{([\s\S]*?)\n      \}/);
   assert.ok(disappear, 'exercise the real sheet cleanup callback');
   const code = `

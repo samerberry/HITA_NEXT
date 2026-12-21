@@ -50,7 +50,7 @@ function nativeMaterial(overrides = {}) {
 }
 
 test('new sheet effects are exclusive to API 26, with no native evaluation on any other API', () => {
-  for (const api of [23, 24, 25, 27, 28]) {
+  for (const api of [27, 28]) {
     const { Sheet, calls } = compatible(api);
     const options = Object.freeze({ backgroundColor: 'legacy', height: 'fit-content', showClose: false });
     assert.equal(Sheet.isEnabled(), false);
