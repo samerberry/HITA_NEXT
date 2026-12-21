@@ -20,7 +20,8 @@ import { HitaDesign } from '../common/theme/HitaDesign';
 import { HitaColors } from '../common/theme/HitaColors';
 import { NAV_BAR_INSET_FALLBACK, STATUS_BAR_INSET_FALLBACK } from '../common/theme/StatusBarInset';
 import { EasSessionStore, EAS_SESSION_REVISION_KEY } from '../feature/eas/EasSessionStore';
-import { CARD_LOGIN, CampusCardClient, CardBalance, ShenzhenBills, ShenzhenSpending, portalCallback, shanghaiTime,
+import { currentCardAccount, silentCardTicket } from '../feature/portal/ShenzhenCardLogin';
+import { CARD_LOGIN, CARD_LOGIN_REQUIRED, CampusCardClient, CardBalance, ShenzhenBills, ShenzhenSpending, portalCallback, shanghaiTime,
   todayBillsPending } from '../feature/portal/CampusCard';
 import { CardTransaction, HistoryRange, HistoryView, LedgerCheckpoint, ShenzhenLedger } from '../feature/portal/ShenzhenLedger';
 import { ShenzhenLedgerStore } from '../feature/portal/ShenzhenLedgerStore';
@@ -145,6 +146,18 @@ struct CampusCardPage {
     }
     // Use the same Web profile as teaching sign-in. Keep an isolated retry for switching accounts.
     this.controller = new webview.WebviewController();
+    if (!this.benbu && this.studentId && this.sessionGeneration > 0) {
+      this.client.bind(this.studentId, this.sessionGeneration, this.privateLogin ? async () => '' : silentCardTicket,
+        currentCardAccount, this.privateLogin);
+      if (!this.privateLogin) {
+        await this.refresh('', true);
+        return;
+      }
+    }
+    this.showPortal(attempt);
+  }
+
+  private showPortal(attempt: number): void {
     this.phase = 'login';
     if (!this.benbu) {
       this.loginAttempt = attempt;
@@ -474,6 +487,14 @@ struct CampusCardPage {
     this.failLogin(attempt, '门户页面加载失败，请检查网络后重试');
   }
 
+  private openShenzhenCardHall(): void {
+    if (this.benbu) return;
+    this.getUIContext().getRouter().pushUrl({
+      url: 'pages/WebBrowserPage',
+      params: { title: '一卡通服务大厅', url: 'https://yktdt.utsz.edu.cn/plat/shouyeUser' }
+    });
+  }
+
   private handleNavigation(attempt: number, target: string): boolean {
     if (!this.isLoggingIn(attempt)) return false;
     const ticket = portalCallback(target);
@@ -483,7 +504,7 @@ struct CampusCardPage {
     return true;
   }
 
-  private async refresh(ticket: string = ''): Promise<void> {
+  private async refresh(ticket: string = '', entering: boolean = false): Promise<void> {
     if (this.balanceBusy || this.trendBusy || this.spendingBusy) return;
     const attempt = ++this.generation;
     const client = this.client;
@@ -498,9 +519,13 @@ struct CampusCardPage {
       this.localBalance = '';
       this.errorText = '';
       this.phase = 'ready';
-      this.loadSpending(!!ticket);
+      this.loadSpending(entering || !!ticket);
     } catch (error) {
       if (attempt !== this.generation) return;
+      if (!ticket && !this.benbu && (error as Error).message === CARD_LOGIN_REQUIRED) {
+        this.showPortal(attempt);
+        return;
+      }
       this.errorText = (error as Error).message;
       if (this.card && this.history && !this.errorText.includes('账号不一致')) {
         this.phase = 'ready';
@@ -864,6 +889,11 @@ struct CampusCardPage {
               }
               ShenzhenCardHistory({ view: this.history, onChange: (range: HistoryRange, year: number,
                 month: number, page: number) => this.changeHistory(range, year, month, page) })
+            }
+            if (!this.benbu) {
+              HitaButton({ label: '一卡通服务大厅', variant: HitaButtonVariant.SECONDARY,
+                onTap: () => this.openShenzhenCardHall() })
+                .width('92%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
             }
           }.width('100%').padding({ top: HitaDesign.headerHeight + HitaDesign.spaceMd,
             bottom: this.bottomInset + HitaDesign.spaceLg })

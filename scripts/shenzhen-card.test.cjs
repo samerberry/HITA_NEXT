@@ -50,6 +50,20 @@ function cardPage() {
     manualBalance:false, benbu:true, spendingRevision:0, trendRevision:0, generation:0, trendDays:[]});
 }
 
+test('only Shenzhen opens the card hall in the in-app browser without passing credentials', () => {
+  const page = cardPage();
+  const calls = [];
+  page.getUIContext = () => ({ getRouter: () => ({ pushUrl: route => calls.push(route) }) });
+  page.openShenzhenCardHall();
+  assert.equal(calls.length, 0);
+  page.benbu = false;
+  page.openShenzhenCardHall();
+  assert.deepEqual(calls, [{
+    url: 'pages/WebBrowserPage',
+    params: { title: '一卡通服务大厅', url: 'https://yktdt.utsz.edu.cn/plat/shouyeUser' }
+  }]);
+});
+
 test('main campus automatic failures stay quiet, explicit retries show errors', async () => {
   const page = cardPage();
   page.showBalanceError('timeout');
@@ -363,4 +377,118 @@ test('rolling main campus snapshots keep old months and repeated payments withou
   assert.equal(restored.query(view,now).amount,'9.60');
   assert.throws(()=>restored.mergeMonth(balance,[row,{...row,effectdate:'bad'}],now));
   assert.equal(restored.query(view,now).count,3);
+});
+
+function portalFixture() {
+  const state = { student: '2026000001', active: true, tickets: 0, exchanges: 0, requests: [], reject: '' };
+  const { CampusCardClient } = load('feature/portal/CampusCard', undefined, {
+    EasHttpMethod: { GET: 'GET' },
+    EasApiClient: { requestFirstHop: async (url, method, headers) => {
+      const token = headers.get('token');
+      const ok = data => ({ statusCode: 200, body: JSON.stringify({ code: 200, data }) });
+      if (url.includes('/ssologin?')) {
+        assert.equal(token, undefined);
+        return ok('fixture' + ++state.exchanges);
+      }
+      state.requests.push([new URL(url).pathname.split('/').pop(), token]);
+      if (state.reject === 'all' || state.reject === token) return { statusCode: 401 };
+      if (state.reject === 'network') return { statusCode: 0 };
+      if (url.includes('getBillSummaryBySno')) return ok({ sno: state.student, cardbalance: 123 });
+      return ok({ rows: [], total: 0 });
+    } }
+  });
+  state.client = (generation = 1, isolated = false) => {
+    const client = new CampusCardClient();
+    client.bind('2026000001', generation, async () => 'callback' + ++state.tickets,
+      async () => state.active, isolated);
+    return client;
+  };
+  return state;
+}
+
+test('Shenzhen card shares verified memory tokens across pages, renews at ten hours and isolates login generations', async () => {
+  const f = portalFixture();
+  const now = Date.now;
+  let time = now();
+  Date.now = () => time;
+  try {
+    const balance = client => client.balance(f.student, 1);
+    await Promise.all([balance(f.client()), balance(f.client())]);
+    assert.equal(f.exchanges, 1);
+    time += 36000000 - 1;
+    await balance(f.client());
+    assert.equal(f.exchanges, 1);
+    time++;
+    await balance(f.client());
+    assert.equal(f.exchanges, 2);
+    await f.client(2).balance(f.student, 2);
+    assert.equal(f.exchanges, 3);
+    const privateClient = f.client(2, true);
+    await privateClient.login('manual');
+    await privateClient.balance(f.student, 2);
+    assert.equal(f.exchanges, 4);
+    assert.equal(f.tickets, 3);
+  } finally { Date.now = now; }
+});
+
+test('concurrent card expiry coalesces reauthentication and verifies the account before retrying bills', async () => {
+  const f = portalFixture(), client = f.client();
+  await client.balance(f.student, 1);
+  f.reject = 'fixture1';
+  await Promise.all([1, 2].map(page => client.historyPage(page, 0, Date.now())));
+  assert.equal(f.exchanges, 2);
+  assert.deepEqual(f.requests.filter(x => x[1] === 'fixture2').map(x => x[0]),
+    ['getBillSummaryBySno', 'getBillDetailList', 'getBillDetailList']);
+  f.reject = 'fixture2';
+  f.student = '2026000002';
+  await assert.rejects(client.historyPage(1, 0, Date.now()), /账号不一致/);
+  assert.deepEqual(f.requests.filter(x => x[1] === 'fixture3').map(x => x[0]), ['getBillSummaryBySno']);
+});
+
+test('card recovery stops after one renewal, ignores network faults and blocks logged-out clients', async () => {
+  const f = portalFixture(), client = f.client();
+  await client.balance(f.student, 1);
+  f.reject = 'network';
+  await assert.rejects(client.balance(f.student, 1), /超时/);
+  assert.equal(f.exchanges, 1);
+  f.reject = 'all';
+  await assert.rejects(client.balance(f.student, 1), /已失效/);
+  assert.equal(f.exchanges, 2);
+  f.active = false;
+  await assert.rejects(client.balance(f.student, 1), /账号已变化/);
+  assert.equal(f.tickets, 2);
+});
+
+test('silent card SSO limits redirects to CAS and the portal with separate cookie headers', async () => {
+  const card = load('feature/portal/CampusCard');
+  const calls = [];
+  let next = 'https://dxcdp.hitsz.edu.cn/portal-api/login_cas?ticket=fixture';
+  const { silentCardTicket } = load('feature/portal/ShenzhenCardLogin', undefined, {
+    ...card, url: { URL: Object.assign(URL, { parseURL: URL.parse }) },
+    cookiesFor: async target => new Map([['scope', target.host]]), rememberCookies() {},
+    EasSession: { buildCookieHeader: jar => jar.get('scope') }, EasHttpMethod: { GET: 'GET' },
+    EasApiClient: { requestFirstHop: async (url, method, headers) => {
+      const host = new URL(url).host;
+      assert.equal(headers.get('Cookie'), host);
+      calls.push(host);
+      return { statusCode: 302, location: host.startsWith('ids.') ? next : '/portal/#/?t=fixture' };
+    } }
+  });
+  assert.equal(await silentCardTicket(), 'fixture');
+  next = 'https://other.example/portal-api/login_cas';
+  assert.equal(await silentCardTicket(), '');
+  assert.deepEqual(calls, ['ids.hit.edu.cn', 'dxcdp.hitsz.edu.cn', 'ids.hit.edu.cn']);
+});
+
+test('a delayed portal exchange cannot issue authenticated requests after switching account', async () => {
+  const f = portalFixture(), original = f.client();
+  let resume;
+  original.bind(f.student, 9, () => new Promise(resolve => { resume = resolve; }), async () => true, false);
+  const pending = original.balance(f.student, 9);
+  await new Promise(resolve => setImmediate(resolve));
+  f.client(10);
+  resume('late');
+  await assert.rejects(pending, /账号已变化/);
+  assert.equal(f.exchanges, 0);
+  assert.equal(f.requests.length, 0);
 });

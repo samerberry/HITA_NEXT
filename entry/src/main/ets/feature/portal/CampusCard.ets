@@ -57,7 +57,7 @@ async function portalRequest(path: string, token: string, timeoutMs: number = 15
   if (token) headers.set('token', token);
   const response = await EasApiClient.requestFirstHop(PORTAL_API + path, EasHttpMethod.GET, headers, '', timeoutMs);
   if (response.statusCode === 0) throw new Error('连接综合信息门户失败或超时，请稍后重试');
-  if (response.statusCode === 401) throw new Error('门户登录已失效，请重新登录');
+  if (response.statusCode === 401) throw new Error(CARD_LOGIN_REQUIRED);
   if (response.statusCode !== 200) throw new Error('综合信息门户暂时无法访问（HTTP ' + response.statusCode + '）');
   let result: PortalResponse;
   try {
@@ -68,7 +68,7 @@ async function portalRequest(path: string, token: string, timeoutMs: number = 15
   const code = String(result?.code ?? '');
   if (code !== '0' && code !== '200') {
     if (code === '401' || (code === '500' && /参数缺失|token|登录/i.test(result?.msg ?? ''))) {
-      throw new Error('门户登录已失效，请重新登录');
+      throw new Error(CARD_LOGIN_REQUIRED);
     }
     if (path.startsWith('index/getBillDetailList')) {
       throw new Error('消费明细查询失败' + (/^\d{1,5}$/.test(code) ? '（' + code + '）' : '，请刷新校园卡'));
@@ -217,9 +217,152 @@ function billCents(row: BillRow): number {
   return Math.abs(Number(raw));
 }
 
-// Only keep the portal session for the lifetime of the card page.
+const SUMMARY = 'index/getBillSummaryBySno';
+const TOKEN_LIFETIME = 10 * 60 * 60 * 1000;
+export const CARD_LOGIN_REQUIRED = '门户登录已失效，请重新登录';
+
+class CardGrant {
+  token: string;
+  summary: PortalResponse;
+  issuedAt: number = Date.now();
+
+  constructor(token: string, summary: PortalResponse) {
+    this.token = token;
+    this.summary = summary;
+  }
+}
+
+// One memory-only grant for the current Shenzhen teaching identity. No page or Web controller is retained.
+class CardSession {
+  private static shared: CardSession | undefined = undefined;
+  private key: string;
+  private student: string;
+  private grant: CardGrant | undefined = undefined;
+  private pending: Promise<CardGrant> | undefined = undefined;
+  private active: boolean = true;
+  private acquire: () => Promise<string>;
+  private current: (student: string, generation: number) => Promise<boolean>;
+  private generation: number;
+
+  constructor(student: string, generation: number, acquire: () => Promise<string>,
+    current: (student: string, generation: number) => Promise<boolean>) {
+    this.student = student;
+    this.generation = generation;
+    this.key = student + ':' + generation;
+    this.acquire = acquire;
+    this.current = current;
+  }
+
+  static attach(student: string, generation: number, acquire: () => Promise<string>,
+    current: (student: string, generation: number) => Promise<boolean>, isolated: boolean): CardSession {
+    const old = CardSession.shared;
+    if (!isolated && old && old.key === student + ':' + generation) return old;
+    if (old) {
+      old.active = false;
+      old.grant = undefined;
+    }
+    const session = new CardSession(student, generation, acquire, current);
+    CardSession.shared = isolated ? undefined : session;
+    return session;
+  }
+
+  private async check(): Promise<void> {
+    if (!await this.current(this.student, this.generation) || !this.active) {
+      this.grant = undefined;
+      throw new Error('校园卡账号已变化，请重新打开');
+    }
+  }
+
+  private async exchange(ticket: string): Promise<CardGrant> {
+    const code = ticket || await this.acquire();
+    if (!code) throw new Error(CARD_LOGIN_REQUIRED);
+    await this.check();
+    const token = await portalGet('ssologin?t=' + encodeURIComponent(code));
+    if (typeof token !== 'string' || !token.trim()) throw new Error(CARD_LOGIN_REQUIRED);
+    await this.check();
+    const summary = await portalRequest(SUMMARY, token.trim());
+    this.verify(summary);
+    await this.check();
+    const grant = new CardGrant(token.trim(), summary);
+    this.grant = grant;
+    return grant;
+  }
+
+  private verify(summary: PortalResponse): void {
+    const data = summary.data as Record<string, Object>;
+    if (!data || !data['sno']) throw new Error('无法确认校园卡账号，请重新登录');
+    parseCardBalance(data, this.student);
+  }
+
+  private async resolve(ticket: string): Promise<CardGrant> {
+    if (this.pending) return this.pending;
+    const task = this.exchange(ticket);
+    this.pending = task;
+    try {
+      return await task;
+    } finally {
+      if (this.pending === task) this.pending = undefined;
+    }
+  }
+
+  async read(path: string, timeout: number, ticket: string): Promise<PortalResponse> {
+    await this.check();
+    const cached = this.grant;
+    const age = cached ? Date.now() - cached.issuedAt : -1;
+    if (ticket || age < 0 || age >= TOKEN_LIFETIME) this.grant = undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) await this.check();
+      const existing = this.grant;
+      const grant = existing ?? await this.resolve(attempt === 0 ? ticket : '');
+      if (!existing) {
+        await this.check();
+        if (path === SUMMARY) return grant.summary;
+      }
+      try {
+        const response = await portalRequest(path, grant.token, timeout);
+        await this.check();
+        if (path === SUMMARY) {
+          try {
+            this.verify(response);
+          } catch (error) {
+            if (this.grant === grant) this.grant = undefined;
+            throw error as Error;
+          }
+        }
+        return response;
+      } catch (error) {
+        if ((error as Error).message !== CARD_LOGIN_REQUIRED) throw error as Error;
+        if (this.grant === grant) this.grant = undefined;
+        if (attempt > 0) throw error as Error;
+      }
+    }
+    throw new Error(CARD_LOGIN_REQUIRED);
+  }
+}
+
 export class CampusCardClient {
   private token: string = '';
+  private session: CardSession | undefined = undefined;
+  private ticket: string = '';
+
+  bind(student: string, generation: number, acquire: () => Promise<string>,
+    current: (student: string, generation: number) => Promise<boolean>, isolated: boolean): void {
+    this.session = CardSession.attach(student, generation, acquire, current, isolated);
+  }
+
+  private async request(path: string, timeout: number = 15000): Promise<PortalResponse> {
+    if (!this.session) return portalRequest(path, this.token, timeout);
+    const ticket = this.ticket;
+    this.ticket = '';
+    return this.session.read(path, timeout, ticket);
+  }
+
+  private async data(path: string): Promise<Object> {
+    const response = await this.request(path);
+    if (response.data === undefined || response.data === null) throw new Error('门户暂未返回校园卡数据');
+    return response.data;
+  }
+
   private verifiedId: string = '';
   private sessionGeneration: number = 0;
   private processedAt: string = '';
@@ -229,14 +372,18 @@ export class CampusCardClient {
   async login(ticket: string): Promise<void> {
     this.verifiedId = '';
     this.token = '';
+    if (this.session) {
+      this.ticket = ticket;
+      return;
+    }
     const value = await portalGet('ssologin?t=' + encodeURIComponent(ticket));
     if (typeof value !== 'string' || !value.trim()) throw new Error('门户登录失败，请重试');
     this.token = value.trim();
   }
 
   async spending(): Promise<ShenzhenSpending> {
-    if (!this.token) throw new Error('请先登录综合信息门户');
-    const data = await portalGet('index/getCountYkt', this.token);
+    if (!this.token && !this.session) throw new Error('请先登录综合信息门户');
+    const data = await this.data('index/getCountYkt');
     return parseShenzhenSpending(data as Record<string, Object>);
   }
 
@@ -245,7 +392,7 @@ export class CampusCardClient {
   }
 
   async historyPage(page: number, since: number, until: number): Promise<HistoryPage> {
-    if (!this.token || !this.canKeepHistory) throw new Error('请先确认校园卡账号');
+    if ((!this.token && !this.session) || !this.canKeepHistory) throw new Error('请先确认校园卡账号');
     const path = 'index/getBillDetailList?status=1&pageNum=' + page + '&pageSize=' + HISTORY_PAGE_SIZE +
       (since > 0 ? '&beginTime=' + encodeURIComponent(shanghaiTime(since)) : '') +
       '&endTime=' + encodeURIComponent(shanghaiTime(until));
@@ -275,11 +422,11 @@ export class CampusCardClient {
 
   // Reopening the card while the first page is in flight should not restart the slow query.
   private async billPage(path: string, today: string, timeout: number): Promise<PortalResponse> {
-    if (!this.verifiedId || !this.sessionGeneration) return portalRequest(path, this.token, timeout);
+    if (!this.verifiedId || !this.sessionGeneration) return this.request(path, timeout);
     const key = this.verifiedId + ':' + this.sessionGeneration + ':' + this.processedAt + ':' + today + ':' + path;
     const running = CampusCardClient.pending.get(key);
     if (running) return running;
-    const request = portalRequest(path, this.token, timeout);
+    const request = this.request(path, timeout);
     CampusCardClient.pending.set(key, request);
     try {
       return await request;
@@ -289,7 +436,7 @@ export class CampusCardClient {
   }
 
   async trend(now: number, active: () => boolean): Promise<ShenzhenBills> {
-    if (!this.token) throw new Error('请先登录综合信息门户');
+    if (!this.token && !this.session) throw new Error('请先登录综合信息门户');
     const days: string[] = [];
     for (let i = 6; i >= 0; i--) days.push(shanghaiTime(now - i * 86400000).slice(0, 10));
     const local = new Date(now + 28800000);
@@ -350,9 +497,9 @@ export class CampusCardClient {
 
   async balance(studentId: string, sessionGeneration: number = 0): Promise<CardBalance> {
     this.verifiedId = '';
-    if (!this.token) throw new Error('请先登录综合信息门户');
+    if (!this.token && !this.session) throw new Error('请先登录综合信息门户');
     const stored = !CampusCardClient.recent && sessionGeneration > 0 ? readBills() : undefined;
-    const data = await portalGet('index/getBillSummaryBySno', this.token);
+    const data = await this.data(SUMMARY);
     const record = data as Record<string, Object>;
     const balance = parseCardBalance(record, studentId);
     if (record['sno']) this.verifiedId = studentId.trim();
