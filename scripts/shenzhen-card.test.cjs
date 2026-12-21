@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const ts = require('typescript');
 const fs = require('node:fs');
 const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
 
 function load(file, rewrite = s => s, dependencies = {}) {
   const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/', file + '.ets'), 'utf8');
@@ -10,9 +11,7 @@ function load(file, rewrite = s => s, dependencies = {}) {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020
   }}).outputText;
   const api = {};
-  new Function('exports', 'require', 'isBenbuHome', 'isBenbuCardPage', 'BENBU_CARD_URL', 'todayBillsPending', js)(
-    api, () => dependencies, dependencies.isBenbuHome, dependencies.isBenbuCardPage, dependencies.BENBU_CARD_URL,
-    dependencies.todayBillsPending);
+  new Function('exports', 'require', js)(api, () => dependencies);
   return api;
 }
 
@@ -41,14 +40,119 @@ test('unavailable Shenzhen totals stay blank and actual zero is preserved', () =
   assert.throws(() => parseShenzhenSpending({weekAmount:null,monthAmount:'unknown'}));
 });
 
-function cardPage() {
-  const portal = {...load("feature/portal/BenbuCard"), ...load("feature/portal/CampusCard")};
-  const { Page } = load('pages/CampusCardPage', source => 'export class Page {' +
-    source.slice(source.indexOf('  private stopCardRead'), source.indexOf('  @Builder')) +
+const { EasCampus } = load('feature/eas/EasSession');
+
+function cardPage(overrides = {}) {
+  const portal = {...load("feature/portal/BenbuCard"), ...load("feature/portal/CampusCard"),
+    EasCampus, webview:{WebviewController:class {}}, ...overrides};
+  const { Page } = load('pages/CampusCardPage', source =>
+    source.slice(0, source.indexOf('const CARD_TEXT_INSET')) + 'export class Page {' +
+    source.slice(source.indexOf('  aboutToAppear'), source.indexOf('  @Builder')) +
     source.slice(source.indexOf('  private dayValue'), source.indexOf('  private barHeight')) + '}', portal);
   return Object.assign(new Page(), {phase:'login', pageRevision:1, deadline:-1, readTimer:-1,
-    manualBalance:false, benbu:true, spendingRevision:0, trendRevision:0, generation:0, trendDays:[]});
+    manualBalance:false, campus:EasCampus.BENBU, spendingRevision:0, trendRevision:0, generation:0, trendDays:[],
+    portalAction:'', loginTimer:-1, loginPending:false});
 }
+
+test('opening the card runs the campus-specific query instead of leaving the page loading', async () => {
+  let campus = EasCampus.SHENZHEN;
+  let queries = 0;
+  const page = cardPage({
+    EasSessionStore:{getInstance:() => ({loadPreferred:async () => ({campus,stuId:'student',sessionGeneration:1})})},
+    CampusPortal:{canUseCampusCard:session => session.campus !== EasCampus.WEIHAI},
+    EasWebLoginController:{configureWebCookies() {}},
+    ShenzhenLedger:class {},
+    ShenzhenLedgerStore:class { async open() {} },
+    CampusCardClient:class {
+      bind() { assert.equal(campus, EasCampus.SHENZHEN); }
+      async balance() { queries++; throw Error('offline'); }
+    }
+  });
+  page.getUIContext = () => ({getHostContext:() => ({})});
+  await page.reset();
+  assert.equal(queries, 1);
+  assert.equal(page.phase, 'failed');
+  assert.equal(page.errorText, 'offline');
+  assert.equal(page.balanceBusy, false);
+  campus = EasCampus.BENBU;
+  await page.reset();
+  assert.equal(page.phase, 'login');
+  assert.equal(page.loginPending, false);
+  campus = EasCampus.WEIHAI;
+  await page.reset();
+  assert.equal(page.phase, 'blocked');
+  assert.equal(queries, 1);
+});
+
+test('Benbu and Weihai cannot enter the Shenzhen refresh or re-login flow', async () => {
+  const { CARD_LOGIN_REQUIRED } = load('feature/portal/CampusCard');
+  for (const campus of [EasCampus.BENBU, EasCampus.WEIHAI]) {
+    const page = Object.assign(cardPage(), {campus, phase:'ready'});
+    assert.equal(page.offerPortalLogin(CARD_LOGIN_REQUIRED), false);
+    assert.equal(page.portalAction, '');
+    page.portalAction = '重新登录';
+    page.openPortalLogin();
+    await page.refresh();
+    assert.equal(page.phase, 'ready');
+    assert.equal(page.loginPending, false);
+    assert.equal(page.generation, 0);
+  }
+});
+
+test('Shenzhen refresh failures keep the last card, charts and history until the user chooses login', async () => {
+  const { CARD_LOGIN_REQUIRED, CARD_NETWORK_ERROR } = load('feature/portal/CampusCard');
+  const card = {amount:'1.00'}, history = {count:2}, daily = [1,2,3,4,5,6,7], summary = {week:'0.28'};
+  const page = Object.assign(cardPage(), {campus:EasCampus.SHENZHEN, phase:'ready', card, history,
+    ledger:{state:{balanceAt:Date.now()}}, trendDays:daily, shenzhenSpending:summary});
+  let error = CARD_NETWORK_ERROR;
+  page.client = {balance:async () => { throw Error(error); }};
+  await page.refresh();
+  assert.equal(page.portalAction, '');
+  assert.equal(page.phase, 'ready');
+  assert.match(page.errorText, /校园网/);
+  error = CARD_LOGIN_REQUIRED;
+  await page.refresh();
+  assert.equal(page.phase, 'ready');
+  assert.equal(page.portalAction, '重新登录');
+  assert.equal(page.loginPending, false);
+  page.openPortalLogin();
+  assert.equal(page.phase, 'login');
+  page.failLogin(page.generation, '门户加载超时');
+  assert.equal(page.phase, 'ready');
+  assert.equal(page.card, card);
+  assert.equal(page.history, history);
+  assert.equal(page.trendDays, daily);
+  assert.equal(page.shenzhenSpending, summary);
+  page.client = {login:async () => {}, balance:async () => card};
+  page.loadSpending = () => {};
+  await page.refresh('manual');
+  assert.equal(page.phase, 'ready');
+  assert.equal(page.portalAction, '');
+  assert.equal(page.errorText, '');
+});
+
+test('first refresh and ledger expiry never navigate to the login page themselves', async () => {
+  const { CARD_LOGIN_REQUIRED } = load('feature/portal/CampusCard');
+  const page = Object.assign(cardPage(), {campus:EasCampus.SHENZHEN, phase:'loading'});
+  const expired = async () => { throw Error(CARD_LOGIN_REQUIRED); };
+  page.client = {balance:async () => { throw Error('timeout'); }};
+  await page.refresh();
+  assert.equal(page.phase, 'failed');
+  assert.equal(page.portalAction, '');
+  page.client.balance = expired;
+  await page.refresh();
+  assert.equal(page.phase, 'ready');
+  assert.equal(page.portalAction, '重新登录');
+  page.portalAction = '';
+  page.ledger = {sync:expired};
+  await page.syncLedger(page.ledger, page.spendingRevision);
+  assert.equal(page.phase, 'ready');
+  assert.equal(page.portalAction, '重新登录');
+  assert.equal(page.loginPending, false);
+  const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/CampusCardPage.ets'), 'utf8');
+  const button = source.indexOf('HitaButton({ label: this.portalAction');
+  assert.ok(source.indexOf('校园卡余额（元）') < button && button < source.indexOf('消费统计（已同步部分）'));
+});
 
 test('only Shenzhen opens the card hall in the in-app browser without passing credentials', () => {
   const page = cardPage();
@@ -56,7 +160,7 @@ test('only Shenzhen opens the card hall in the in-app browser without passing cr
   page.getUIContext = () => ({ getRouter: () => ({ pushUrl: route => calls.push(route) }) });
   page.openShenzhenCardHall();
   assert.equal(calls.length, 0);
-  page.benbu = false;
+  page.campus = EasCampus.SHENZHEN;
   page.openShenzhenCardHall();
   assert.deepEqual(calls, [{
     url: 'pages/WebBrowserPage',
@@ -88,12 +192,12 @@ test('a stale Shenzhen summary cannot replace the new account', async () => {
 test('switching campuses clears the pending trend and ignores the previous account result', async () => {
   const page = cardPage();
   let finish;
-  page.benbu = false;
+  page.campus = EasCampus.SHENZHEN;
   page.client = {trend: () => new Promise(resolve => {finish = resolve;})};
   const pending = page.loadTrend();
   assert.equal(page.trendBusy, true);
   page.clearSpending();
-  page.benbu = true;
+  page.campus = EasCampus.BENBU;
   assert.equal(page.trendBusy, false);
   page.trendDays = [0, 0, 0, 0, 0, 0, 100];
   finish({daily:[0, 0, 0, 0, 0, 0, 200],summary:{month:'2.00'}});
@@ -212,7 +316,7 @@ test('only verified same-session, same-day bills can be reused; changed postings
 
 test('a warm entry skips a redundant query, manual updates keep the chart visible and coalesce taps', async () => {
   const page = cardPage();
-  page.benbu = false;
+  page.campus = EasCampus.SHENZHEN;
   let calls = 0, finish;
   const cached = {daily:[0,0,0,0,0,200,0],latestDay:'',summary:{yesterday:'2.00'}};
   page.client = {login: async()=>{}, balance: async()=>({processedAt:''}), cachedBills:()=>cached, cachedTime:()=>'12:00',
@@ -310,7 +414,7 @@ test('newest-first pages stop after covering the month and the last seven days',
 
 test('a verified zero is shown, but an all-zero fallback is marked unverified after a detail failure', async () => {
   const page = cardPage();
-  page.benbu = false;
+  page.campus = EasCampus.SHENZHEN;
   const zeros = {yesterday:'0.00',week:'0.00',month:'0.00'};
   const daily = Array(7).fill(0);
   page.client = {trend: async () => ({daily,summary:zeros})};
@@ -377,6 +481,104 @@ test('rolling main campus snapshots keep old months and repeated payments withou
   assert.equal(restored.query(view,now).amount,'9.60');
   assert.throws(()=>restored.mergeMonth(balance,[row,{...row,effectdate:'bad'}],now));
   assert.equal(restored.query(view,now).count,3);
+});
+
+function ledgerFixture(t) {
+  const sql = new DatabaseSync(':memory:');
+  t.after(() => sql.close());
+  const db = {
+    executeSql:async (query, args = []) => sql.prepare(query).run(...args),
+    querySql:async (query, args) => {
+      const rows = sql.prepare(query).all(...args);
+      let i = -1;
+      return {goToNextRow:() => ++i < rows.length, getString:col => Object.values(rows[i])[col], close() {}};
+    }
+  };
+  const {ShenzhenLedgerStore} = load('feature/portal/ShenzhenLedgerStore', undefined, {
+    EasCampus,
+    relationalStore:{SecurityLevel:{S3:3}, getRdbStore:async (_,config) => {
+      assert.equal(config.encrypt, true);
+      assert.equal(config.securityLevel, 3);
+      return db;
+    }}
+  });
+  const card = load('feature/portal/CampusCard');
+  const {ShenzhenLedger,HistoryView,HistoryRange} = load('feature/portal/ShenzhenLedger', undefined, card);
+  const all = Object.assign(new HistoryView(), {range:HistoryRange.ALL});
+  return async (student, revision, campus = EasCampus.SHENZHEN) => {
+    const store = new ShenzhenLedgerStore(student, revision, campus);
+    const ledger = new ShenzhenLedger();
+    await store.open({}, ledger);
+    return {store, ledger, history:() => ledger.query(all, Date.now())};
+  };
+}
+
+test('Benbu keeps the original ledger key and does not inherit Shenzhen cross-login retention', async t => {
+  const open = ledgerFixture(t);
+  const main = await open('student', 1, EasCampus.BENBU);
+  assert.equal(main.store.student, 'benbu:student');
+  const rows = main.ledger.mergeMonth({amount:'2.00', processedAt:'', status:''},
+    [{effectdate:Date.now(), tranamt:-10}], Date.now());
+  await main.store.save(main.ledger.state, rows);
+  assert.equal((await open('student', 1, EasCampus.BENBU)).history().count, 1);
+  assert.equal((await open('student', 2, EasCampus.BENBU)).ledger.state, undefined);
+  assert.equal((await open('student', 2)).ledger.state, undefined);
+});
+
+test('the encrypted Shenzhen ledger survives re-login and old writes cannot replace a new account snapshot', async t => {
+  const open = ledgerFixture(t);
+  const balance = {amount:'2.00', processedAt:'', status:''};
+  const when = Date.parse('2025-01-02T00:00:00Z');
+  const payment = {effectdate:when, tranamt:-130};
+  const first = await open('student', 1);
+  first.ledger.begin(balance, when);
+  const batch = first.ledger.accept({rows:[payment,payment],total:2}, when);
+  await first.store.save(first.ledger.state, batch);
+  assert.equal((await open('other', 2)).ledger.state, undefined);
+  assert.equal((await open('student', 2, EasCampus.BENBU)).ledger.state, undefined);
+  const next = await open('student', 2);
+  assert.deepEqual(next.ledger.state.card, balance);
+  assert.equal(next.history().count, 2);
+  await first.store.save({...first.ledger.state,card:{...balance,amount:'9.00'}}, []);
+  const current = await open('student', 2);
+  assert.deepEqual(current.ledger.state.card, balance);
+  current.ledger.begin(balance, Date.now());
+  const recent = {effectdate:Date.now() - 1000, tranamt:-20};
+  const added = current.ledger.accept({rows:[recent,payment,payment],total:3}, Date.now());
+  await current.store.save(current.ledger.state, added);
+  const restored = await open('student', 3);
+  assert.equal(restored.history().count, 3);
+  assert.equal(restored.history().amount, '2.80');
+});
+
+test('a changed first download retains the old prefix offline and replays without losing or doubling payments', async t => {
+  const open = ledgerFixture(t);
+  const balance = {amount:'1.00', processedAt:'', status:''};
+  const now = Date.now();
+  const rows = Array.from({length:42}, (_,i) => ({effectdate:now - i * 1000, tranamt:-10}));
+  const first = await open('student', 1);
+  first.ledger.begin(balance, now);
+  const prefix = first.ledger.accept({rows:rows.slice(1,21), total:41}, now);
+  await first.store.save(first.ledger.state, prefix);
+  const next = await open('student', 2);
+  next.ledger.begin(balance, now);
+  const pages = [];
+  await assert.rejects(next.ledger.sync({historyPage:async page => {
+    pages.push(page);
+    if (pages.length === 3) throw Error('offline');
+    return {rows:rows.slice((page-1)*20, page*20), total:42};
+  }}, () => true, (state, batch) => next.store.save(state, batch)), /offline/);
+  assert.deepEqual(pages, [2,1,2]);
+  const restored = await open('student', 3);
+  assert.equal(restored.history().count, 21);
+  restored.ledger.begin(balance, now);
+  await restored.ledger.sync({historyPage:async page => ({
+    rows:rows.slice((page-1)*20, page*20), total:42
+  })}, () => true, (state, batch) => restored.store.save(state, batch));
+  const final = await open('student', 4);
+  assert.equal(final.history().count, 42);
+  assert.equal(final.history().amount, '4.20');
+  assert.equal(final.history().complete, true);
 });
 
 function portalFixture() {
@@ -457,6 +659,49 @@ test('card recovery stops after one renewal, ignores network faults and blocks l
   f.active = false;
   await assert.rejects(client.balance(f.student, 1), /账号已变化/);
   assert.equal(f.tickets, 2);
+});
+
+test('only explicit portal authentication errors require interactive login', async () => {
+  let response;
+  const { CampusCardClient, CARD_LOGIN_REQUIRED, CARD_REFRESH_FAILED } = load('feature/portal/CampusCard', undefined, {
+    EasHttpMethod: {GET:'GET'}, EasApiClient: {requestFirstHop:async () => response}
+  });
+  let ticket = '';
+  const client = new CampusCardClient();
+  client.bind('student', 1, async () => ticket, async () => true, false);
+  const balance = () => client.balance('student', 1);
+  await assert.rejects(balance(), { message: CARD_REFRESH_FAILED });
+  ticket = 'callback';
+  for (response of [
+    {statusCode:503}, {statusCode:403}, {statusCode:200, body:'<html>maintenance</html>'},
+    {statusCode:200, body:JSON.stringify({code:200, data:''})},
+    ...['参数缺失', 'token 服务不可用', '登录接口错误'].map(msg =>
+      ({statusCode:200, body:JSON.stringify({code:500, msg})}))
+  ]) await assert.rejects(balance(), error => !/登录/.test(error.message));
+  for (response of [
+    {statusCode:401}, {statusCode:302, location:'https://ids.hit.edu.cn/authserver/login?service=test'},
+    {statusCode:200, body:JSON.stringify({code:401})},
+    {statusCode:200, body:JSON.stringify({code:500, msg:'token已失效'})}
+  ]) await assert.rejects(balance(), { message: CARD_LOGIN_REQUIRED });
+});
+
+test('silent CAS distinguishes timeouts and unexpected pages from an actual sign-in prompt', async () => {
+  let response = {statusCode:0};
+  const card = load('feature/portal/CampusCard');
+  const { silentCardTicket } = load('feature/portal/ShenzhenCardLogin', undefined, {
+    ...card, ...load('feature/eas/EasSessionStatus'), url: { URL: Object.assign(URL, {parseURL:URL.parse}) },
+    cookiesFor:async () => new Map(), rememberCookies() {}, EasSession:{buildCookieHeader:() => ''},
+    EasHttpMethod:{GET:'GET'}, EasApiClient:{requestFirstHop:async () => response}
+  });
+  await assert.rejects(silentCardTicket(), {message:card.CARD_NETWORK_ERROR});
+  response = {statusCode:200, body:'<p>维护中</p>'};
+  assert.equal(await silentCardTicket(), '');
+  response = {statusCode:503, body:'<input type="password">'};
+  assert.equal(await silentCardTicket(), '');
+  response = {statusCode:200, body:'<form action="/authserver/login"><input type="password"></form>'};
+  await assert.rejects(silentCardTicket(), {message:card.CARD_LOGIN_REQUIRED});
+  response = {statusCode:302, location:'/authserver/reauthcheck/index.html'};
+  await assert.rejects(silentCardTicket(), {message:card.CARD_LOGIN_REQUIRED});
 });
 
 test('silent card SSO limits redirects to CAS and the portal with separate cookie headers', async () => {

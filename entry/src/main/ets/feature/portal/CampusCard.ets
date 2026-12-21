@@ -5,6 +5,10 @@ import { buffer, util } from '@kit.ArkTS';
 const PORTAL_API = 'https://dxcdp.hitsz.edu.cn/portal-api/';
 export const CARD_LOGIN = 'https://ids.hit.edu.cn/authserver/login?service=' +
   encodeURIComponent('https://dxcdp.hitsz.edu.cn:443/portal-api/login_cas');
+export const CARD_LOGIN_REQUIRED = '门户登录已失效，请重新登录';
+export const CARD_NETWORK_ERROR = '连接门户失败或超时，请检查校园网或 aTrust 连接后重试';
+export const CARD_REFRESH_FAILED = '校园卡刷新失败，请稍后重试';
+export const CARD_ACCOUNT_MISMATCH = '门户账号与当前教务账号不一致，请切换账号';
 
 export interface CardBalance {
   amount: string;
@@ -56,18 +60,22 @@ async function portalRequest(path: string, token: string, timeoutMs: number = 15
   headers.set('Cache-Control', 'no-cache, no-store');
   if (token) headers.set('token', token);
   const response = await EasApiClient.requestFirstHop(PORTAL_API + path, EasHttpMethod.GET, headers, '', timeoutMs);
-  if (response.statusCode === 0) throw new Error('连接综合信息门户失败或超时，请稍后重试');
-  if (response.statusCode === 401) throw new Error(CARD_LOGIN_REQUIRED);
+  if (response.statusCode === 0) throw new Error(CARD_NETWORK_ERROR);
+  if (response.statusCode === 401 || (response.statusCode >= 300 && response.statusCode < 400 &&
+    /^https:\/\/ids\.hit\.edu\.cn(?::443)?\/authserver\/login(?:[/?#]|$)/i.test(response.location ?? ''))) {
+    throw new Error(CARD_LOGIN_REQUIRED);
+  }
   if (response.statusCode !== 200) throw new Error('综合信息门户暂时无法访问（HTTP ' + response.statusCode + '）');
   let result: PortalResponse;
   try {
     result = JSON.parse(response.body) as PortalResponse;
   } catch (_) {
-    throw new Error('门户未返回有效数据，请重新登录');
+    throw new Error('门户未返回有效数据，请稍后重试');
   }
   const code = String(result?.code ?? '');
   if (code !== '0' && code !== '200') {
-    if (code === '401' || (code === '500' && /参数缺失|token|登录/i.test(result?.msg ?? ''))) {
+    const expired = /未登录|请(?:先|重新)登录|(?:登录|会话|令牌|token|session)(?:状态)?\s*(?:已)?(?:失效|过期|无效)|(?:token|session)\s+(?:has\s+)?(?:expired|invalid)|invalid\s+token/i;
+    if (code === '401' || (code === '500' && expired.test(result?.msg ?? ''))) {
       throw new Error(CARD_LOGIN_REQUIRED);
     }
     if (path.startsWith('index/getBillDetailList')) {
@@ -93,7 +101,7 @@ function matchesCardAccount(sno: string, studentId: string): boolean {
 export function parseCardBalance(data: Record<string, Object>, studentId: string): CardBalance {
   const account = studentId.trim();
   if (account && data['sno'] && !matchesCardAccount(String(data['sno']).trim(), account)) {
-    throw new Error('门户账号与当前教务账号不一致，请切换账号');
+    throw new Error(CARD_ACCOUNT_MISMATCH);
   }
   const raw = String(data['cardbalance'] ?? '').trim();
   if (!/^-?\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new Error('未获取到有效余额');
@@ -219,7 +227,6 @@ function billCents(row: BillRow): number {
 
 const SUMMARY = 'index/getBillSummaryBySno';
 const TOKEN_LIFETIME = 10 * 60 * 60 * 1000;
-export const CARD_LOGIN_REQUIRED = '门户登录已失效，请重新登录';
 
 class CardGrant {
   token: string;
@@ -275,10 +282,10 @@ class CardSession {
 
   private async exchange(ticket: string): Promise<CardGrant> {
     const code = ticket || await this.acquire();
-    if (!code) throw new Error(CARD_LOGIN_REQUIRED);
+    if (!code) throw new Error(CARD_REFRESH_FAILED);
     await this.check();
     const token = await portalGet('ssologin?t=' + encodeURIComponent(code));
-    if (typeof token !== 'string' || !token.trim()) throw new Error(CARD_LOGIN_REQUIRED);
+    if (typeof token !== 'string' || !token.trim()) throw new Error(CARD_REFRESH_FAILED);
     await this.check();
     const summary = await portalRequest(SUMMARY, token.trim());
     this.verify(summary);
@@ -290,7 +297,7 @@ class CardSession {
 
   private verify(summary: PortalResponse): void {
     const data = summary.data as Record<string, Object>;
-    if (!data || !data['sno']) throw new Error('无法确认校园卡账号，请重新登录');
+    if (!data || !data['sno']) throw new Error('无法确认校园卡账号，请稍后重试');
     parseCardBalance(data, this.student);
   }
 

@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { relationalStore } from '@kit.ArkData';
+import { EasCampus } from '../eas/EasSession';
 import { CardTransaction, LedgerCheckpoint, ShenzhenLedger } from './ShenzhenLedger';
 
 // A separate encrypted database keeps the ledger out of timetable exports and backups.
@@ -7,9 +8,12 @@ export class ShenzhenLedgerStore {
   private db: relationalStore.RdbStore | undefined = undefined;
   private student: string;
   private revision: number;
+  private campus: EasCampus;
 
-  constructor(student: string, revision: number) {
-    this.student = student;
+  constructor(student: string, revision: number, campus: EasCampus) {
+    this.campus = campus;
+    // Keep the existing keys for both campuses; only Shenzhen carries history across logins.
+    this.student = campus === EasCampus.SHENZHEN ? student : campus.toLowerCase() + ':' + student;
     this.revision = revision;
   }
 
@@ -20,6 +24,13 @@ export class ShenzhenLedgerStore {
     const db = await relationalStore.getRdbStore(context, config);
     await db.executeSql('CREATE TABLE IF NOT EXISTS ledger (student TEXT NOT NULL, revision INTEGER NOT NULL, ' +
       'item TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(student, revision, item))');
+    if (this.campus === EasCampus.SHENZHEN) {
+      // Carry the entire checkpoint forward atomically. Late writes by an older login
+      // still target its own revision and cannot overwrite the current ledger.
+      await db.executeSql('UPDATE ledger SET revision = ? WHERE student = ? AND revision < ? AND revision = ' +
+        '(SELECT MAX(revision) FROM ledger WHERE student = ? AND item = ?)',
+        [this.revision, this.student, this.revision, this.student, 'state']);
+    }
     const result = await db.querySql('SELECT item, payload FROM ledger WHERE student = ? AND revision = ?',
       [this.student, this.revision]);
     const rows: CardTransaction[] = [];
@@ -59,7 +70,7 @@ export class ShenzhenLedgerStore {
     }
   }
 
-  async save(state: LedgerCheckpoint, rows: CardTransaction[], restart: boolean): Promise<void> {
+  async save(state: LedgerCheckpoint, rows: CardTransaction[]): Promise<void> {
     if (!this.db) throw new Error('账本未打开');
     const args: relationalStore.ValueType[] = [this.student, this.revision, 'state', JSON.stringify(state)];
     let values = '(?, ?, ?, ?)';
@@ -68,22 +79,7 @@ export class ShenzhenLedgerStore {
       args.push(this.student, this.revision, row.id, JSON.stringify(row));
     }
     const insert = 'INSERT OR REPLACE INTO ledger (student, revision, item, payload) VALUES ' + values;
-    if (restart) {
-      const tx = await this.db.createTransaction();
-      try {
-        await tx.execute('DELETE FROM ledger WHERE student = ? AND revision = ?', [this.student, this.revision]);
-        await tx.execute(insert, args);
-        await tx.commit();
-      } catch (error) {
-        await tx.rollback();
-        throw error as Error;
-      }
-      return;
-    }
     // Commit the cursor and all rows of this page in one atomic statement.
     await this.db.executeSql(insert, args);
-    if (!rows.length && state.next === 1) {
-      await this.db.executeSql('DELETE FROM ledger WHERE student = ? AND revision < ?', [this.student, this.revision]);
-    }
   }
 }

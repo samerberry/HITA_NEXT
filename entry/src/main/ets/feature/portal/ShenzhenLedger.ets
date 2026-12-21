@@ -86,7 +86,7 @@ export class ShenzhenLedger {
         typeof row.type !== 'string' || typeof row.merchant !== 'string') throw new Error('账本数据异常');
       saved.set(row.id, row);
     }
-    if (saved.size !== entries.length || (!state.complete && state.received !== entries.length)) {
+    if (saved.size !== entries.length || (!state.complete && state.received > entries.length)) {
       throw new Error('账本记录不完整');
     }
     this.state = state;
@@ -107,7 +107,7 @@ export class ShenzhenLedger {
   begin(card: CardBalance, now: number): void {
     const previous = this.state;
     this.counts.clear();
-    if (previous && !previous.complete && previous.next > 1) {
+    if (previous && !previous.complete && previous.next > 1 && previous.received === this.ordered.length) {
       // A fixed cutoff keeps page boundaries stable while a first download is resumed.
       for (const row of this.ordered) {
         const key = keyOf(row);
@@ -117,7 +117,8 @@ export class ShenzhenLedger {
       previous.balanceAt = now;
       return;
     }
-    const since = previous?.since || this.updateSince();
+    // A replay interrupted before reaching the saved prefix must start at page one.
+    const since = previous?.complete ? previous.since || this.updateSince() : 0;
     this.state = { card: card, balanceAt: now, complete: previous?.complete ?? false,
       updatedAt: previous?.updatedAt ?? 0, next: 1, until: now, since: since, received: 0, total: 0 };
   }
@@ -143,10 +144,7 @@ export class ShenzhenLedger {
       throw new Error('交易明细不完整，请重试');
     }
     const batch = page.rows.map((row: BillRow) => transaction(row));
-    if (restart) {
-      this.entries.clear();
-      this.counts.clear();
-    }
+    if (restart) this.counts.clear();
     // Count occurrences within one snapshot: two identical payments are distinct,
     // but re-fetching the same day must not count either of them twice.
     this.mergeBatch(batch);
@@ -184,11 +182,11 @@ export class ShenzhenLedger {
   }
 
   async sync(client: CampusCardClient, active: () => boolean,
-    publish: (state: LedgerCheckpoint, rows: CardTransaction[], restart: boolean) => Promise<void>): Promise<void> {
+    publish: (state: LedgerCheckpoint, rows: CardTransaction[]) => Promise<void>): Promise<void> {
     const state = this.state;
     if (!state) return;
     let restarted = false;
-    await publish(state, [], false);
+    await publish(state, []);
     while (active() && state.until) {
       let result = await client.historyPage(state.next, state.since, state.until);
       if (!active()) return;
@@ -200,7 +198,7 @@ export class ShenzhenLedger {
         restarted = true;
       }
       const batch = this.accept(result, Date.now(), restart);
-      await publish(state, batch, restart);
+      await publish(state, batch);
     }
   }
 

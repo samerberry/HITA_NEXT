@@ -21,8 +21,8 @@ import { HitaColors } from '../common/theme/HitaColors';
 import { NAV_BAR_INSET_FALLBACK, STATUS_BAR_INSET_FALLBACK } from '../common/theme/StatusBarInset';
 import { EasSessionStore, EAS_SESSION_REVISION_KEY } from '../feature/eas/EasSessionStore';
 import { currentCardAccount, silentCardTicket } from '../feature/portal/ShenzhenCardLogin';
-import { CARD_LOGIN, CARD_LOGIN_REQUIRED, CampusCardClient, CardBalance, ShenzhenBills, ShenzhenSpending, portalCallback, shanghaiTime,
-  todayBillsPending } from '../feature/portal/CampusCard';
+import { CARD_ACCOUNT_MISMATCH, CARD_LOGIN, CARD_LOGIN_REQUIRED, CARD_REFRESH_FAILED, CampusCardClient,
+  CardBalance, ShenzhenBills, ShenzhenSpending, portalCallback, shanghaiTime, todayBillsPending } from '../feature/portal/CampusCard';
 import { CardTransaction, HistoryRange, HistoryView, LedgerCheckpoint, ShenzhenLedger } from '../feature/portal/ShenzhenLedger';
 import { ShenzhenLedgerStore } from '../feature/portal/ShenzhenLedgerStore';
 import { ShenzhenCardHistory } from '../feature/portal/ShenzhenCardHistory';
@@ -40,8 +40,9 @@ struct CampusCardPage {
   @State phase: string = 'loading';
   @State card: CardBalance | undefined = undefined;
   @State errorText: string = '';
+  @State portalAction: string = '';
   @State privateLogin: boolean = false;
-  @State benbu: boolean = false;
+  @State campus: EasCampus | undefined = undefined;
   @State balanceHint: string = '';
   @State offerDetail: boolean = false;
   private manualBalance: boolean = false;
@@ -106,6 +107,8 @@ struct CampusCardPage {
     this.historyError = '';
     this.memoryOnly = false;
     this.errorText = '';
+    this.portalAction = '';
+    this.campus = undefined;
     this.balanceBusy = false;
     this.stopCardRead();
     const attempt = ++this.generation;
@@ -121,14 +124,15 @@ struct CampusCardPage {
     }
 
     this.openedDetail = false;
-    this.benbu = session.campus === EasCampus.BENBU;
+    this.campus = session.campus;
+    if (this.campus === EasCampus.SHENZHEN) this.privateLogin = false;
     this.portalVisible = false;
     EasWebLoginController.configureWebCookies();
     this.studentId = session.stuId.trim();
     this.sessionGeneration = session.sessionGeneration;
     if (this.studentId && this.sessionGeneration > 0) {
       const ledger = new ShenzhenLedger();
-      const store = new ShenzhenLedgerStore(this.benbu ? 'benbu:' + this.studentId : this.studentId, this.sessionGeneration);
+      const store = new ShenzhenLedgerStore(this.studentId, this.sessionGeneration, session.campus);
       try {
         await store.open(this.getUIContext().getHostContext() as common.Context, ledger);
         if (attempt !== this.generation) return;
@@ -138,28 +142,57 @@ struct CampusCardPage {
         this.memoryOnly = true;
       }
       this.ledger = ledger;
-      if (!this.benbu && ledger.state && !this.privateLogin) {
+      if (this.campus === EasCampus.SHENZHEN && ledger.state) {
         this.card = ledger.state.card;
         this.localBalance = shanghaiTime(ledger.state.balanceAt).slice(0, 16);
         this.showLedger();
       }
     }
-    // Use the same Web profile as teaching sign-in. Keep an isolated retry for switching accounts.
-    this.controller = new webview.WebviewController();
-    if (!this.benbu && this.studentId && this.sessionGeneration > 0) {
-      this.client.bind(this.studentId, this.sessionGeneration, this.privateLogin ? async () => '' : silentCardTicket,
-        currentCardAccount, this.privateLogin);
-      if (!this.privateLogin) {
-        await this.refresh('', true);
-        return;
+    if (this.campus === EasCampus.BENBU) {
+      this.controller = new webview.WebviewController();
+      this.showPortal(attempt);
+      return;
+    }
+    if (this.campus !== EasCampus.SHENZHEN) {
+      this.phase = 'blocked';
+      return;
+    }
+    if (this.studentId && this.sessionGeneration > 0) {
+      this.client.bind(this.studentId, this.sessionGeneration, silentCardTicket, currentCardAccount, false);
+      await this.refresh('', true);
+    } else {
+      this.portalAction = '登录门户';
+      this.phase = 'ready';
+    }
+  }
+
+  private openPortalLogin(): void {
+    if (this.campus !== EasCampus.SHENZHEN || !this.portalAction || this.balanceBusy ||
+      this.spendingBusy || this.trendBusy) return;
+    this.stopLoginWait();
+    if (this.portalAction === '切换门户账号' && !this.privateLogin) {
+      this.privateLogin = true;
+      if (this.studentId && this.sessionGeneration > 0) {
+        this.client.bind(this.studentId, this.sessionGeneration, async () => {
+          throw new Error(CARD_LOGIN_REQUIRED);
+        }, currentCardAccount, true);
       }
     }
-    this.showPortal(attempt);
+    this.controller = new webview.WebviewController();
+    this.showPortal(++this.generation);
+  }
+
+  private offerPortalLogin(message: string): boolean {
+    if (this.campus !== EasCampus.SHENZHEN) return false;
+    if (message === CARD_LOGIN_REQUIRED) this.portalAction = '重新登录';
+    else if (message === CARD_ACCOUNT_MISMATCH) this.portalAction = '切换门户账号';
+    else return false;
+    return true;
   }
 
   private showPortal(attempt: number): void {
     this.phase = 'login';
-    if (!this.benbu) {
+    if (this.campus === EasCampus.SHENZHEN) {
       this.loginAttempt = attempt;
       this.waitForLogin(attempt, CARD_LOGIN);
     }
@@ -203,7 +236,7 @@ struct CampusCardPage {
   }
 
   private async readBenbuCard(revision: number, remaining: number): Promise<void> {
-    if (revision !== this.pageRevision || !this.benbu || this.phase !== 'login') return;
+    if (revision !== this.pageRevision || this.campus !== EasCampus.BENBU || this.phase !== 'login') return;
     let raw: string = '';
     try {
       const url = this.controller.getUrl();
@@ -275,7 +308,7 @@ struct CampusCardPage {
 
   private loadSpending(entering: boolean = false): void {
     const now = Date.now();
-    if (!this.benbu && this.ledger && this.card && this.client.canKeepHistory) {
+    if (this.campus === EasCampus.SHENZHEN && this.ledger && this.card && this.client.canKeepHistory) {
       const state = this.ledger.state;
       this.historyError = '';
       this.spendingMessage = '';
@@ -292,14 +325,14 @@ struct CampusCardPage {
     }
     // Without an account match only show live aggregates, never persist a ledger.
     this.history = undefined;
-    const cached = !this.benbu && this.card ? this.client.cachedBills(now) : undefined;
+    const cached = this.campus === EasCampus.SHENZHEN && this.card ? this.client.cachedBills(now) : undefined;
     const keepSelection = cached && this.trendDays.length === 7;
     this.clearSpending();
     this.trendTime = now;
     if (!keepSelection) this.selectedDay = 6;
     this.spendingBusy = true;
     const revision = this.spendingRevision;
-    if (!this.benbu) {
+    if (this.campus === EasCampus.SHENZHEN) {
       if (cached) this.showBills(cached);
       if (entering && cached && this.client.cachedBills(now, true)) {
         this.stopSpending();
@@ -322,7 +355,7 @@ struct CampusCardPage {
     if (!this.ledger) return;
     this.trendTime = Date.now();
     this.history = this.ledger.query(selection, this.trendTime);
-    if (this.benbu) return;
+    if (this.campus !== EasCampus.SHENZHEN) return;
     const bills = this.ledger.bills(this.trendTime);
     if (bills) this.showBills(bills);
   }
@@ -339,12 +372,12 @@ struct CampusCardPage {
   private async syncLedger(ledger: ShenzhenLedger, revision: number): Promise<void> {
     const active = (): boolean => revision === this.spendingRevision && ledger === this.ledger;
     try {
-      await ledger.sync(this.client, active, async (state: LedgerCheckpoint, rows: CardTransaction[], restart: boolean) => {
+      await ledger.sync(this.client, active, async (state: LedgerCheckpoint, rows: CardTransaction[]) => {
         if (!active()) return;
         this.showLedger();
         if (!this.ledgerStore) return;
         try {
-          await this.ledgerStore.save(state, rows, restart);
+          await this.ledgerStore.save(state, rows);
         } catch (_) {
           if (!active()) return;
           this.ledgerStore = undefined;
@@ -354,6 +387,7 @@ struct CampusCardPage {
     } catch (error) {
       if (!active()) return;
       this.historyError = (error as Error).message || '交易明细同步失败';
+      this.offerPortalLogin(this.historyError);
     } finally {
       if (active()) this.stopSpending();
     }
@@ -377,6 +411,11 @@ struct CampusCardPage {
       this.stopSpending();
     } catch (error) {
       if (revision !== this.trendRevision) return;
+      if (this.offerPortalLogin((error as Error).message)) {
+        this.errorText = (error as Error).message;
+        this.stopSpending();
+        return;
+      }
       if (this.trendDays.length === 7) {
         this.spendingMessage = '刷新失败，显示上次结果';
         this.stopSpending();
@@ -402,6 +441,7 @@ struct CampusCardPage {
     } catch (error) {
       if (revision !== this.spendingRevision) return;
       this.spendingMessage = (error as Error).message || '消费汇总加载失败';
+      if (this.offerPortalLogin(this.spendingMessage)) this.errorText = this.spendingMessage;
     }
     this.stopSpending();
   }
@@ -436,7 +476,7 @@ struct CampusCardPage {
         }
       } else {
         this.spendingMessage = spendingError(raw);
-        if (this.benbu && this.ledger?.state) this.showLedger();
+        if (this.campus === EasCampus.BENBU && this.ledger?.state) this.showLedger();
       }
     } catch (_) {
       if (revision !== this.spendingRevision) return;
@@ -446,7 +486,7 @@ struct CampusCardPage {
   }
 
   private reportPage(stage: string, url: string): void {
-    if (!DEBUG || !this.benbu) return;
+    if (!DEBUG || this.campus !== EasCampus.BENBU) return;
     const kind = isBenbuHome(url) ? 'home' : isBenbuCardPage(url) ? 'card' :
       /^https:\/\/ids\.hit\.edu\.cn\//i.test(url) ? 'auth' : 'other';
     hilog.info(0, 'HitaCard', '%{public}s %{public}s', stage, kind);
@@ -460,7 +500,7 @@ struct CampusCardPage {
   }
 
   private isLoggingIn(attempt: number): boolean {
-    return this.phase === 'login' && !this.benbu && attempt === this.generation;
+    return this.phase === 'login' && this.campus === EasCampus.SHENZHEN && attempt === this.generation;
   }
 
   private waitForLogin(attempt: number, url: string): void {
@@ -478,7 +518,7 @@ struct CampusCardPage {
     if (!this.isLoggingIn(attempt)) return;
     this.stopLoginWait();
     this.errorText = message;
-    this.phase = this.card && this.history ? 'ready' : 'failed';
+    this.phase = this.card || this.portalAction ? 'ready' : 'failed';
   }
 
   private loginError(attempt: number, url: string, code: number): void {
@@ -488,7 +528,7 @@ struct CampusCardPage {
   }
 
   private openShenzhenCardHall(): void {
-    if (this.benbu) return;
+    if (this.campus !== EasCampus.SHENZHEN) return;
     this.getUIContext().getRouter().pushUrl({
       url: 'pages/WebBrowserPage',
       params: { title: '一卡通服务大厅', url: 'https://yktdt.utsz.edu.cn/plat/shouyeUser' }
@@ -505,7 +545,7 @@ struct CampusCardPage {
   }
 
   private async refresh(ticket: string = '', entering: boolean = false): Promise<void> {
-    if (this.balanceBusy || this.trendBusy || this.spendingBusy) return;
+    if (this.campus !== EasCampus.SHENZHEN || this.balanceBusy || this.trendBusy || this.spendingBusy) return;
     const attempt = ++this.generation;
     const client = this.client;
     this.balanceBusy = true;
@@ -518,20 +558,16 @@ struct CampusCardPage {
       this.card = result;
       this.localBalance = '';
       this.errorText = '';
+      this.portalAction = '';
       this.phase = 'ready';
       this.loadSpending(entering || !!ticket);
     } catch (error) {
       if (attempt !== this.generation) return;
-      if (!ticket && !this.benbu && (error as Error).message === CARD_LOGIN_REQUIRED) {
-        this.showPortal(attempt);
-        return;
-      }
-      this.errorText = (error as Error).message;
-      if (this.card && this.history && !this.errorText.includes('账号不一致')) {
-        this.phase = 'ready';
-        this.localBalance = shanghaiTime(this.ledger?.state?.balanceAt ?? Date.now()).slice(0, 16);
-      } else {
-        this.phase = 'failed';
+      this.errorText = (error as Error).message || CARD_REFRESH_FAILED;
+      this.offerPortalLogin(this.errorText);
+      this.phase = this.card || this.portalAction ? 'ready' : 'failed';
+      if (this.card && this.ledger?.state) {
+        this.localBalance = shanghaiTime(this.ledger.state.balanceAt).slice(0, 16);
       }
     } finally {
       if (attempt === this.generation) this.balanceBusy = false;
@@ -648,7 +684,8 @@ struct CampusCardPage {
   build() {
     Stack({ alignContent: Alignment.Top }) {
       this.portalBody()
-      if (this.card && (this.phase === 'ready' || (this.phase === 'login' && this.loginPending))) {
+      if ((this.phase === 'ready' && (this.card || this.portalAction)) ||
+        (this.card && this.phase === 'login' && this.loginPending)) {
         this.cardContent()
         HeaderFadeMask({ maskOpacity: this.fadeOpacity, headerHeight: HitaDesign.headerHeight })
       }
@@ -656,12 +693,12 @@ struct CampusCardPage {
         Row({ space: HitaDesign.spaceSm }) {
           HeaderBackButton({ onBack: () => this.getUIContext().getRouter().back() })
           Text(this.phase === 'login' && !(this.loginPending && this.card) ?
-            (this.benbu ? '本部校园门户' : '深圳综合信息门户') : '校园卡')
+            (this.campus === EasCampus.BENBU ? '本部校园门户' : '深圳综合信息门户') : '校园卡')
             .fontSize(HitaDesign.section).fontWeight(FontWeight.Bold)
             .fontColor(HitaColors.onSurface).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (!this.benbu && this.phase === 'login') {
-            HeaderActionButton({ label: '刷新', onTap: () => { void this.reset(); } })
-          } else if (this.benbu && this.phase === 'login' && !this.portalVisible) {
+          if (this.campus === EasCampus.SHENZHEN && this.phase === 'login') {
+            HeaderActionButton({ label: '刷新', onTap: () => this.openPortalLogin() })
+          } else if (this.campus === EasCampus.BENBU && this.phase === 'login' && !this.portalVisible) {
             HeaderActionButton({ label: '刷新', onTap: () => {
               try {
                 this.controller.refresh();
@@ -669,7 +706,7 @@ struct CampusCardPage {
                 void this.reset();
               }
             } })
-          } else if (this.benbu && this.phase === 'login') {
+          } else if (this.campus === EasCampus.BENBU && this.phase === 'login') {
             if (this.offerDetail && !this.balanceHint) {
               HeaderActionButton({ label: '查看详情', onTap: () => this.openBenbuDetail() })
             }
@@ -677,9 +714,10 @@ struct CampusCardPage {
           } else if (this.phase === 'ready' && this.history && this.spendingBusy) {
             HeaderActionButton({ label: '暂停同步', onTap: () => this.stopSpending() })
           } else if (this.phase === 'ready') {
-            HeaderActionButton({ label: !this.benbu && (this.balanceBusy || this.spendingBusy) ? '刷新中' : '刷新',
-              disabled: !this.benbu && (this.balanceBusy || this.spendingBusy), onTap: () => {
-              if (this.benbu || this.errorText || this.historyError.includes('登录')) void this.reset();
+            HeaderActionButton({ label: this.campus === EasCampus.SHENZHEN &&
+              (this.balanceBusy || this.spendingBusy) ? '刷新中' : '刷新',
+              disabled: this.campus === EasCampus.SHENZHEN && (this.balanceBusy || this.spendingBusy), onTap: () => {
+              if (this.campus === EasCampus.BENBU) void this.reset();
               else void this.refresh();
             } })
           }
@@ -697,12 +735,12 @@ struct CampusCardPage {
   @Builder
   portalBody() {
     Column() {
-      if (!this.benbu && this.phase === 'login') {
+      if (this.campus === EasCampus.SHENZHEN && this.phase === 'login') {
         // Even two resets in the same frame must bind a new Web controller and callbacks.
         ForEach([this.loginAttempt], (attempt: number) => {
           this.shenzhenPortal(attempt)
         }, (attempt: number) => attempt.toString())
-      } else if (this.benbu && (this.phase === 'login' || this.phase === 'ready')) {
+      } else if (this.campus === EasCampus.BENBU && (this.phase === 'login' || this.phase === 'ready')) {
         if (this.balanceHint) {
           Row({ space: HitaDesign.spaceSm }) {
             Text(this.balanceHint).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurface).layoutWeight(1)
@@ -714,15 +752,15 @@ struct CampusCardPage {
         Web({ src: BENBU_PORTAL_HOME, controller: this.controller, incognitoMode: this.privateLogin })
           .visibility(this.phase === 'ready' ? Visibility.None : Visibility.Visible)
           .width('100%').layoutWeight(1).javaScriptAccess(true).domStorageAccess(true)
-          .multiWindowAccess(this.benbu)
-          .allowWindowOpenMethod(this.benbu)
+          .multiWindowAccess(this.campus === EasCampus.BENBU)
+          .allowWindowOpenMethod(this.campus === EasCampus.BENBU)
           .onHttpErrorReceive((event) => {
-            if (DEBUG && this.benbu && event) {
+            if (DEBUG && this.campus === EasCampus.BENBU && event) {
               this.reportPage('http-' + event.response.getResponseCode(), event.request.getRequestUrl());
             }
           })
           .onConsole((event) => {
-            if (DEBUG && this.benbu && event) {
+            if (DEBUG && this.campus === EasCampus.BENBU && event) {
               const category = /TypeError|ReferenceError|SyntaxError|SecurityError|QuotaExceededError|NetworkError|Failed to fetch|Content Security Policy|CORS|ERR_[A-Z_]+/.exec(event.message.getMessage());
               if (category) hilog.info(0, 'HitaCard', 'web %{public}s', category[0]);
             }
@@ -730,7 +768,7 @@ struct CampusCardPage {
           })
           .onWindowNew((event) => {
             if (event) this.reportPage('popup', event.targetUrl ?? '');
-            if (!this.benbu || this.phase !== 'login' || !event?.targetUrl) return;
+            if (this.campus !== EasCampus.BENBU || this.phase !== 'login' || !event?.targetUrl) return;
             if (/^https:\/\/(?:ids|i)\.hit\.edu\.cn(?::443)?\//i.test(event.targetUrl)) {
               try {
                 this.controller.loadUrl(event.targetUrl);
@@ -751,7 +789,7 @@ struct CampusCardPage {
           })
           .onPageEnd((event) => {
             if (!event || this.phase !== 'login') return;
-            if (this.benbu) {
+            if (this.campus === EasCampus.BENBU) {
               this.reportPage('end', event.url);
               this.portalVisible = isBenbuHome(event.url) || isBenbuCardPage(event.url);
               if (this.portalVisible) this.startBalanceRead(isBenbuHome(event.url) ? 1500 : 300);
@@ -772,14 +810,14 @@ struct CampusCardPage {
             Text('正在查询校园卡余额…').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
           } else if (this.phase === 'failed') {
             Text(this.errorText).fontSize(HitaDesign.body).fontColor(HitaColors.onSurface)
-            if (!this.benbu) {
-              HitaButton({ label: '重试', fitContent: true, onTap: () => { void this.reset(); } })
+            if (this.campus === EasCampus.SHENZHEN) {
+              HitaButton({ label: '重试', fitContent: true, onTap: () => { void this.refresh(); } })
+            } else {
+              HitaButton({ label: '重新登录门户', fitContent: true, onTap: () => {
+                this.privateLogin = true;
+                void this.reset();
+              } })
             }
-            HitaButton({ label: '重新登录门户', fitContent: true,
-              variant: this.benbu ? HitaButtonVariant.PRIMARY : HitaButtonVariant.SECONDARY, onTap: () => {
-              this.privateLogin = true;
-              void this.reset();
-            } })
           } else {
             Text('请先登录本部或深圳校区教务').fontSize(HitaDesign.body).fontColor(HitaColors.onSurface)
           }
@@ -792,22 +830,22 @@ struct CampusCardPage {
 
   @Builder
   cardContent() {
-    if (this.card) {
+    if (this.card || this.portalAction) {
         Scroll(this.pageScroller) {
           Column({ space: HitaDesign.spaceMd }) {
             Column({ space: HitaDesign.spaceSm }) {
               Row() {
                 Text('校园卡余额（元）').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
                 Blank()
-                if (this.benbu) {
+                if (this.campus === EasCampus.BENBU && this.card) {
                   Text(this.card.status).fontSize(HitaDesign.caption).fontColor(HitaColors.primary)
-                } else if (this.card.status) {
+                } else if (this.card && this.card.status) {
                   HitaTag({ text: this.card.status })
                 }
               }.width('100%')
-              Text('¥ ' + this.card.amount).fontSize(HitaDesign.display)
+              Text(this.card ? '¥ ' + this.card.amount : '—').fontSize(HitaDesign.display)
                 .fontWeight(FontWeight.Bold).fontColor(HitaColors.onSurface)
-              if (this.card.processedAt) {
+              if (this.card && this.card.processedAt) {
                 Text('入账时间  ' + this.card.processedAt).fontSize(HitaDesign.caption)
                   .fontColor(HitaColors.onSurfaceVariant)
               }
@@ -828,8 +866,13 @@ struct CampusCardPage {
             }
             .width('92%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
             .alignItems(HorizontalAlign.Start).padding(HitaDesign.spaceLg)
-            .backgroundColor(this.benbu ? $r('app.color.hita_surface') : HitaColors.selected)
+            .backgroundColor(this.campus === EasCampus.BENBU ? $r('app.color.hita_surface') : HitaColors.selected)
             .borderRadius(HitaDesign.heroRadius)
+            if (this.campus === EasCampus.SHENZHEN && this.portalAction) {
+              HitaButton({ label: this.portalAction, disabled: this.loginPending || this.balanceBusy ||
+                this.spendingBusy || this.trendBusy, onTap: () => this.openPortalLogin() })
+                .width('92%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
+            }
             Column({ space: HitaDesign.spaceSm }) {
               Text(this.history && !this.history.complete && this.shenzhenSpending ? '消费统计（已同步部分）' : '消费统计')
                 .fontSize(HitaDesign.section).fontWeight(FontWeight.Medium)
@@ -849,7 +892,7 @@ struct CampusCardPage {
                 if (this.spendingMessage) {
                   Text(this.spendingMessage).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
                 }
-              } else if (this.history && !this.benbu) {
+              } else if (this.campus === EasCampus.SHENZHEN && (this.history || this.portalAction)) {
                 Text('交易明细尚未同步').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
               } else if (this.spending) {
                 if (this.spending.skipped > 0) {
@@ -878,22 +921,23 @@ struct CampusCardPage {
             .width('92%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
             .alignItems(HorizontalAlign.Start).padding(HitaDesign.spaceLg)
             .backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.heroRadius)
-            if ((!this.benbu && (!this.history || this.trendDays.length === 7)) || this.spending) {
+            if ((this.campus === EasCampus.SHENZHEN &&
+              ((!this.history && !this.portalAction) || this.trendDays.length === 7)) || this.spending) {
               this.trendChart()
             }
+            if (this.campus === EasCampus.SHENZHEN) {
+              HitaButton({ label: '一卡通服务大厅', variant: HitaButtonVariant.SECONDARY,
+                onTap: () => this.openShenzhenCardHall() })
+                .width('92%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
+            }
             if (this.history) {
-              if (this.benbu) {
+              if (this.campus === EasCampus.BENBU) {
                 Text('本部每次同步近一个月的消费，按年和全部仅汇总本地已同步记录。')
                   .width('92%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
                   .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
               }
               ShenzhenCardHistory({ view: this.history, onChange: (range: HistoryRange, year: number,
                 month: number, page: number) => this.changeHistory(range, year, month, page) })
-            }
-            if (!this.benbu) {
-              HitaButton({ label: '一卡通服务大厅', variant: HitaButtonVariant.SECONDARY,
-                onTap: () => this.openShenzhenCardHall() })
-                .width('92%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
             }
           }.width('100%').padding({ top: HitaDesign.headerHeight + HitaDesign.spaceMd,
             bottom: this.bottomInset + HitaDesign.spaceLg })
