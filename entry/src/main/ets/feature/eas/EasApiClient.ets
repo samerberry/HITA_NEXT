@@ -13,6 +13,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EasCampusConfig, EasCampusUrls, EasUserAgent, isWeihaiDirect, shenzhenTeachingBase,
   weihaiDataBaseUrl } from './webLogin/EasWebLoginConfig';
 import { EasCampus, EasSession } from './EasSession';
+import { sameShenzhenSession, shenzhenCookiesFor, shenzhenUpdates, validShenzhenPayload } from './ShenzhenCookies';
 import { EasSessionStore } from './EasSessionStore';
 import { describeExpiredEvidence, EasSessionResponse, expiredEvidence,
   isShenzhenGatewayLoginRedirect, isShenzhenTeachingLoginRedirect } from './EasSessionStatus';
@@ -51,6 +52,7 @@ export class EasApiClientOptions {
   useCache: boolean = true;
   /** 是否跟随重定向（http 模块默认跟随，保留开关以便抓包期关闭）。 */
   followRedirects: boolean = true;
+  shenzhenReadOnly: boolean = false;
   weihaiRefererPath: string = '';
 }
 
@@ -61,6 +63,7 @@ export class EasApiClientOptions {
 export type EasReloginHandler = (session: EasSession, reason: string) => Promise<boolean>;
 
 export class EasApiClient {
+  private static shenzhenOrder: number = 0;
   /** 应用启动后由静默续期服务注册；未注册时认证失效直接标记过期。 */
   private static defaultReloginHandler: EasReloginHandler | undefined = undefined;
   private reloginHandler: EasReloginHandler | undefined = undefined;
@@ -83,11 +86,22 @@ export class EasApiClient {
     if (session.demoMode) throw new Error('暂无数据');
     const relogin: EasReloginHandler | undefined = this.reloginHandler ?? EasApiClient.defaultReloginHandler;
     // 已知过期时先走续期，仍然只允许一次续期和一次新会话请求。
-    const preflight: boolean = session.campus === EasCampus.WEIHAI && session.loginExpired;
+    const sz = session.campus === EasCampus.SHENZHEN;
+    const canRetry = !sz || options.method === EasHttpMethod.GET || options.shenzhenReadOnly;
+    if (sz && session.sessionGeneration > 0) {
+      const stored = await EasSessionStore.getInstance().load(session.campus);
+      if (session.stuId && (!stored || stored.demoMode || stored.stuId !== session.stuId ||
+        stored.getStudentType() !== session.getStudentType())) throw new Error('深圳教务账号已变化');
+      if (stored && (sameShenzhenSession(stored, session) ||
+        (session.stuId && stored.sessionGeneration > session.sessionGeneration))) session.adoptWebLogin(stored);
+    }
+    const preflight: boolean = (session.campus === EasCampus.WEIHAI && session.loginExpired) ||
+      (sz && (session.loginExpired || (session.stuId.length > 0 &&
+        !EasSession.hasShenzhenWebSessionCookies(shenzhenCookiesFor(session, '/')))));
     if (preflight && (relogin === undefined || !await relogin(session, 'stored session expired'))) {
       throw new Error('教务会话已失效，请重新登录');
     }
-    const attempts: number = 2;
+    const attempts: number = canRetry || preflight ? 2 : 1;
     for (let i = preflight ? 1 : 0; i < attempts; i++) {
       // 续期可能改变线路，地址和请求头都使用当前会话。
       const generation: number = session.sessionGeneration;
@@ -105,7 +119,20 @@ export class EasApiClient {
         const referer: string = options.weihaiRefererPath || requestPath;
         header.set('Referer', EasApiClient.joinUrl(base, referer));
       }
-      const cookieHeader: string = EasSession.buildCookieHeader(session.webCookies);
+      const expected = sz && session.sessionGeneration > 0 && session.stuId ?
+        EasSession.decode(session.encode()) : undefined;
+      const order = sz ? ++EasApiClient.shenzhenOrder : 0;
+      let sourcePath = url.substring(base.length).split('?')[0];
+      if (sz) {
+        if (shenzhenTeachingBase(url) !== base) throw new Error('深圳教务地址无效');
+        if (header.has('Origin')) header.set('Origin', base);
+        const referer = header.get('Referer') ?? '';
+        const oldBase = shenzhenTeachingBase(referer);
+        if (oldBase) header.set('Referer', base + referer.substring(oldBase.length));
+        header.delete('Cookie');
+      }
+      const cookieHeader: string = EasSession.buildCookieHeader(sz ?
+        shenzhenCookiesFor(session, sourcePath) : session.webCookies);
       if (cookieHeader.length > 0) {
         header.set('Cookie', cookieHeader);
       }
@@ -135,7 +162,11 @@ export class EasApiClient {
         hilog.info(DOMAIN, TAG, 'Shenzhen redirect status=%{public}d gatewayLogin=%{public}s target=%{public}s',
           resp.statusCode, String(gatewayLogin), EasApiClient.redirectTarget(resp.location));
         const target: string = /^\/(?![\/\\])/.test(resp.location) ? base + resp.location : resp.location;
-        if (!gatewayLogin && options.followRedirects && shenzhenTeachingBase(target) === base) {
+        if (canRetry && !gatewayLogin && options.followRedirects && shenzhenTeachingBase(target) === base) {
+          sourcePath = target.substring(base.length).split('?')[0];
+          header.delete('Cookie');
+          const scoped = EasSession.buildCookieHeader(shenzhenCookiesFor(session, sourcePath));
+          if (scoped) header.set('Cookie', scoped);
           const switchToGet: boolean = resp.statusCode === 303 ||
             ((resp.statusCode === 301 || resp.statusCode === 302) && options.method === EasHttpMethod.POST);
           resp = await EasApiClient.doHttp(target, switchToGet ? EasHttpMethod.GET : options.method,
@@ -145,11 +176,42 @@ export class EasApiClient {
       if (directWeihai) resp.weihaiDirect = true;
       if (gatewayChecked) resp.shenzhenBase = base;
       const evidence: string = expiredEvidence(resp);
+      if (expected) {
+        const latest = await EasSessionStore.getInstance().load(EasCampus.SHENZHEN);
+        if (!latest || !sameShenzhenSession(expected, latest)) {
+          if (latest && !latest.demoMode && latest.stuId === expected.stuId &&
+            latest.getStudentType() === expected.getStudentType() && !latest.loginExpired && i + 1 < attempts) {
+            session.adoptWebLogin(latest);
+            continue;
+          }
+          throw new Error('深圳教务会话已变化');
+        }
+        // Another read already rotated the rejected cookie. Try that value before starting SSO.
+        if (evidence && i + 1 < attempts && cookieHeader !==
+          EasSession.buildCookieHeader(shenzhenCookiesFor(latest, url.substring(base.length).split('?')[0]))) {
+          session.adoptWebLogin(latest);
+          continue;
+        }
+      }
+      if (sz && generation === session.sessionGeneration && i === 0 && canRetry &&
+        resp.statusCode === 0 && session.stuId && relogin && await relogin(session, 'route unavailable')) continue;
+      if (sz && generation === session.sessionGeneration && !evidence && resp.statusCode === 200 &&
+        resp.cookies && expected && expected.webBaseUrl === base && validShenzhenPayload(resp.body)) {
+        const updates = shenzhenUpdates(base, sourcePath, resp.cookies);
+        if (updates.length > 0) {
+          try {
+            await EasSessionStore.getInstance().rotateShenzhen(expected, updates, order);
+            if (sameShenzhenSession(session, expected)) session.adoptWebLogin(expected);
+          } catch (_) {
+            hilog.warn(DOMAIN, TAG, 'Shenzhen cookie persistence failed');
+          }
+        }
+      }
       if (evidence.length > 0) {
         hilog.info(DOMAIN, TAG, 'Auth failure campus=%{public}s path=%{public}s status=%{public}d attempt=%{public}d evidence=%{public}s',
           session.campus.toString(), EasApiClient.redirectTarget(path), resp.statusCode, i, evidence);
         // 并发查询可能共用同一对象。迟到的旧响应不能再次续期或标记新会话。
-        if (weihai && generation !== session.sessionGeneration) {
+        if ((weihai || sz) && generation !== session.sessionGeneration) {
           if (i + 1 < attempts && !session.loginExpired) continue;
           return resp;
         }
@@ -158,8 +220,13 @@ export class EasApiClient {
         }
         hilog.warn(DOMAIN, TAG, 'Marking session expired campus=%{public}s path=%{public}s evidence=%{public}s',
           session.campus.toString(), EasApiClient.redirectTarget(path), evidence);
-        if (weihai && generation !== session.sessionGeneration) return resp;
+        if ((weihai || sz) && generation !== session.sessionGeneration) return resp;
         if (weihai) session.loginExpired = true;
+        if (expected) {
+          await EasSessionStore.getInstance().markExpired(expected,
+            describeExpiredEvidence(evidence) + '（' + EasApiClient.redirectTarget(path) + '）');
+          return resp;
+        }
         await EasSessionStore.getInstance().markExpired(session,
           describeExpiredEvidence(evidence) + '（' + EasApiClient.redirectTarget(path) + '）');
       }

@@ -208,6 +208,7 @@ export class EmptyClassroomService {
     options.extraHeaders.set('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
     options.extraHeaders.set('X-Requested-With', 'XMLHttpRequest');
     if (session.campus === EasCampus.SHENZHEN) {
+      options.shenzhenReadOnly = true;
       options.extraHeaders.set('RoleCode', '01');
     }
     options.extraHeaders.set('Accept-Language', 'zh-CN,zh-Hans;q=0.9');

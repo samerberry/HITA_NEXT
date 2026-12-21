@@ -173,7 +173,7 @@ export class EasDataProvider {
 
   async getAllTerms(session: EasSession): Promise<EasTermItem[]> {
     if (DemoAccount.isSession(session)) return [DemoTimetableData.term()];
-    if (session.loginExpired && session.campus !== EasCampus.WEIHAI) {
+    if (session.loginExpired && session.campus !== EasCampus.WEIHAI && session.campus !== EasCampus.SHENZHEN) {
       throw new Error('教务会话已失效，请重新登录');
     }
     if (session.campus === EasCampus.SHENZHEN) {
@@ -439,7 +439,7 @@ export class EasDataProvider {
 
   /** 深圳新版 Web 端点：学期列表 + 课程选择学期校准。 */
   private async getShenzhenTerms(session: EasSession): Promise<EasTermItem[]> {
-    if (!session.hasShenzhenWebSession()) {
+    if (!session.hasShenzhenWebSession() && !session.stuId.trim()) {
       throw new Error('深圳教务会话已失效，请重新登录');
     }
     const cfg = easWebLoginConfigFor(session.campus, session.getStudentType());
@@ -491,7 +491,7 @@ export class EasDataProvider {
 
   /** 深圳新版 Web 端点：读取已选课程元数据，再读取个人总课表。 */
   private async getShenzhenTimetable(session: EasSession, term: EasTermItem): Promise<EasCourseItem[]> {
-    if (!session.hasShenzhenWebSession()) {
+    if (!session.hasShenzhenWebSession() && !session.stuId.trim()) {
       throw new Error('深圳教务会话已失效，请重新登录');
     }
     const cfg = easWebLoginConfigFor(session.campus, session.getStudentType());
@@ -550,6 +550,7 @@ export class EasDataProvider {
     refererPath: string = '/authentication/main'): EasApiClientOptions {
     const opts: EasApiClientOptions = new EasApiClientOptions();
     opts.method = EasHttpMethod.POST;
+    opts.shenzhenReadOnly = true;
     opts.body = body;
     opts.timeoutMs = timeoutMs;
     opts.extraHeaders.set('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
@@ -732,12 +733,13 @@ export class EasDataProvider {
 
   /** 深圳新版 Web 成绩查询，参数与 Android EASWebSource.fetchShenzhenWebScoreItems 对齐。 */
   private async getShenzhenScores(session: EasSession, term: EasTermItem): Promise<EasScoresResult> {
-    if (!session.hasShenzhenWebSession()) {
+    if (!session.hasShenzhenWebSession() && !session.stuId.trim()) {
       throw new Error('深圳教务会话已失效，请重新登录');
     }
     const cfg = easWebLoginConfigFor(session.campus, session.getStudentType());
     const opts: EasApiClientOptions = new EasApiClientOptions();
     opts.method = EasHttpMethod.POST;
+    opts.shenzhenReadOnly = true;
     opts.timeoutMs = 60000;
     opts.body = '{"xn":"' + EasDataProvider.jsonEscape(term.yearCode) +
       '","xq":"' + EasDataProvider.jsonEscape(term.termCode) +
@@ -916,7 +918,7 @@ export class EasDataProvider {
 
   /** 深圳 Web 考试安排使用独立的表单接口，不沿用成绩查询的 JSON 参数。 */
   private async getShenzhenExams(session: EasSession, term: EasTermItem): Promise<EasExamItem[]> {
-    if (!session.hasShenzhenWebSession()) {
+    if (!session.hasShenzhenWebSession() && !session.stuId.trim()) {
       throw new Error('深圳教务会话已失效，请重新登录');
     }
     const cfg = easWebLoginConfigFor(session.campus, session.getStudentType());
@@ -927,6 +929,7 @@ export class EasDataProvider {
     opts.method = EasHttpMethod.POST;
     opts.timeoutMs = 60000;
     opts.useCache = false;
+    opts.shenzhenReadOnly = true;
     opts.body = 'pxn=' + encodeURIComponent(term.yearCode) +
       '&pxq=' + encodeURIComponent(term.termCode) + '&pageNum=1&pageSize=500';
     opts.extraHeaders.set('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');

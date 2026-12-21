@@ -36,9 +36,9 @@ export class CreditService {
     active: () => boolean, referer: string = REFERER): Promise<EasApiResponse> {
     this.ensureActive(active);
     if (DemoAccount.isSession(session)) throw new Error('演示账号仅支持本地学分查询');
-    if (session.loginExpired) throw new Error(EXPIRED);
     const options = new EasApiClientOptions();
     options.method = EasHttpMethod.POST;
+    options.shenzhenReadOnly = true;
     options.useCache = false;
     options.body = json ? JSON.stringify(fields) : Object.keys(fields).map((key: string) =>
       encodeURIComponent(key) + '=' + encodeURIComponent(String(fields[key] ?? ''))).join('&');

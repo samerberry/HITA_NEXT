@@ -10,6 +10,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EasCampus, EasSession } from './EasSession';
 import { EasSessionStore } from './EasSessionStore';
 import { EasApiClient } from './EasApiClient';
+import { resolveEasLoginRoute } from './webLogin/EasLoginRoute';
 import { tryRenewShenzhenHttp } from './webLogin/ShenzhenHttpRenewal';
 
 const TAG: string = 'HitaSessionRenewal';
@@ -23,7 +24,7 @@ export class EasSessionRenewal {
   private static instance: EasSessionRenewal | undefined = undefined;
   private runner: EasSilentLoginRunner | undefined = undefined;
   private pending: Map<string, Promise<EasSession | undefined>> = new Map<string, Promise<EasSession | undefined>>();
-  // 威海临时故障只冷却一分钟。遇到登录表单则等待手动登录，不定时唤醒应用。
+  // 深圳和威海临时故障只冷却一分钟。遇到登录表单则等待手动登录，不定时唤醒应用。
   private retryAfter: Map<string, number> = new Map<string, number>();
   private failedGenerations: Map<string, number> = new Map<string, number>();
 
@@ -45,14 +46,14 @@ export class EasSessionRenewal {
    * 调用方可直接重试；同校区并发失效只执行一次网页登录。
    */
   async renew(session: EasSession, reason: string): Promise<boolean> {
-    if (session.demoMode) return false;
+    if (session.demoMode || (session.campus === EasCampus.SHENZHEN && !session.stuId.trim())) return false;
     const runner: EasSilentLoginRunner | undefined = this.runner;
     if (runner === undefined) {
       return false;
     }
     const current: EasSession | undefined = await EasSessionStore.getInstance().load(session.campus);
     if (current === undefined || current.demoMode ||
-      (current.loginExpired && (current.campus !== EasCampus.WEIHAI || current.sessionGeneration !== session.sessionGeneration)) ||
+      (current.loginExpired && ((current.campus !== EasCampus.WEIHAI && current.campus !== EasCampus.SHENZHEN) || current.sessionGeneration !== session.sessionGeneration)) ||
       !EasSessionRenewal.matchesAccount(session, current) ||
       current.getStudentType() !== session.getStudentType()) {
       return false;
@@ -63,7 +64,8 @@ export class EasSessionRenewal {
       return true;
     }
     const key: string = EasSessionRenewal.keyOf(current);
-    const pendingKey: string = key + ':' + current.sessionGeneration.toString();
+    const pendingKey: string = key + ':' + current.sessionGeneration.toString() +
+      (current.campus === EasCampus.SHENZHEN ? ':' + current.stuId + ':' + current.webBaseUrl : '');
     if (this.failedGenerations.get(key) === current.sessionGeneration &&
       (!this.retryAfter.has(key) || Date.now() < (this.retryAfter.get(key) ?? 0))) {
       return false;
@@ -71,7 +73,7 @@ export class EasSessionRenewal {
     let task: Promise<EasSession | undefined> | undefined = this.pending.get(pendingKey);
     if (task === undefined) {
       hilog.info(DOMAIN, TAG, 'Silent renewal started: campus=%{public}s reason=%{public}s', key, reason);
-      const started: Promise<EasSession | undefined> = this.renewStored(current, runner);
+      const started: Promise<EasSession | undefined> = this.renewStored(current, runner, reason === 'route unavailable');
       this.pending.set(pendingKey, started);
       started.then(() => {
         if (this.pending.get(pendingKey) === started) {
@@ -88,13 +90,22 @@ export class EasSessionRenewal {
     return true;
   }
 
-  private async renewStored(expected: EasSession, runner: EasSilentLoginRunner): Promise<EasSession | undefined> {
+  private async renewStored(expected: EasSession, runner: EasSilentLoginRunner, routeOnly: boolean): Promise<EasSession | undefined> {
     const key: string = EasSessionRenewal.keyOf(expected);
     const store: EasSessionStore = EasSessionStore.getInstance();
     let requiresInteraction: boolean = false;
     try {
-      const login: EasSession | undefined = (await tryRenewShenzhenHttp(expected)) ??
-        (await runner(expected.campus, expected.getStudentType(), expected.webBaseUrl, () => { requiresInteraction = true; }));
+      const sz = expected.campus === EasCampus.SHENZHEN;
+      const base = sz ? (await resolveEasLoginRoute(expected.campus, expected.getStudentType())).dataBaseUrl :
+        expected.webBaseUrl;
+      if (sz && routeOnly && base === expected.webBaseUrl) return undefined;
+      const interaction = (): void => { requiresInteraction = true; };
+      let login = sz ? await tryRenewShenzhenHttp(expected, base, interaction) : undefined;
+      if (!login && !requiresInteraction) {
+        login = await runner(expected.campus, expected.getStudentType(), base, interaction);
+      }
+      if (sz && login && (requiresInteraction || login.webBaseUrl !== base || !login.stuId.trim() ||
+        !login.webCookies.get('SESSION')?.trim())) login = undefined;
       if (login !== undefined && !login.demoMode && !login.loginExpired && login.campus === expected.campus &&
         login.getStudentType() === expected.getStudentType() && EasSessionRenewal.matchesAccount(expected, login)) {
         const renewed: EasSession | undefined = EasSession.decode(expected.encode());
@@ -117,10 +128,10 @@ export class EasSessionRenewal {
         return latest;
       }
     } catch (e) {
-      hilog.warn(DOMAIN, TAG, 'Silent renewal error: %{public}s', String(e));
+      hilog.warn(DOMAIN, TAG, 'Silent renewal error: %{public}s', expected.campus === EasCampus.SHENZHEN ? 'unavailable' : String(e));
     }
     this.failedGenerations.set(key, expected.sessionGeneration);
-    if (expected.campus === EasCampus.WEIHAI && !requiresInteraction) {
+    if ((expected.campus === EasCampus.WEIHAI || expected.campus === EasCampus.SHENZHEN) && !requiresInteraction) {
       this.retryAfter.set(key, Date.now() + 60000);
     } else {
       this.retryAfter.delete(key);
@@ -130,7 +141,8 @@ export class EasSessionRenewal {
   }
 
   private static matchesAccount(expected: EasSession, candidate: EasSession): boolean {
-    return (expected.campus !== EasCampus.WEIHAI && expected.campus !== EasCampus.SHENZHEN) ||
+    if (expected.campus === EasCampus.SHENZHEN) return expected.stuId === candidate.stuId;
+    return expected.campus !== EasCampus.WEIHAI ||
       expected.stuId.length === 0 || candidate.stuId === expected.stuId;
   }
 

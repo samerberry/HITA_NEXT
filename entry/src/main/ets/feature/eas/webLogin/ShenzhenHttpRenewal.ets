@@ -9,7 +9,7 @@ import { verifyShenzhenWebSession } from './ShenzhenWebSession';
 const HTTP_RENEWAL_TIMEOUT_MS: number = 7000;
 const MAX_HOPS: number = 7;
 
-class RenewalCookie {
+export class RenewalCookie {
   readonly name: string;
   readonly value: string;
   readonly path: string;
@@ -21,7 +21,7 @@ class RenewalCookie {
   }
 }
 
-function rememberCookies(jar: Map<string, RenewalCookie[]>, source: url.URL, header: string): void {
+export function rememberCookies(jar: Map<string, RenewalCookie[]>, source: url.URL, header: string): void {
   const cookies: RenewalCookie[] = jar.get(source.origin) ?? [];
   for (const line of header.split('\n')) {
     const parts: string[] = line.trim().split(';');
@@ -44,7 +44,7 @@ function rememberCookies(jar: Map<string, RenewalCookie[]>, source: url.URL, hea
   jar.set(source.origin, cookies);
 }
 
-async function cookiesFor(target: url.URL, jar: Map<string, RenewalCookie[]>): Promise<Map<string, string>> {
+export async function cookiesFor(target: url.URL, jar: Map<string, RenewalCookie[]>): Promise<Map<string, string>> {
   const cookies: Map<string, string> = parseCookiesHeader(await EasWebLoginController.tryFetchCookie(target.toString()));
   const issued: RenewalCookie[] = jar.get(target.origin) ?? [];
   for (const cookie of issued) {
@@ -58,8 +58,8 @@ async function cookiesFor(target: url.URL, jar: Map<string, RenewalCookie[]>): P
 }
 
 /** Follow existing school SSO cookies over HTTPS, without submitting any credentials. */
-export async function tryRenewShenzhenHttp(previous: EasSession): Promise<EasSession | undefined> {
-  const base: string = previous.webBaseUrl;
+export async function tryRenewShenzhenHttp(previous: EasSession, base: string = previous.webBaseUrl,
+  onInteraction: () => void = () => {}): Promise<EasSession | undefined> {
   if (previous.campus !== EasCampus.SHENZHEN || base.length === 0 ||
     shenzhenTeachingBase(base) !== base || previous.stuId.length === 0) return undefined;
   const allowed: string[] = base === EasCampusUrls.SHENZHEN_DIRECT_BASE ? [base, 'https://ids.hit.edu.cn'] :
@@ -70,7 +70,11 @@ export async function tryRenewShenzhenHttp(previous: EasSession): Promise<EasSes
     let target: url.URL = url.URL.parseURL(base + '/cas');
     for (let hop: number = 0; hop < MAX_HOPS; hop++) {
       if (!allowed.includes(target.origin) || target.username.length > 0 ||
-        target.password.length > 0 || isMfaPage(target.toString())) return undefined;
+        target.password.length > 0) return undefined;
+      if (isMfaPage(target.toString())) {
+        onInteraction();
+        return undefined;
+      }
       const cookies: Map<string, string> = await cookiesFor(target, jar);
       const remaining: number = deadline - Date.now();
       if (remaining <= 0) return undefined;
@@ -102,6 +106,7 @@ export async function tryRenewShenzhenHttp(previous: EasSession): Promise<EasSes
       const renewed: EasSession = new EasSession();
       renewed.campus = EasCampus.SHENZHEN;
       renewed.stuId = account;
+      renewed.stutype = previous.stutype;
       renewed.webBaseUrl = base;
       renewed.webCookies = scoped[0];
       return renewed;

@@ -181,19 +181,21 @@ test('the retry after a renewal bypasses the HTTP cache, so a cached sign-in pag
 
 test('when sign-in is required the session stays expired with its data, and the same generation is not retried', async () => {
   const h = setup();
-  const saved = h.session(h.EasCampus.SHENZHEN, 'old', 'Fixture');
+  const saved = szAccount(h, false);
+  saved.name = 'Fixture';
   await h.store.save(saved);
   let logins = 0;
-  renewalWith(h, async () => { logins++; return undefined; });
+  renewalWith(h, async (_, type, base, interaction) => { logins++; interaction(); });
   const sent = serveOnly(h, 'never');
   const result = await h.request(new h.EasApiClient(), saved);
   assert.equal(result.statusCode, 401);
-  assert.equal(sent.length, 1, 'no retry without new credentials');
+  assert.equal(sent.filter(Boolean).length, 1, 'no retry without new credentials');
   const stored = await h.store.load(h.EasCampus.SHENZHEN);
   assert.equal(stored.loginExpired, true);
   assert.equal(stored.name, 'Fixture');
   assert.equal(stored.webCookies.get('JSESSIONID'), 'old');
-  await h.request(new h.EasApiClient(), saved);
+  await h.tick(60001);
+  await assert.rejects(h.request(new h.EasApiClient(), saved));
   assert.equal(logins, 1);
 });
 
@@ -243,14 +245,16 @@ test('a request holding an older generation reuses the renewed session without a
 
 test('a manual login during renewal wins, and a logout is never undone', async () => {
   const h = setup();
-  const saved = h.session(h.EasCampus.SHENZHEN, 'old');
+  const saved = szAccount(h);
   await h.store.save(saved);
   let release;
   renewalWith(h, () => new Promise(resolve => { release = resolve; }));
   const sent = serveOnly(h, 'manual');
   const pending = h.request(new h.EasApiClient(), saved);
   await flush();
-  await h.store.save(h.session(h.EasCampus.SHENZHEN, 'manual', 'Manual'));
+  const manual = szAccount(h);
+  manual.webCookies.set('JSESSIONID', 'manual');
+  await h.store.save(manual);
   release(h.session(h.EasCampus.SHENZHEN, 'silent'));
   assert.equal((await pending).body, terms);
   assert.match(sent.at(-1), /JSESSIONID=manual/);
@@ -269,13 +273,17 @@ test('a manual login during renewal wins, and a logout is never undone', async (
 
 test('a Shenzhen aTrust login redirect starts the hidden login and the retry uses the renewed session', async () => {
   const h = setup();
-  const saved = h.session(h.EasCampus.SHENZHEN, 'old');
+  const saved = szAccount(h, false);
   await h.store.save(saved);
   let logins = 0;
-  renewalWith(h, async campus => { logins++; return h.session(campus, 'fresh'); });
+  renewalWith(h, async campus => { logins++;
+    const fresh = szAccount(h, false);
+    fresh.webCookies.set('JSESSIONID', 'fresh');
+    return fresh; });
   const sent = [];
   h.EasApiClient.doHttp = async (url, method, header, body, timeout, useCache, follow) => {
     const cookie = header.get('Cookie') ?? '';
+    if (!cookie) return response('', 0);
     sent.push([cookie.includes('JSESSIONID=fresh'), follow]);
     if (cookie.includes('JSESSIONID=fresh')) return response(terms);
     return follow === false ?
@@ -342,6 +350,7 @@ test('Shenzhen hands an out-of-scope HTTP redirect to ArkWeb without sending any
     assert.equal(route, base);
     const fresh = h.session(campus, 'fresh');
     fresh.stuId = saved.stuId;
+    fresh.webCookies.set('SESSION', 'fresh');
     fresh.webBaseUrl = route;
     return fresh;
   });
@@ -580,4 +589,137 @@ test('a late Weihai 401 on a shared session reuses the new login without another
   assert.equal((await delayed).body, terms);
   assert.equal(calls, 1);
   assert.equal((await h.store.load(saved.campus)).loginExpired, false);
+});
+
+function szAccount(h, direct = true) {
+  const s = h.session(h.EasCampus.SHENZHEN, 'old');
+  s.stuId = 'fixture';
+  s.webBaseUrl = direct ? h.EasCampusUrls.SHENZHEN_DIRECT_BASE : h.EasCampusUrls.SHENZHEN_PROXY_BASE;
+  s.webCookies.set('SESSION', 'old');
+  return s;
+}
+
+test('Shenzhen persists scoped rotation without changing generation and discards late responses', async () => {
+  const h = setup(), s = szAccount(h), api = new h.EasApiClient();
+  await h.store.save(s);
+  const ok = cookies => ({ ...response('{"code":0,"content":{"list":[]}}'), cookies });
+  let release;
+  h.EasApiClient.doHttp = async () => new Promise(resolve => { release = resolve; });
+  const pending = h.request(api, s);
+  await flush();
+  h.EasApiClient.doHttp = async () => ok(['SESSION=new; Path=/; Max-Age=60',
+    'JSESSIONID=; Path=/; Max-Age=0', 'SESSION=bad; Domain=example.org; Path=/',
+    'route=local; Path=/component', 'SSO=foreign; Path=/'].join('\n'));
+  await h.request(api, s);
+  release(ok('SESSION=late; Path=/'));
+  await pending;
+  const restored = await h.store.load(s.campus);
+  assert.equal(restored.sessionGeneration, s.sessionGeneration);
+  assert.equal(restored.webCookies.get('SESSION'), 'new');
+  assert.equal(restored.webCookies.has('JSESSIONID'), false);
+  const sent = [];
+  h.EasApiClient.doHttp = async (_, method, headers) => {
+    sent.push(headers.get('Cookie'));
+    return { ...response('<html>error</html>'), cookies: 'SESSION=bad; Path=/' };
+  };
+  await h.request(api, restored, '/component/queryXnxq');
+  await h.request(api, restored);
+  assert.match(sent[0], /route=local/);
+  assert.doesNotMatch(sent[1], /route=|SSO=/);
+  assert.match(sent[1], /SESSION=new/);
+});
+
+for (const direct of [true, false]) {
+  test('Shenzhen expired recovery shares route probe and retries after cooldown, direct=' + direct, async () => {
+    const h = setup(), s = szAccount(h, !direct), target = szAccount(h, direct);
+    await h.store.save(s);
+    await h.store.markExpired(s);
+    let runs = 0, probes = 0;
+    h.EasApiClient.requestFirstHop = async () => response('', 503);
+    h.EasApiClient.doHttp = async (url, method, headers) => {
+      if (!headers.has('Cookie')) {
+        probes++;
+        return direct ? response('<title>教务</title>') : response('', 0);
+      }
+      assert.ok(url.startsWith(target.webBaseUrl + '/'));
+      return response('online');
+    };
+    renewalWith(h, async (campus, type, base) => {
+      runs++;
+      assert.equal(base, target.webBaseUrl);
+      return runs === 1 ? undefined : target;
+    });
+    const query = async () => h.request(new h.EasApiClient(), await h.store.load(s.campus));
+    await Promise.all([assert.rejects(query()), assert.rejects(query())]);
+    await assert.rejects(query());
+    assert.equal(runs, 1);
+    await h.tick(60001);
+    assert.equal((await query()).body, 'online');
+    assert.equal(probes, 2);
+    assert.equal((await h.store.load(s.campus)).loginExpired, false);
+  });
+}
+
+test('Shenzhen discards business data and rotation after account change or logout', async () => {
+  const h = setup(), api = new h.EasApiClient();
+  for (const logout of [false, true]) {
+    const s = szAccount(h);
+    await h.store.save(s);
+    let release;
+    h.EasApiClient.doHttp = () => new Promise(resolve => { release = resolve; });
+    const pending = h.request(api, s);
+    await flush();
+    if (logout) await h.store.clear(s.campus);
+    else {
+      const next = szAccount(h);
+      next.stuId = 'different';
+      await h.store.save(next);
+    }
+    release({ ...response('{"code":0,"data":[]}'), cookies: 'SESSION=late; Path=/' });
+    await assert.rejects(pending, /已变化/);
+    assert.equal((await h.store.load(s.campus))?.webCookies.get('SESSION'), logout ? undefined : 'old');
+  }
+});
+
+test('Shenzhen rejects a mismatched recovery and never replays an unclassified POST', async () => {
+  const h = setup(), api = new h.EasApiClient(), s = szAccount(h, false);
+  await h.store.save(s);
+  let runs = 0, sent = 0;
+  renewalWith(h, async () => {
+    runs++;
+    const wrong = szAccount(h, false);
+    wrong.stuId = 'other';
+    return wrong;
+  });
+  h.EasApiClient.doHttp = async (_, method, headers) => {
+    if (!headers.has('Cookie')) return response('', 0);
+    sent++;
+    return response('', 401);
+  };
+  const { EasApiClientOptions } = h.load('feature/eas/EasApiClient.ets');
+  const opts = new EasApiClientOptions();
+  opts.method = 'POST';
+  await api.request(s, h.easWebLoginConfigFor(s.campus, '1'), '/submit', opts);
+  assert.equal(sent, 1);
+  assert.equal(runs, 0);
+  await assert.rejects(h.request(api, s));
+  assert.equal(runs, 1);
+  assert.equal((await h.store.load(s.campus)).stuId, s.stuId);
+  assert.equal(sent, 1);
+});
+
+test('Shenzhen transport and malformed business responses preserve the saved session', async () => {
+  const h = setup(), s = szAccount(h), api = new h.EasApiClient();
+  await h.store.save(s);
+  let runs = 0;
+  renewalWith(h, async () => { runs++; });
+  for (const status of [0, 200, 403, 405, 500]) {
+    h.EasApiClient.doHttp = async (_, method, headers) => headers.has('Cookie') ?
+      { ...response('invalid json', status), cookies: 'SESSION=bad; Path=/' } : response('<title>教务</title>');
+    await h.request(api, s);
+    const stored = await h.store.load(s.campus);
+    assert.equal(stored.loginExpired, false);
+    assert.equal(stored.webCookies.get('SESSION'), 'old');
+  }
+  assert.equal(runs, 0);
 });

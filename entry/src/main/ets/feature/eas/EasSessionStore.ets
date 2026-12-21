@@ -5,7 +5,8 @@
  */
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
-import { EasCampus, EasSession } from './EasSession';
+import { sameShenzhenSession } from './ShenzhenCookies';
+import { EasCampus, EasSession, ShenzhenCookieScope } from './EasSession';
 
 const STORE_NAME: string = 'hitanext_store';
 const SESSION_PREFIX: string = 'eas_session_';
@@ -16,6 +17,42 @@ export class EasSessionStore {
   private static instance: EasSessionStore | undefined = undefined;
   private store: preferences.Preferences | undefined = undefined;
   private mutation: Promise<void> = Promise.resolve();
+
+  private cookieOrder: Map<string, number> = new Map<string, number>();
+  private cookieGeneration: number = -1;
+  private lastShenzhenGeneration: number = 0;
+
+  // Cookie rotation does not constitute a new login or change the preferred campus.
+  async rotateShenzhen(expected: EasSession, updates: ShenzhenCookieScope[], order: number): Promise<void> {
+    await this.enqueue(async () => {
+      if (this.store === undefined) return;
+      const current = await this.load(EasCampus.SHENZHEN);
+      if (!current || current.loginExpired || !sameShenzhenSession(expected, current)) return;
+      if (this.cookieGeneration !== current.sessionGeneration) {
+        this.cookieOrder.clear();
+        this.cookieGeneration = current.sessionGeneration;
+      }
+      let changed = false;
+      for (const item of updates) {
+        const key = item.name + ':' + item.path;
+        if ((this.cookieOrder.get(key) ?? 0) > order) continue;
+        this.cookieOrder.set(key, order);
+        current.shenzhenScopes = current.shenzhenScopes.filter((old: ShenzhenCookieScope) =>
+          (old.name !== item.name || old.path !== item.path) &&
+          (old.path === '/' || old.expires === 0 || old.expires > Date.now()));
+        if (item.path === '/') {
+          if (item.value) current.webCookies.set(item.name, item.value);
+          else current.webCookies.delete(item.name);
+        }
+        if (item.value && (item.path !== '/' || item.expires > 0)) current.shenzhenScopes.push(item);
+        changed = true;
+      }
+      if (!changed) return;
+      await this.store.put(this.keyOf(current.campus), current.encode());
+      await this.store.flush();
+      if (sameShenzhenSession(expected, current)) expected.adoptWebLogin(current);
+    });
+  }
 
   private enqueue(action: () => Promise<void>): Promise<void> {
     const pending = this.mutation.then(action);
@@ -99,9 +136,14 @@ export class EasSessionStore {
         // A local test account must never overwrite a real campus session.
         if (session.demoMode && previous !== undefined && !previous.demoMode) return;
         if (replacing !== undefined && (previous === undefined ||
+          (session.campus === EasCampus.SHENZHEN && !sameShenzhenSession(previous, replacing)) ||
           previous.sessionGeneration !== replacing.sessionGeneration ||
           previous.getStudentType() !== replacing.getStudentType())) return;
         session.sessionGeneration = Math.max(Date.now(), (previous?.sessionGeneration ?? 0) + 1);
+        if (session.campus === EasCampus.SHENZHEN) {
+          session.sessionGeneration = Math.max(this.lastShenzhenGeneration + 1, session.sessionGeneration);
+          this.lastShenzhenGeneration = session.sessionGeneration;
+        }
         session.loginExpired = false;
         session.expiredReason = '';
         await this.store.put(this.keyOf(session.campus), session.encode());
@@ -124,6 +166,7 @@ export class EasSessionStore {
       try {
         const current = await this.load(requestSession.campus);
         if (current === undefined || current.demoMode || current.loginExpired ||
+          (requestSession.campus === EasCampus.SHENZHEN && !sameShenzhenSession(current, requestSession)) ||
           current.sessionGeneration !== requestSession.sessionGeneration ||
           current.getStudentType() !== requestSession.getStudentType() ||
           current.webBaseUrl !== requestSession.webBaseUrl ||

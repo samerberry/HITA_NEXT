@@ -17,7 +17,15 @@ export enum EasStudentType {
   GRAD = 'GRAD'
 }
 
+export class ShenzhenCookieScope {
+  name: string = '';
+  path: string = '/';
+  value: string = '';
+  expires: number = 0;
+}
+
 export class EasSession {
+  shenzhenScopes: ShenzhenCookieScope[] = [];
   // —— 会话核心 ——
   /** Explicit local demo identity; never carries school cookies or tokens. */
   demoMode: boolean = false;
@@ -72,6 +80,9 @@ export class EasSession {
   /** 对应 EASToken.isLogin()：accessToken 非空或任一 cookie 集合非空即视为有会话。 */
   isLogin(): boolean {
     const hasToken: boolean = this.accessToken.length > 0;
+    // A server-side cookie deletion still leaves a saved Shenzhen account eligible for SSO recovery.
+    if (this.campus === EasCampus.SHENZHEN && this.sessionGeneration > 0 &&
+      this.stuId.trim().length > 0 && this.webBaseUrl.length > 0) return true;
     return this.isDemoSession() || hasToken || this.cookies.size > 0 || this.webCookies.size > 0;
   }
 
@@ -92,6 +103,7 @@ export class EasSession {
   adoptWebLogin(source: EasSession): void {
     this.webCookies = EasSession.copyMap(source.webCookies);
     this.webBaseUrl = source.webBaseUrl;
+    if (this.campus === EasCampus.SHENZHEN) this.shenzhenScopes = source.shenzhenScopes.slice();
     // A renewal whose optional laboratory steps timed out brings no lab credentials; keep the ones still held.
     if (source.electronicExpToken.length > 0) this.electronicExpToken = source.electronicExpToken;
     if (source.sjjxCookies.size > 0) this.sjjxCookies = EasSession.copyMap(source.sjjxCookies);
@@ -171,6 +183,9 @@ export class EasSession {
       'sfxsx': this.sfxsx,
       'id': this.id
     };
+    if (this.campus === EasCampus.SHENZHEN && this.shenzhenScopes.length > 0) {
+      o['shenzhenScopes'] = this.shenzhenScopes;
+    }
     return JSON.stringify(o);
   }
 
@@ -195,6 +210,9 @@ export class EasSession {
       s.webCookies = EasSession.decodeMap(o['webCookies']);
       s.cookies = EasSession.decodeMap(o['cookies']);
       s.webBaseUrl = str('webBaseUrl');
+      if (s.campus === EasCampus.SHENZHEN && Array.isArray(o['shenzhenScopes'])) {
+        s.shenzhenScopes = o['shenzhenScopes'] as ShenzhenCookieScope[];
+      }
       s.electronicExpToken = str('electronicExpToken');
       s.sjjxCookies = EasSession.decodeMap(o['sjjxCookies']);
       s.sessionGeneration = Number(o['sessionGeneration'] ?? 0);

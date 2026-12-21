@@ -97,6 +97,7 @@ export class ScoreService {
     options.extraHeaders.set('Content-Type', shenzhen ? 'application/json;charset=UTF-8' : 'application/x-www-form-urlencoded;charset=UTF-8');
     options.extraHeaders.set('Accept', shenzhen ? 'application/json' : 'text/html');
     if (shenzhen) {
+      options.shenzhenReadOnly = true;
       options.extraHeaders.set('RoleCode', '01');
       options.extraHeaders.set('X-Requested-With', 'XMLHttpRequest');
       options.extraHeaders.set('Referer', EasApiClient.joinUrl(session.webBaseUrl, '/cjgl/grcjcx'));

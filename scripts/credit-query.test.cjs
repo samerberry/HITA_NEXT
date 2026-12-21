@@ -251,16 +251,17 @@ test('ordinary optional failures retain summary and mark incomplete records rath
   assert.equal(progress.records.length, 2); assert.match(progress.notices.join(''), /部分课程/);
 });
 
-test('expiry from optional endpoints propagates and stops requests; cached expiry makes no request', async () => {
+test('expiry from optional endpoints propagates and stops requests; cached expiry delegates recovery to the client', async () => {
   for (const failed of ['queryxsxx', 'queryXflbyq1', 'queryMkyq', 'dyxwList']) {
     const { service, calls } = fixtureService(endpoint => endpoint.includes(failed) ? response('{"code":401}') : undefined);
     await assert.rejects(service.query(session(), term('1')), /会话已失效/);
     assert.ok(calls.at(-1).endpoint.includes(failed));
   }
-  const { service, calls } = fixtureService();
+  const { service, calls } = fixtureService(() => response('{"code":401}'));
   const expired = session(); expired.loginExpired = true;
   await assert.rejects(service.query(expired, term('1')), /会话已失效/);
-  assert.equal(calls.length, 0);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].options.shenzhenReadOnly, true);
   assert.match(creditErrorMessage('教务会话已失效，请重新登录'), /登录已过期/);
   assert.doesNotMatch(creditErrorMessage('private-cookie server stack'), /private|cookie|stack/);
 });
