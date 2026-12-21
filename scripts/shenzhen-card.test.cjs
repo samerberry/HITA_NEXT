@@ -44,20 +44,22 @@ const { EasCampus } = load('feature/eas/EasSession');
 
 function cardPage(overrides = {}) {
   const portal = {...load("feature/portal/BenbuCard"), ...load("feature/portal/CampusCard"),
-    EasCampus, webview:{WebviewController:class {}}, ...overrides};
+    EasCampus, webview:{WebviewController:class {}}, canReachCardPortal:async () => true,
+    watchCardNetwork:() => () => {}, ...overrides};
   const { Page } = load('pages/CampusCardPage', source =>
     source.slice(0, source.indexOf('const CARD_TEXT_INSET')) + 'export class Page {' +
     source.slice(source.indexOf('  aboutToAppear'), source.indexOf('  @Builder')) +
     source.slice(source.indexOf('  private dayValue'), source.indexOf('  private barHeight')) + '}', portal);
   return Object.assign(new Page(), {phase:'login', pageRevision:1, deadline:-1, readTimer:-1,
     manualBalance:false, campus:EasCampus.BENBU, spendingRevision:0, trendRevision:0, generation:0, trendDays:[],
-    portalAction:'', loginTimer:-1, loginPending:false});
+    routeRevision:0, pageHidden:false, cardWebVPN:false, portalAction:'', loginTimer:-1, loginPending:false});
 }
 
 test('opening the card runs the campus-specific query instead of leaving the page loading', async () => {
   let campus = EasCampus.SHENZHEN;
-  let queries = 0;
+  let queries = 0, probes = 0;
   const page = cardPage({
+    canReachCardPortal:async () => { probes++; return true; },
     EasSessionStore:{getInstance:() => ({loadPreferred:async () => ({campus,stuId:'student',sessionGeneration:1})})},
     CampusPortal:{canUseCampusCard:session => session.campus !== EasCampus.WEIHAI},
     EasWebLoginController:{configureWebCookies() {}},
@@ -82,6 +84,7 @@ test('opening the card runs the campus-specific query instead of leaving the pag
   await page.reset();
   assert.equal(page.phase, 'blocked');
   assert.equal(queries, 1);
+  assert.equal(probes, 1);
 });
 
 test('Benbu and Weihai cannot enter the Shenzhen refresh or re-login flow', async () => {
@@ -633,6 +636,130 @@ test('Shenzhen card shares verified memory tokens across pages, renews at ten ho
   } finally { Date.now = now; }
 });
 
+function coldStartFixture() {
+  const state = { tickets: 0, summaries: [], status: 200, sno: 'student', blocked: false };
+  const records = new Map();
+  const asset = {
+    Tag: {ALIAS:1, ACCESSIBILITY:2, SYNC_TYPE:3, CONFLICT_RESOLUTION:4, SECRET:5, RETURN_TYPE:6},
+    Accessibility: {DEVICE_UNLOCKED:2}, SyncType: {NEVER:0}, ConflictResolution: {OVERWRITE:0}, ReturnType: {ALL:0},
+    async add(attrs) {
+      if (state.blocked) throw Error('locked');
+      if (state.beforeWrite) await state.beforeWrite();
+      records.set(attrs.get(this.Tag.ALIAS).toString(), attrs);
+    },
+    async query(attrs) {
+      if (state.blocked) throw Error('locked');
+      const saved = records.get(attrs.get(this.Tag.ALIAS).toString());
+      return saved ? [saved] : [];
+    },
+    async remove(attrs) { records.delete(attrs.get(this.Tag.ALIAS).toString()); }
+  };
+  const requestFirstHop = async (target, method, headers) => {
+    const path = new URL(target).pathname;
+    if (path.endsWith('ssologin')) return {statusCode:200, body:JSON.stringify({code:0, data:'grant' + state.tickets})};
+    assert.ok(path.endsWith('getBillSummaryBySno'));
+    state.summaries.push(headers.get('token'));
+    const statusCode = state.status;
+    state.status = 200;
+    return {statusCode, body:JSON.stringify({code:0, data:{sno:state.sno, cardbalance:123}})};
+  };
+  state.restart = ({student = 'student', generation = 1, isolated = false, vpn = false} = {}) => {
+    const { CampusCardClient } = load('feature/portal/CampusCard', undefined, {
+      asset, buffer: Buffer, util: {TextEncoder:class {encodeInto(s) { return Buffer.from(s); }}},
+      EasHttpMethod:{GET:'GET'}, EasApiClient:{requestFirstHop}
+    });
+    const gateway = {request:(target, headers) => requestFirstHop(target, 'GET', headers), reset() {}};
+    const client = new CampusCardClient(vpn ? gateway : undefined);
+    client.bind(student, generation, async () => 'ticket' + ++state.tickets, async () => true, isolated);
+    return {balance:() => client.balance(student, generation), logout:() => CampusCardClient.clearShenzhenLogin()};
+  };
+  state.saved = () => {
+    const attrs = records.get('hita.shenzhen.card.direct.v1');
+    if (!attrs) return undefined;
+    assert.equal(attrs.get(asset.Tag.ACCESSIBILITY), asset.Accessibility.DEVICE_UNLOCKED);
+    assert.equal(attrs.get(asset.Tag.SYNC_TYPE), asset.SyncType.NEVER);
+    return JSON.parse(attrs.get(asset.Tag.SECRET).toString());
+  };
+  return state;
+}
+
+test('direct card login survives a cold start, verifies a fresh balance and never extends its lifetime', async () => {
+  const f = coldStartFixture(), now = Date.now;
+  let time = now();
+  Date.now = () => time;
+  try {
+    await f.restart().balance();
+    assert.deepEqual(f.saved(), {student:'student', generation:1, token:'grant1', issuedAt:time});
+    time += 36000000 - 1;
+    const reopened = f.restart();
+    await Promise.all([reopened.balance(), reopened.balance()]);
+    assert.deepEqual(f.summaries, ['grant1', 'grant1']);
+    assert.equal(f.tickets, 1);
+    time++;
+    await f.restart().balance();
+    assert.deepEqual(f.summaries, ['grant1', 'grant1', 'grant2']);
+    time--;
+    await f.restart().balance();
+    assert.equal(f.tickets, 3, 'clock rollback must not revive a future grant');
+  } finally { Date.now = now; }
+});
+
+test('a cold start keeps a valid direct login offline, renews a rejected one once and blocks a mismatched card', async () => {
+  const f = coldStartFixture();
+  await f.restart().balance();
+  for (f.status of [0, 403, 503]) {
+    await assert.rejects(f.restart().balance(), /超时|暂时无法访问/);
+    assert.equal(f.saved().token, 'grant1');
+    assert.equal(f.tickets, 1);
+  }
+  f.status = 401;
+  await f.restart().balance();
+  assert.deepEqual(f.summaries.slice(-2), ['grant1', 'grant2']);
+  assert.equal(f.saved().token, 'grant2');
+  f.sno = 'other';
+  await assert.rejects(f.restart().balance(), /账号不一致/);
+  assert.equal(f.saved(), undefined);
+  assert.equal(f.tickets, 2);
+});
+
+test('direct grants stay separate from WebVPN, private login, replacement logins and other students', async () => {
+  const f = coldStartFixture();
+  await f.restart().balance();
+  await f.restart({vpn:true}).balance();
+  await f.restart({isolated:true}).balance();
+  await f.restart().balance();
+  assert.deepEqual(f.summaries, ['grant1', 'grant2', 'grant3', 'grant1']);
+  await f.restart({generation:2}).balance();
+  f.sno = 'other';
+  const other = f.restart({student:'other', generation:2});
+  await other.balance();
+  assert.deepEqual(f.summaries.slice(-2), ['grant4', 'grant5']);
+  await other.logout();
+  assert.equal(f.saved(), undefined);
+  await assert.rejects(other.balance(), /账号已变化/);
+});
+
+test('secure storage failure falls back to memory and a pending write cannot undo logout', async () => {
+  const f = coldStartFixture();
+  f.blocked = true;
+  const client = f.restart();
+  await client.balance();
+  await client.balance();
+  assert.equal(f.tickets, 1);
+  assert.equal(f.saved(), undefined);
+  f.blocked = false;
+  let release, started;
+  const writing = new Promise(resolve => { started = resolve; });
+  f.beforeWrite = () => new Promise(resolve => { release = resolve; started(); });
+  const active = f.restart();
+  const query = active.balance();
+  await writing;
+  const logout = active.logout();
+  release();
+  await Promise.all([logout, assert.rejects(query, /账号已变化/)]);
+  assert.equal(f.saved(), undefined);
+});
+
 test('concurrent card expiry coalesces reauthentication and verifies the account before retrying bills', async () => {
   const f = portalFixture(), client = f.client();
   await client.balance(f.student, 1);
@@ -736,4 +863,379 @@ test('a delayed portal exchange cannot issue authenticated requests after switch
   await assert.rejects(pending, /账号已变化/);
   assert.equal(f.exchanges, 0);
   assert.equal(f.requests.length, 0);
+});
+
+function vpnFixture(requestFirstHop) {
+  const deps = {
+    ...load('feature/eas/EasSession'), ...load('feature/eas/EasSessionStatus'),
+    ...load('feature/eas/webLogin/EasWebLoginConfig'),
+    url: { URL: Object.assign(URL, { parseURL: URL.parse }) },
+    EasHttpMethod: { GET: 'GET' }, EasApiClient: { requestFirstHop },
+    EasWebLoginController: { tryFetchCookie: async target => `scope=${new URL(target).hostname}` },
+    parseCookiesHeader: raw => new Map([raw.split('=')]),
+    webview: { WebCookieManager: { fetchCookie: async (_, isolated) => isolated ? 'private=yes' : '' } }
+  };
+  Object.assign(deps, load('feature/eas/webLogin/ShenzhenHttpRenewal', undefined, deps));
+  Object.assign(deps, load('feature/portal/CampusCard', undefined, deps));
+  Object.assign(deps, load('feature/portal/ShenzhenCardLogin', undefined, deps));
+  return deps;
+}
+
+test('WebVPN keeps the registered CAS service and routes every portal operation through the gateway', async () => {
+  const calls = [];
+  const f = vpnFixture(async (target, method, headers) => {
+    const u = new URL(target);
+    calls.push([u, headers]);
+    if (u.origin === f.CARD_VPN_IDS) {
+      return {statusCode:302, location:f.CARD_PORTAL + ':443/portal-api/login_cas?ticket=fixture'};
+    }
+    if (u.pathname.endsWith('login_cas')) {
+      return {statusCode:302, location:'/portal/#/home?t=demo%2B1', cookies:'issued=ok; Path=/portal-api/'};
+    }
+    const data = u.pathname.endsWith('ssologin') ? 'grant' :
+      u.pathname.endsWith('getBillSummaryBySno') ? {sno:'student',cardbalance:123} :
+      u.pathname.endsWith('getCountYkt') ? {weekAmount:1} : {rows:[],total:0};
+    return {statusCode:200, body:JSON.stringify({code:0,data})};
+  });
+  const gateway = new f.ShenzhenCardWebVPN();
+  const client = new f.CampusCardClient(gateway);
+  client.bind('student', 1, () => f.silentCardTicket(gateway), async () => true, false);
+  assert.equal((await client.balance('student', 1)).amount, '1.23');
+  await client.spending();
+  await client.historyPage(1, 0, Date.now());
+  assert.equal(calls[0][0].searchParams.get('service'), f.CARD_PORTAL + ':443/portal-api/login_cas');
+  assert.equal(calls[2][0].searchParams.get('t'), 'demo+1');
+  assert.deepEqual(calls.map(([u]) => u.pathname.split('/').pop()),
+    ['login', 'login_cas', 'ssologin', 'getBillSummaryBySno', 'getCountYkt', 'getBillDetailList']);
+  calls.forEach(([u, h], i) => {
+    assert.equal(u.origin, i ? f.CARD_VPN_PORTAL : f.CARD_VPN_IDS);
+    assert.equal(h.get('Cookie'), `scope=${u.hostname}` + (i >= 2 ? '; issued=ok' : ''));
+    assert.equal(h.get('token'), i >= 3 ? 'grant' : undefined);
+    if (i >= 2) assert.equal(h.get('Referer'), f.CARD_VPN_PORTAL + '/portal/');
+  });
+});
+
+test('WebVPN distinguishes authentication from network failures and stops on unknown redirects', async () => {
+  let response, count = 0;
+  const f = vpnFixture(async () => { count++; return response; });
+  const gateway = new f.ShenzhenCardWebVPN();
+  const login = () => f.silentCardTicket(gateway);
+  for (response of [
+    {statusCode:302,location:'https://trust.hitsz.edu.cn/portal/shortcut.html'},
+    {statusCode:302,location:'https://trust.hitsz.edu.cn/controller/v1/public/verify'},
+    {statusCode:200,body:'<form action="/authserver/login"><input type="password"></form>'}
+  ]) await assert.rejects(login(), {message:f.CARD_VPN_REQUIRED});
+  response = {statusCode:0};
+  await assert.rejects(login(), {message:f.CARD_VPN_NETWORK_ERROR});
+  for (response of [
+    {statusCode:403}, {statusCode:503}, {statusCode:200,body:'<p>maintenance</p>'},
+    {statusCode:302,location:f.CARD_VPN_PORTAL + '.example.org/portal/?t=test'},
+    {statusCode:302,location:'https://ids.hit.edu.cn@other.example/authserver/login'},
+    {statusCode:302,location:'http://dxcdp.hitsz.edu.cn/portal-api/login_cas'}
+  ]) {
+    const before = count;
+    assert.equal(await login(), '');
+    assert.equal(count, before + 1);
+  }
+  assert.equal(f.portalCallback(f.CARD_VPN_PORTAL + '/portal/#/?t=ok'), '');
+  assert.equal(f.portalCallback(f.CARD_VPN_PORTAL + ':444/portal/#/?t=ok', true), '');
+  assert.equal(f.portalCallback(f.CARD_VPN_PORTAL + '/portal/#/?t=ok', true), 'ok');
+});
+
+test('switching card routes rechecks identity and private login never reads the regular web store', async () => {
+  const requests = [];
+  const f = vpnFixture(async (target, method, headers) => {
+    const u = new URL(target);
+    requests.push([u.origin, headers.get('Cookie'), headers.get('token')]);
+    const data = u.pathname.endsWith('ssologin') ? u.origin : {sno:'student', cardbalance:0};
+    return {statusCode:200, body:JSON.stringify({code:0, data})};
+  });
+  for (const mode of ['direct', 'vpn', 'private']) {
+    const client = new f.CampusCardClient(mode === 'direct' ? undefined : new f.ShenzhenCardWebVPN(mode === 'private'));
+    client.bind('student', 1, async () => 'fixture', async () => true, mode === 'private');
+    if (mode === 'private') await client.login('manual');
+    await client.balance('student', 1);
+  }
+  assert.deepEqual(requests, [f.CARD_PORTAL, f.CARD_VPN_PORTAL, f.CARD_VPN_PORTAL].flatMap((origin, i) => {
+    const cookie = [undefined, `scope=${new URL(origin).hostname}`, 'private=yes'][i];
+    return [[origin, cookie, undefined], [origin, cookie, origin]];
+  }));
+});
+
+test('returning to a card route rechecks the account without repeating its valid login', async () => {
+  const exchanges = [], summaries = [];
+  let student = 'student';
+  const f = vpnFixture(async (target, method, headers) => {
+    const u = new URL(target);
+    if (u.pathname.endsWith('ssologin')) {
+      exchanges.push(u.origin);
+      return {statusCode:200, body:JSON.stringify({code:0, data:u.origin})};
+    }
+    summaries.push([u.origin, headers.get('token')]);
+    return {statusCode:200, body:JSON.stringify({code:0, data:{sno:student, cardbalance:0}})};
+  });
+  const open = async (vpn, generation = 1, isolated = false) => {
+    const client = new f.CampusCardClient(vpn ? new f.ShenzhenCardWebVPN(isolated) : undefined);
+    client.bind('student', generation, async () => 'fixture', async () => true, isolated);
+    return client.balance('student', generation);
+  };
+  const direct = f.CARD_PORTAL, vpn = f.CARD_VPN_PORTAL;
+  for (const route of [false, true, false, true]) await open(route);
+  assert.deepEqual(exchanges, [direct, vpn]);
+  assert.deepEqual(summaries, [direct, vpn, direct, vpn].map(origin => [origin, origin]));
+
+  student = 'other';
+  await assert.rejects(open(false), /账号不一致/);
+  student = 'student';
+  await open(true);
+  await open(false);
+  assert.deepEqual(exchanges, [direct, vpn, direct]);
+  await open(true, 2);
+  await open(false, 2);
+  await open(true, 2, true);
+  await open(false, 2);
+  await open(true, 2);
+  assert.deepEqual(exchanges.slice(3), [vpn, direct, vpn, direct, vpn]);
+});
+
+test('card probe only accepts portal content or official redirects without sending login information', async () => {
+  let response;
+  const calls = [];
+  const f = vpnFixture(async (...args) => { calls.push(args); return response; });
+  for (response of [
+    {statusCode:200,body:'<title>综合信息门户</title>'},
+    {statusCode:302,location:'/portal/index.html'},
+    {statusCode:302,location:f.CARD_IDS + '/authserver/login?service=card'}
+  ]) assert.equal(await f.canReachCardPortal(), true);
+  for (response of [
+    {statusCode:200,body:'<title>Sign in to Wi-Fi</title>'},
+    {statusCode:503,body:'<title>综合信息门户</title>'},
+    {statusCode:302,location:'//wifi.example/portal/'},
+    {statusCode:302,location:f.CARD_IDS + '.example/authserver/login'},
+    {statusCode:302,location:'https://user@ids.hit.edu.cn/authserver/login'},
+    {statusCode:302,location:f.CARD_VPN_PORTAL + '/portal/'},
+    {statusCode:302,location:'https://['},
+    {statusCode:0}
+  ]) assert.equal(await f.canReachCardPortal(), false);
+  assert.equal(calls.length, 11);
+  for (const [target, method, headers, body, timeout] of calls) {
+    assert.equal(target, f.CARD_PORTAL + '/portal/');
+    assert.equal(method, 'GET');
+    assert.deepEqual([...headers], [['Cache-Control','no-cache, no-store']]);
+    assert.equal(body, '');
+    assert.equal(timeout, 1500);
+  }
+});
+
+test('a stalled portal probe falls back after 1.5 seconds and ignores a late response', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  let finish, selected;
+  const f = vpnFixture(() => new Promise(resolve => { finish = resolve; }));
+  const pending = f.canReachCardPortal().then(value => { selected = value; });
+  t.mock.timers.tick(1499);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(selected, undefined);
+  t.mock.timers.tick(1);
+  await pending;
+  finish({statusCode:200,body:'<title>综合信息门户</title>'});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(selected, false);
+});
+
+test('Shenzhen card changes routes with the network, independently of teaching settings', async () => {
+  let reachable = false, changed, stops = 0;
+  const f = vpnFixture(async () => reachable ? {statusCode:200,body:'<title>综合信息门户</title>'} : {statusCode:0});
+  const account = {campus:EasCampus.SHENZHEN, stuId:'student',sessionGeneration:1,
+    webBaseUrl:f.EasCampusUrls.SHENZHEN_DIRECT_BASE};
+  const page = cardPage({...f,
+    watchCardNetwork:cb => { changed = cb; return () => { stops++; }; },
+    EasWebLoginController:{configureWebCookies() {}},
+    EasSessionStore:{getInstance:() => ({loadPreferred:async () => account})},
+    CampusPortal:{canUseCampusCard:() => true}, ShenzhenLedger:class {},
+    ShenzhenLedgerStore:class { async open() {} }
+  });
+  page.getUIContext = () => ({getHostContext:() => ({})});
+  const routes = [];
+  page.refresh = async () => { routes.push(page.cardWebVPN); page.phase = 'ready'; };
+  await page.reset();
+  assert.equal(page.switchCardRoute, undefined);
+  assert.deepEqual(routes, [true]);
+  assert.equal(account.webBaseUrl, f.EasCampusUrls.SHENZHEN_DIRECT_BASE);
+  reachable = true;
+  account.webBaseUrl = f.EasCampusUrls.SHENZHEN_PROXY_BASE;
+  changed();
+  await new Promise(resolve => setImmediate(resolve));
+  await page.recheckCardRoute();
+  assert.deepEqual(routes, [true, false]);
+  page.onPageHide();
+  assert.equal(stops, 1);
+  reachable = false;
+  changed();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(routes, [true, false]);
+  page.onPageShow();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(account.webBaseUrl, f.EasCampusUrls.SHENZHEN_PROXY_BASE);
+  assert.deepEqual(routes, [true, false, true]);
+  assert.equal(page.offerPortalLogin(f.CARD_VPN_REQUIRED), true);
+  assert.equal(page.portalAction, '登录 WebVPN');
+  assert.equal(page.phase, 'ready');
+});
+
+test('a pending route probe does not block the local ledger or restart a dismissed page', async () => {
+  let finish, queries = 0;
+  const page = cardPage({
+    canReachCardPortal:() => new Promise(resolve => { finish = resolve; }),
+    EasWebLoginController:{configureWebCookies() {}},
+    EasSessionStore:{getInstance:() => ({loadPreferred:async () =>
+      ({campus:EasCampus.SHENZHEN,stuId:'student',sessionGeneration:1})})},
+    CampusPortal:{canUseCampusCard:() => true}, ShenzhenLedger:class {},
+    ShenzhenLedgerStore:class { async open(_, ledger) {
+      ledger.state = {card:{amount:'1.00'},balanceAt:Date.now()};
+    } }
+  });
+  page.getUIContext = () => ({getHostContext:() => ({})});
+  page.showLedger = () => {};
+  page.refresh = async () => { queries++; };
+  const pending = page.reset();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.phase, 'ready');
+  assert.equal(page.card.amount, '1.00');
+  assert.equal(page.balanceBusy, true);
+  page.aboutToDisappear();
+  finish(true);
+  await pending;
+  assert.equal(queries, 0);
+  assert.equal(page.card, undefined);
+});
+
+function routeFixture(vpn, errors, probe = async () => !vpn) {
+  const page = Object.assign(cardPage({canReachCardPortal:probe}), {campus:EasCampus.SHENZHEN, phase:'ready', cardWebVPN:vpn,
+    studentId:'student', sessionGeneration:1, card:{amount:'1.00'}});
+  const routes = [];
+  page.bindShenzhenCard = () => {
+    const route = page.cardWebVPN;
+    page.client = {
+      login:async () => {},
+      balance:async () => {
+        routes.push(route);
+        const error = errors.shift();
+        if (error) throw Error(error);
+        return {amount:'2.00'};
+      }
+    };
+  };
+  page.bindShenzhenCard();
+  page.loadSpending = () => {};
+  return {page, routes};
+}
+
+test('either route can fail over once, without stale sign-in prompts or retry loops', async () => {
+  const { CARD_NETWORK_ERROR, CARD_VPN_NETWORK_ERROR } = load('feature/portal/CampusCard');
+  for (const vpn of [true, false]) {
+    const {page, routes} = routeFixture(vpn, [vpn ? CARD_VPN_NETWORK_ERROR : CARD_NETWORK_ERROR]);
+    await page.refresh();
+    assert.deepEqual(routes, [vpn, !vpn]);
+    assert.equal(page.card.amount, '2.00');
+    assert.equal(page.balanceBusy, false);
+    assert.equal(page.errorText, '');
+  }
+  const {page, routes} = routeFixture(false, [CARD_NETWORK_ERROR, CARD_VPN_NETWORK_ERROR]);
+  page.portalAction = '重新登录';
+  await page.refresh();
+  assert.deepEqual(routes, [false, true]);
+  assert.equal(page.phase, 'ready');
+  assert.equal(page.portalAction, '');
+  assert.equal(page.card.amount, '1.00');
+  assert.equal(page.errorText, CARD_VPN_NETWORK_ERROR);
+  assert.equal(page.balanceBusy, false);
+});
+
+test('authentication, private sessions and login callbacks never trigger automatic switching', async () => {
+  const f = load('feature/portal/CampusCard');
+  for (const error of [f.CARD_LOGIN_REQUIRED, f.CARD_VPN_REQUIRED, f.CARD_ACCOUNT_MISMATCH, f.CARD_REFRESH_FAILED]) {
+    const {page, routes} = routeFixture(true, [error]);
+    await page.refresh();
+    assert.deepEqual(routes, [true]);
+    assert.equal(page.loginPending, false);
+  }
+  const {page, routes} = routeFixture(false, [f.CARD_NETWORK_ERROR, f.CARD_NETWORK_ERROR], async () => false);
+  await page.refresh('manual-ticket');
+  page.privateLogin = true;
+  await page.refresh();
+  await page.recheckCardRoute();
+  assert.deepEqual(routes, [false, false]);
+  assert.equal(page.cardWebVPN, false);
+  assert.equal(page.balanceBusy, false);
+});
+
+test('refresh rechecks the portal and only the latest visible network probe can change routes', async () => {
+  const probes = [];
+  const {page, routes} = routeFixture(false, [], () => new Promise(resolve => probes.push(resolve)));
+  const refresh = page.refresh();
+  probes.shift()(false);
+  await refresh;
+  const stale = page.recheckCardRoute(), latest = page.recheckCardRoute();
+  probes.pop()(false);
+  await latest;
+  probes.shift()(true);
+  await stale;
+  const hidden = page.recheckCardRoute();
+  page.onPageHide();
+  probes.shift()(true);
+  await hidden;
+  assert.deepEqual(routes, [true]);
+  assert.equal(page.cardWebVPN, true);
+});
+
+test('network notifications coalesce, recheck validation and stop when the page is hidden', t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const events = {};
+  let changes = 0, stops = 0;
+  const connection = {
+    getDefaultNetSync:() => ({netId:1}), NetCap:{NET_CAPABILITY_VALIDATED:16},
+    createNetConnection:() => ({
+      on:(name, fn) => { events[name] = fn; }, register:cb => cb(),
+      unregister:cb => { stops++; cb(); }
+    })
+  };
+  const {watchCardNetwork} = load('feature/portal/ShenzhenCardLogin', undefined, {connection});
+  const stop = watchCardNetwork(() => changes++);
+  events.netAvailable({netId:1});
+  t.mock.timers.tick(500);
+  assert.equal(changes, 0);
+  events.netLost({netId:1});
+  t.mock.timers.tick(300);
+  events.netAvailable({netId:2});
+  events.netLost({netId:1});
+  t.mock.timers.tick(499);
+  assert.equal(changes, 0);
+  t.mock.timers.tick(1);
+  assert.equal(changes, 1);
+  for (const networkCap of [[], [16], [16]]) {
+    events.netCapabilitiesChange({netHandle:{netId:2}, netCap:{networkCap}});
+    t.mock.timers.tick(500);
+  }
+  assert.equal(changes, 2);
+  events.netLost({netId:2});
+  stop();
+  events.netAvailable({netId:3});
+  t.mock.timers.tick(500);
+  assert.equal(changes, 2);
+  assert.equal(stops, 1);
+});
+
+test('a failed bill sync revalidates the new route and shares the balance retry limit', async () => {
+  const { CARD_NETWORK_ERROR, CARD_VPN_NETWORK_ERROR } = load('feature/portal/CampusCard');
+  const {page, routes} = routeFixture(false, []);
+  const ledger = page.ledger = {sync:async () => { throw Error(page.cardWebVPN ? CARD_VPN_NETWORK_ERROR : CARD_NETWORK_ERROR); }};
+  await page.refresh();
+  page.spendingBusy = true;
+  await page.syncLedger(ledger, page.spendingRevision);
+  assert.deepEqual(routes, [false, true]);
+  assert.equal(page.ledger, ledger);
+  assert.equal(page.spendingBusy, false);
+  await page.syncLedger(ledger, page.spendingRevision);
+  assert.equal(page.historyError, CARD_VPN_NETWORK_ERROR);
+  assert.deepEqual(routes, [false, true]);
 });

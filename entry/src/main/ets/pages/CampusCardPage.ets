@@ -2,6 +2,8 @@ import { DEBUG } from 'BuildProfile';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { common } from '@kit.AbilityKit';
 import { EasWebLoginController } from '../feature/eas/webLogin/EasWebLoginController';
+import { EasUserAgent } from '../feature/eas/webLogin/EasWebLoginConfig';
+import { isPortalHomePage } from '../feature/eas/webLogin/EasWebLoginProbe';
 import { BenbuSpending, spendingScript, parseSpending, spendingError } from '../feature/portal/BenbuSpending';
 import { EasCampus } from '../feature/eas/EasSession';
 import { BENBU_PORTAL_HOME, BENBU_CARD_SCRIPT, BENBU_CARD_URL,
@@ -20,8 +22,10 @@ import { HitaDesign } from '../common/theme/HitaDesign';
 import { HitaColors } from '../common/theme/HitaColors';
 import { NAV_BAR_INSET_FALLBACK, STATUS_BAR_INSET_FALLBACK } from '../common/theme/StatusBarInset';
 import { EasSessionStore, EAS_SESSION_REVISION_KEY } from '../feature/eas/EasSessionStore';
-import { currentCardAccount, silentCardTicket } from '../feature/portal/ShenzhenCardLogin';
-import { CARD_ACCOUNT_MISMATCH, CARD_LOGIN, CARD_LOGIN_REQUIRED, CARD_REFRESH_FAILED, CampusCardClient,
+import { canReachCardPortal, cardVPNTarget, currentCardAccount, ShenzhenCardWebVPN, silentCardTicket,
+  watchCardNetwork } from '../feature/portal/ShenzhenCardLogin';
+import { CARD_ACCOUNT_MISMATCH, CARD_LOGIN, CARD_LOGIN_REQUIRED, CARD_NETWORK_ERROR, CARD_REFRESH_FAILED, CARD_VPN_LOGIN,
+  CARD_VPN_NETWORK_ERROR, CARD_VPN_PORTAL, CARD_VPN_REQUIRED, CampusCardClient,
   CardBalance, ShenzhenBills, ShenzhenSpending, portalCallback, shanghaiTime, todayBillsPending } from '../feature/portal/CampusCard';
 import { CardTransaction, HistoryRange, HistoryView, LedgerCheckpoint, ShenzhenLedger } from '../feature/portal/ShenzhenLedger';
 import { ShenzhenLedgerStore } from '../feature/portal/ShenzhenLedgerStore';
@@ -42,6 +46,13 @@ struct CampusCardPage {
   @State errorText: string = '';
   @State portalAction: string = '';
   @State privateLogin: boolean = false;
+  @State cardWebVPN: boolean = false;
+  private canRetryRoute: boolean = false;
+  private stopNetworkWatch?: () => void;
+  private pageHidden: boolean = false;
+  private routeRevision: number = 0;
+  private webModeApplied: boolean = false;
+  private resumedPortal: boolean = false;
   @State campus: EasCampus | undefined = undefined;
   @State balanceHint: string = '';
   @State offerDetail: boolean = false;
@@ -84,10 +95,25 @@ struct CampusCardPage {
   private generation: number = 0;
 
   aboutToAppear(): void {
+    this.pageHidden = false;
     this.reset();
   }
 
+  onPageShow(): void {
+    if (!this.pageHidden) return;
+    this.pageHidden = false;
+    if (this.campus !== EasCampus.SHENZHEN) return;
+    this.startNetworkWatch();
+    void this.recheckCardRoute();
+  }
+
+  onPageHide(): void {
+    this.pageHidden = true;
+    this.stopCardNetwork();
+  }
+
   aboutToDisappear(): void {
+    this.onPageHide();
     this.stopLoginWait();
     this.clearSpending();
     this.stopCardRead();
@@ -97,6 +123,7 @@ struct CampusCardPage {
   }
 
   private async reset(): Promise<void> {
+    this.stopCardNetwork();
     this.stopLoginWait();
     this.clearSpending();
     this.fadeOpacity = 0;
@@ -108,6 +135,9 @@ struct CampusCardPage {
     this.memoryOnly = false;
     this.errorText = '';
     this.portalAction = '';
+    this.loginAttempt = 0;
+    this.cardWebVPN = false;
+    this.canRetryRoute = false;
     this.campus = undefined;
     this.balanceBusy = false;
     this.stopCardRead();
@@ -130,6 +160,7 @@ struct CampusCardPage {
     EasWebLoginController.configureWebCookies();
     this.studentId = session.stuId.trim();
     this.sessionGeneration = session.sessionGeneration;
+    const direct = this.campus === EasCampus.SHENZHEN ? canReachCardPortal() : undefined;
     if (this.studentId && this.sessionGeneration > 0) {
       const ledger = new ShenzhenLedger();
       const store = new ShenzhenLedgerStore(this.studentId, this.sessionGeneration, session.campus);
@@ -146,6 +177,8 @@ struct CampusCardPage {
         this.card = ledger.state.card;
         this.localBalance = shanghaiTime(ledger.state.balanceAt).slice(0, 16);
         this.showLedger();
+        this.balanceBusy = true;
+        this.phase = 'ready';
       }
     }
     if (this.campus === EasCampus.BENBU) {
@@ -157,13 +190,83 @@ struct CampusCardPage {
       this.phase = 'blocked';
       return;
     }
+    const reachable = await direct;
+    if (attempt !== this.generation) return;
+    this.cardWebVPN = !reachable;
+    this.balanceBusy = false;
+    this.bindShenzhenCard();
+    this.startNetworkWatch();
     if (this.studentId && this.sessionGeneration > 0) {
-      this.client.bind(this.studentId, this.sessionGeneration, silentCardTicket, currentCardAccount, false);
       await this.refresh('', true);
     } else {
       this.portalAction = '登录门户';
       this.phase = 'ready';
     }
+  }
+
+  private bindShenzhenCard(): void {
+    const gateway = this.cardWebVPN ? new ShenzhenCardWebVPN(this.privateLogin) : undefined;
+    this.client = new CampusCardClient(gateway);
+    if (!this.studentId || !this.sessionGeneration) return;
+    const isolated = this.privateLogin;
+    this.client.bind(this.studentId, this.sessionGeneration, async () => {
+      if (isolated) throw new Error(CARD_LOGIN_REQUIRED);
+      return silentCardTicket(gateway);
+    }, currentCardAccount, isolated);
+  }
+
+  private startNetworkWatch(): void {
+    if (this.pageHidden || this.stopNetworkWatch || this.campus !== EasCampus.SHENZHEN) return;
+    this.stopNetworkWatch = watchCardNetwork(() => { void this.recheckCardRoute(); });
+  }
+
+  private stopCardNetwork(): void {
+    this.routeRevision++;
+    this.stopNetworkWatch?.();
+    this.stopNetworkWatch = undefined;
+  }
+
+  private async recheckCardRoute(): Promise<void> {
+    if (this.pageHidden || this.campus !== EasCampus.SHENZHEN || this.privateLogin ||
+      this.phase === 'login' || !this.studentId || !this.sessionGeneration) return;
+    const revision = ++this.routeRevision;
+    const attempt = this.generation;
+    const vpn = !await canReachCardPortal();
+    if (revision !== this.routeRevision || attempt !== this.generation) return;
+    if (this.cardWebVPN === vpn && !this.errorText && !this.historyError) return;
+    this.stopRouteRequests();
+    this.selectCardRoute(vpn);
+    await this.refresh('', true);
+  }
+
+  private selectCardRoute(vpn: boolean): void {
+    this.cardWebVPN = vpn;
+    this.loginAttempt = 0;
+    this.portalAction = '';
+    this.errorText = '';
+    this.historyError = '';
+    this.bindShenzhenCard();
+  }
+
+  private stopRouteRequests(): void {
+    this.stopSpending();
+    this.trendRevision++;
+    this.trendBusy = false;
+    this.balanceBusy = false;
+  }
+
+  // One retry budget covers the balance and all subsequent bill pages. Never replay a CAS ticket.
+  private retryCardRoute(message: string): Promise<void> | undefined {
+    if (!this.canRetryRoute || (message !== CARD_NETWORK_ERROR && message !== CARD_VPN_NETWORK_ERROR)) return undefined;
+    this.canRetryRoute = false;
+    this.stopRouteRequests();
+    this.selectCardRoute(!this.cardWebVPN);
+    return this.refresh('', false, true);
+  }
+
+  private reportCardRoute(stage: string): void {
+    if (!DEBUG || this.campus !== EasCampus.SHENZHEN) return;
+    hilog.info(0, 'HitaCard', 'Shenzhen %{public}s route=%{public}s', stage, this.cardWebVPN ? 'webvpn' : 'direct');
   }
 
   private openPortalLogin(): void {
@@ -172,11 +275,7 @@ struct CampusCardPage {
     this.stopLoginWait();
     if (this.portalAction === '切换门户账号' && !this.privateLogin) {
       this.privateLogin = true;
-      if (this.studentId && this.sessionGeneration > 0) {
-        this.client.bind(this.studentId, this.sessionGeneration, async () => {
-          throw new Error(CARD_LOGIN_REQUIRED);
-        }, currentCardAccount, true);
-      }
+      this.bindShenzhenCard();
     }
     this.controller = new webview.WebviewController();
     this.showPortal(++this.generation);
@@ -184,7 +283,8 @@ struct CampusCardPage {
 
   private offerPortalLogin(message: string): boolean {
     if (this.campus !== EasCampus.SHENZHEN) return false;
-    if (message === CARD_LOGIN_REQUIRED) this.portalAction = '重新登录';
+    if (message === CARD_VPN_REQUIRED && this.cardWebVPN) this.portalAction = '登录 WebVPN';
+    else if (message === CARD_LOGIN_REQUIRED) this.portalAction = '重新登录';
     else if (message === CARD_ACCOUNT_MISMATCH) this.portalAction = '切换门户账号';
     else return false;
     return true;
@@ -194,7 +294,9 @@ struct CampusCardPage {
     this.phase = 'login';
     if (this.campus === EasCampus.SHENZHEN) {
       this.loginAttempt = attempt;
-      this.waitForLogin(attempt, CARD_LOGIN);
+      this.webModeApplied = false;
+      this.resumedPortal = false;
+      this.waitForLogin(attempt, this.cardWebVPN ? CARD_VPN_LOGIN : CARD_LOGIN);
     }
   }
 
@@ -384,10 +486,14 @@ struct CampusCardPage {
           this.memoryOnly = true;
         }
       });
+      if (active()) this.reportCardRoute('sync-complete');
     } catch (error) {
       if (!active()) return;
+      const retry = this.retryCardRoute((error as Error).message);
+      if (retry) return retry;
       this.historyError = (error as Error).message || '交易明细同步失败';
       this.offerPortalLogin(this.historyError);
+      this.reportCardRoute(this.portalAction ? 'sync-auth-required' : 'sync-failed');
     } finally {
       if (active()) this.stopSpending();
     }
@@ -411,6 +517,8 @@ struct CampusCardPage {
       this.stopSpending();
     } catch (error) {
       if (revision !== this.trendRevision) return;
+      const retry = this.retryCardRoute((error as Error).message);
+      if (retry) return retry;
       if (this.offerPortalLogin((error as Error).message)) {
         this.errorText = (error as Error).message;
         this.stopSpending();
@@ -440,6 +548,8 @@ struct CampusCardPage {
       }
     } catch (error) {
       if (revision !== this.spendingRevision) return;
+      const retry = this.retryCardRoute((error as Error).message);
+      if (retry) return retry;
       this.spendingMessage = (error as Error).message || '消费汇总加载失败';
       if (this.offerPortalLogin(this.spendingMessage)) this.errorText = this.spendingMessage;
     }
@@ -537,20 +647,48 @@ struct CampusCardPage {
 
   private handleNavigation(attempt: number, target: string): boolean {
     if (!this.isLoggingIn(attempt)) return false;
-    const ticket = portalCallback(target);
+    const routed = this.cardWebVPN ? cardVPNTarget(target) : target;
+    const ticket = portalCallback(routed, this.cardWebVPN);
     if (!ticket) return false;
     this.stopLoginWait();
     void this.refresh(ticket);
     return true;
   }
 
-  private async refresh(ticket: string = '', entering: boolean = false): Promise<void> {
+  private async gatewayPageReady(attempt: number, target: string): Promise<void> {
+    if (!this.cardWebVPN || !this.isLoggingIn(attempt) ||
+      !/^https:\/\/trust\.hitsz\.edu\.cn(?::443)?\//i.test(target)) return;
+    try {
+      if (this.controller.getUrl() !== target) return;
+      if (!this.webModeApplied && /^https:\/\/trust\.hitsz\.edu\.cn(?::443)?\/portal\/shortcut\.html(?:[?#]|$)/i.test(target)) {
+        this.webModeApplied = true;
+        await this.controller.runJavaScript(EasWebLoginController.FORCE_WEB_MODE_SCRIPT);
+        if (this.isLoggingIn(attempt) && this.controller.getUrl() === target) this.controller.refresh();
+      } else if (!this.resumedPortal && isPortalHomePage(target, EasCampus.SHENZHEN)) {
+        // Some WebVPN logins finish on the service list rather than returning to CAS.
+        this.resumedPortal = true;
+        this.controller.loadUrl(CARD_VPN_LOGIN);
+      }
+    } catch (_) {
+      this.failLogin(attempt, 'WebVPN 页面加载失败，请重试');
+    }
+  }
+
+  private async refresh(ticket: string = '', entering: boolean = false, retrying: boolean = false): Promise<void> {
     if (this.campus !== EasCampus.SHENZHEN || this.balanceBusy || this.trendBusy || this.spendingBusy) return;
     const attempt = ++this.generation;
-    const client = this.client;
+    this.canRetryRoute = !retrying && !this.privateLogin && !ticket &&
+      !!this.studentId && this.sessionGeneration > 0;
     this.balanceBusy = true;
     this.phase = this.card ? 'ready' : 'loading';
     try {
+      if (!entering && this.canRetryRoute) {
+        const vpn = !await canReachCardPortal();
+        if (attempt !== this.generation) return;
+        if (vpn !== this.cardWebVPN) this.selectCardRoute(vpn);
+      }
+      this.reportCardRoute(retrying ? 'fallback' : entering ? 'auto' : 'refresh');
+      const client = this.client;
       if (ticket) await client.login(ticket);
       if (attempt !== this.generation) return;
       const result = await client.balance(this.studentId, this.sessionGeneration);
@@ -560,11 +698,16 @@ struct CampusCardPage {
       this.errorText = '';
       this.portalAction = '';
       this.phase = 'ready';
+      this.reportCardRoute('balance-ready');
       this.loadSpending(entering || !!ticket);
     } catch (error) {
       if (attempt !== this.generation) return;
+      const retry = this.retryCardRoute((error as Error).message);
+      if (retry) return retry;
+      this.portalAction = '';
       this.errorText = (error as Error).message || CARD_REFRESH_FAILED;
       this.offerPortalLogin(this.errorText);
+      this.reportCardRoute(this.portalAction ? 'auth-required' : 'balance-failed');
       this.phase = this.card || this.portalAction ? 'ready' : 'failed';
       if (this.card && this.ledger?.state) {
         this.localBalance = shanghaiTime(this.ledger.state.balanceAt).slice(0, 16);
@@ -577,17 +720,30 @@ struct CampusCardPage {
   @Builder
   shenzhenPortal(attempt: number) {
     Stack() {
-      Web({ src: CARD_LOGIN, controller: this.controller, incognitoMode: this.privateLogin })
+      Web({ src: this.cardWebVPN ? CARD_VPN_LOGIN : CARD_LOGIN, controller: this.controller, incognitoMode: this.privateLogin })
         .width('100%').height('100%').javaScriptAccess(true).domStorageAccess(true)
         .onConsole(() => true)
+        .onControllerAttached(() => {
+          if (this.cardWebVPN && this.isLoggingIn(attempt)) this.controller.setCustomUserAgent(EasUserAgent.SHENZHEN_DESKTOP);
+        })
         .onOverrideUrlLoading((request: WebResourceRequest): boolean => {
-          return request.isMainFrame() && this.handleNavigation(attempt, request.getRequestUrl());
+          if (!request.isMainFrame() || !this.isLoggingIn(attempt)) return false;
+          const target = request.getRequestUrl();
+          if (this.handleNavigation(attempt, target)) return true;
+          if (this.cardWebVPN) {
+            const routed = cardVPNTarget(target);
+            if (target !== routed && routed.startsWith(CARD_VPN_PORTAL + '/portal-api/login_cas')) {
+              this.controller.loadUrl(routed);
+              return true;
+            }
+          }
+          return false;
         })
         .onPageBegin((event) => {
           if (event && !this.handleNavigation(attempt, event.url)) this.waitForLogin(attempt, event.url);
         })
         .onPageEnd((event) => {
-          if (event) this.handleNavigation(attempt, event.url);
+          if (event && !this.handleNavigation(attempt, event.url)) void this.gatewayPageReady(attempt, event.url);
         })
         .onLoadFinished((event) => {
           if (!event || !this.isLoggingIn(attempt)) return;
@@ -617,7 +773,7 @@ struct CampusCardPage {
         }.width('100%').height('100%').justifyContent(FlexAlign.Center)
         .backgroundColor($r('app.color.hita_page'))
       }
-    }.width('100%').layoutWeight(1)
+    }.width('100%').layoutWeight(1).visibility(this.phase === 'login' ? Visibility.Visible : Visibility.None)
   }
 
   private dayLabel(index: number): string {
@@ -735,7 +891,9 @@ struct CampusCardPage {
   @Builder
   portalBody() {
     Column() {
-      if (this.campus === EasCampus.SHENZHEN && this.phase === 'login') {
+      // Keep the private ArkWeb cookie store alive only while this isolated card session is in use.
+      if (this.campus === EasCampus.SHENZHEN && (this.phase === 'login' ||
+        (this.privateLogin && this.cardWebVPN && this.loginAttempt > 0))) {
         // Even two resets in the same frame must bind a new Web controller and callbacks.
         ForEach([this.loginAttempt], (attempt: number) => {
           this.shenzhenPortal(attempt)

@@ -1,14 +1,26 @@
-import { EasApiClient, EasHttpMethod } from '../eas/EasApiClient';
+import { EasApiClient, EasApiResponse, EasHttpMethod } from '../eas/EasApiClient';
 import { asset } from '@kit.AssetStoreKit';
 import { buffer, util } from '@kit.ArkTS';
 
-const PORTAL_API = 'https://dxcdp.hitsz.edu.cn/portal-api/';
-export const CARD_LOGIN = 'https://ids.hit.edu.cn/authserver/login?service=' +
-  encodeURIComponent('https://dxcdp.hitsz.edu.cn:443/portal-api/login_cas');
+export const CARD_PORTAL = 'https://dxcdp.hitsz.edu.cn';
+export const CARD_IDS = 'https://ids.hit.edu.cn';
+export const CARD_VPN_PORTAL = 'https://dxcdp-hitsz-edu-cn-s.hitsz.edu.cn';
+export const CARD_VPN_IDS = 'https://ids-hit-edu-cn-s.hitsz.edu.cn';
+// CAS registers the original service, even when the browser reaches it through WebVPN.
+const CAS_PATH = '/authserver/login?service=' + encodeURIComponent(CARD_PORTAL + ':443/portal-api/login_cas');
+export const CARD_LOGIN = CARD_IDS + CAS_PATH;
+export const CARD_VPN_LOGIN = CARD_VPN_IDS + CAS_PATH;
+export const CARD_VPN_REQUIRED = '请先完成深圳 WebVPN 认证';
+export const CARD_VPN_NETWORK_ERROR = '连接深圳 WebVPN 失败或超时，请检查网络后重试';
 export const CARD_LOGIN_REQUIRED = '门户登录已失效，请重新登录';
 export const CARD_NETWORK_ERROR = '连接门户失败或超时，请检查校园网或 aTrust 连接后重试';
 export const CARD_REFRESH_FAILED = '校园卡刷新失败，请稍后重试';
 export const CARD_ACCOUNT_MISMATCH = '门户账号与当前教务账号不一致，请切换账号';
+
+export interface CardGateway {
+  reset(): void;
+  request(target: string, headers: Map<string, string>, timeoutMs: number): Promise<EasApiResponse>;
+}
 
 export interface CardBalance {
   amount: string;
@@ -17,8 +29,10 @@ export interface CardBalance {
 }
 
 // The portal SPA accepts the one-time callback in either the query or hash route.
-export function portalCallback(target: string): string {
-  if (!/^https:\/\/dxcdp\.hitsz\.edu\.cn(?::443)?\/portal(?:\/|[?#])/i.test(target)) return '';
+export function portalCallback(target: string, webVPN: boolean = false): string {
+  const origin = webVPN ? CARD_VPN_PORTAL : CARD_PORTAL;
+  if (!target.toLowerCase().startsWith(origin) ||
+    !/^(?::443)?\/portal(?:\/|[?#])/i.test(target.substring(origin.length))) return '';
   const match = /[?&#]t=([^&#\s]+)/.exec(target);
   if (!match) return '';
   try {
@@ -53,16 +67,19 @@ interface PortalResponse extends BillPage {
   data?: Object;
 }
 
-async function portalRequest(path: string, token: string, timeoutMs: number = 15000): Promise<PortalResponse> {
+async function portalRequest(path: string, token: string, timeoutMs: number, gateway?: CardGateway): Promise<PortalResponse> {
+  const origin = gateway ? CARD_VPN_PORTAL : CARD_PORTAL;
+  const target = origin + '/portal-api/' + path;
   const headers = new Map<string, string>();
   headers.set('Accept', 'application/json, text/plain, */*');
-  headers.set('Referer', 'https://dxcdp.hitsz.edu.cn/portal/');
+  headers.set('Referer', origin + '/portal/');
   headers.set('Cache-Control', 'no-cache, no-store');
   if (token) headers.set('token', token);
-  const response = await EasApiClient.requestFirstHop(PORTAL_API + path, EasHttpMethod.GET, headers, '', timeoutMs);
+  const response = gateway ? await gateway.request(target, headers, timeoutMs) :
+    await EasApiClient.requestFirstHop(target, EasHttpMethod.GET, headers, '', timeoutMs);
   if (response.statusCode === 0) throw new Error(CARD_NETWORK_ERROR);
   if (response.statusCode === 401 || (response.statusCode >= 300 && response.statusCode < 400 &&
-    /^https:\/\/ids\.hit\.edu\.cn(?::443)?\/authserver\/login(?:[/?#]|$)/i.test(response.location ?? ''))) {
+    /^https:\/\/(?:ids\.hit\.edu\.cn|ids-hit-edu-cn-s\.hitsz\.edu\.cn)(?::443)?\/authserver\/login(?:[/?#]|$)/i.test(response.location ?? ''))) {
     throw new Error(CARD_LOGIN_REQUIRED);
   }
   if (response.statusCode !== 200) throw new Error('综合信息门户暂时无法访问（HTTP ' + response.statusCode + '）');
@@ -86,10 +103,11 @@ async function portalRequest(path: string, token: string, timeoutMs: number = 15
   return result;
 }
 
-async function portalGet(path: string, token: string = ''): Promise<Object> {
-  const result = await portalRequest(path, token);
+async function exchangePortalTicket(ticket: string, gateway?: CardGateway): Promise<string> {
+  const result = await portalRequest('ssologin?t=' + encodeURIComponent(ticket), '', 15000, gateway);
   if (result.data === undefined || result.data === null) throw new Error('门户暂未返回校园卡数据');
-  return result.data;
+  if (typeof result.data !== 'string' || !result.data.trim()) throw new Error(CARD_REFRESH_FAILED);
+  return result.data.trim();
 }
 
 function matchesCardAccount(sno: string, studentId: string): boolean {
@@ -132,16 +150,18 @@ interface RecentBills {
   bills: ShenzhenBills;
 }
 
-function billAsset(): asset.AssetMap {
+const BILL_ASSET = 'hita.shenzhen.bills.v1';
+const DIRECT_LOGIN_ASSET = 'hita.shenzhen.card.direct.v1';
+
+function cardAsset(alias: string): asset.AssetMap {
   const attrs: asset.AssetMap = new Map();
-  attrs.set(asset.Tag.ALIAS, new util.TextEncoder().encodeInto('hita.shenzhen.bills.v1'));
+  attrs.set(asset.Tag.ALIAS, new util.TextEncoder().encodeInto(alias));
   return attrs;
 }
 
-// One device-only aggregate, never the portal token, balance or transaction list.
-async function saveBills(value: RecentBills): Promise<void> {
+async function saveCardAsset(alias: string, value: Object): Promise<void> {
   try {
-    const attrs = billAsset();
+    const attrs = cardAsset(alias);
     attrs.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED);
     attrs.set(asset.Tag.SYNC_TYPE, asset.SyncType.NEVER);
     attrs.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE);
@@ -152,13 +172,22 @@ async function saveBills(value: RecentBills): Promise<void> {
   }
 }
 
-async function readBills(): Promise<RecentBills | undefined> {
+async function readCardAsset(alias: string): Promise<Object | undefined> {
   try {
-    const query = billAsset();
+    const query = cardAsset(alias);
     query.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ALL);
     const records = await asset.query(query);
     const data = records[0]?.get(asset.Tag.SECRET) as Uint8Array;
-    const saved = JSON.parse(buffer.from(data).toString('utf-8')) as RecentBills;
+    return data ? JSON.parse(buffer.from(data).toString('utf-8')) as Object : undefined;
+  } catch (_) {
+    return undefined;
+  }
+}
+
+async function readBills(): Promise<RecentBills | undefined> {
+  try {
+    const saved = await readCardAsset(BILL_ASSET) as RecentBills | undefined;
+    if (!saved) return undefined;
     const bills = saved.bills;
     if (!Number.isSafeInteger(saved.requestedAt) || !Array.isArray(bills.daily) || bills.daily.length !== 7 ||
       !bills.daily.every((cents: number) => Number.isSafeInteger(cents) && cents >= 0) ||
@@ -228,70 +257,152 @@ function billCents(row: BillRow): number {
 const SUMMARY = 'index/getBillSummaryBySno';
 const TOKEN_LIFETIME = 10 * 60 * 60 * 1000;
 
+interface DirectLogin {
+  student: string;
+  generation: number;
+  token: string;
+  issuedAt: number;
+}
+
+// Serialize writes so a logout also removes an in-flight save.
+let directLoginWrite: Promise<void> = Promise.resolve();
+
+function updateDirectLogin(login?: DirectLogin): Promise<void> {
+  directLoginWrite = directLoginWrite.then(async () => {
+    if (login) return saveCardAsset(DIRECT_LOGIN_ASSET, login);
+    try {
+      await asset.remove(cardAsset(DIRECT_LOGIN_ASSET));
+    } catch (_) {
+      // Missing or locked assets must not prevent logout.
+    }
+  });
+  return directLoginWrite;
+}
+
 class CardGrant {
   token: string;
   summary: PortalResponse;
-  issuedAt: number = Date.now();
+  issuedAt: number;
 
-  constructor(token: string, summary: PortalResponse) {
+  constructor(token: string, summary: PortalResponse, issuedAt: number) {
     this.token = token;
     this.summary = summary;
+    this.issuedAt = issuedAt;
   }
 }
 
-// One memory-only grant for the current Shenzhen teaching identity. No page or Web controller is retained.
+// Only a regular direct login can survive a cold start. WebVPN and private grants stay in memory.
 class CardSession {
   private static shared: CardSession | undefined = undefined;
-  private key: string;
+  private origin: string;
   private student: string;
-  private grant: CardGrant | undefined = undefined;
+  private grants: Map<string, CardGrant> = new Map<string, CardGrant>();
   private pending: Promise<CardGrant> | undefined = undefined;
   private active: boolean = true;
   private acquire: () => Promise<string>;
   private current: (student: string, generation: number) => Promise<boolean>;
   private generation: number;
+  private gateway?: CardGateway;
+  private rememberDirect: boolean = false;
 
   constructor(student: string, generation: number, acquire: () => Promise<string>,
-    current: (student: string, generation: number) => Promise<boolean>) {
+    current: (student: string, generation: number) => Promise<boolean>, gateway?: CardGateway) {
     this.student = student;
     this.generation = generation;
-    this.key = student + ':' + generation;
+    this.origin = gateway ? CARD_VPN_PORTAL : CARD_PORTAL;
+    this.gateway = gateway;
     this.acquire = acquire;
     this.current = current;
   }
 
   static attach(student: string, generation: number, acquire: () => Promise<string>,
-    current: (student: string, generation: number) => Promise<boolean>, isolated: boolean): CardSession {
+    current: (student: string, generation: number) => Promise<boolean>, isolated: boolean, gateway?: CardGateway): CardSession {
     const old = CardSession.shared;
-    if (!isolated && old && old.key === student + ':' + generation) return old;
+    const session = new CardSession(student, generation, acquire, current, gateway);
+    session.rememberDirect = !isolated && !gateway && !!student && generation > 0;
     if (old) {
+      if (!isolated && old.student === student && old.generation === generation) {
+        if (old.origin === session.origin) return old;
+        // Transfer only verified grants. Pending requests and gateway cookies stay on the old route.
+        session.grants = old.grants;
+      }
       old.active = false;
-      old.grant = undefined;
+      old.grants = new Map<string, CardGrant>();
     }
-    const session = new CardSession(student, generation, acquire, current);
     CardSession.shared = isolated ? undefined : session;
     return session;
   }
 
+  static clearLogin(): Promise<void> {
+    const old = CardSession.shared;
+    if (old) {
+      old.active = false;
+      old.grants.clear();
+      CardSession.shared = undefined;
+    }
+    return updateDirectLogin();
+  }
+
   private async check(): Promise<void> {
     if (!await this.current(this.student, this.generation) || !this.active) {
-      this.grant = undefined;
+      this.grants.clear();
       throw new Error('校园卡账号已变化，请重新打开');
     }
   }
 
-  private async exchange(ticket: string): Promise<CardGrant> {
+  private async confirm(token: string, issuedAt: number): Promise<CardGrant> {
+    const summary = await portalRequest(SUMMARY, token, 15000, this.gateway);
+    this.verify(summary);
+    return new CardGrant(token, summary, issuedAt);
+  }
+
+  private async restoreDirect(): Promise<CardGrant | undefined> {
+    await directLoginWrite;
+    const saved = await readCardAsset(DIRECT_LOGIN_ASSET) as DirectLogin | undefined;
+    if (!saved) return undefined;
+    await this.check();
+    const age = Date.now() - saved.issuedAt;
+    if (saved.student !== this.student || saved.generation !== this.generation ||
+      !Number.isSafeInteger(saved.issuedAt) || age < 0 || age >= TOKEN_LIFETIME ||
+      typeof saved.token !== 'string' || !saved.token.trim()) {
+      await updateDirectLogin();
+      return undefined;
+    }
+    try {
+      // A saved token never authorizes bill requests until the portal confirms this student's identity.
+      return await this.confirm(saved.token, saved.issuedAt);
+    } catch (error) {
+      const reason = (error as Error).message;
+      if (reason !== CARD_LOGIN_REQUIRED && reason !== CARD_ACCOUNT_MISMATCH) throw error as Error;
+      await this.check();
+      await updateDirectLogin();
+      if (reason === CARD_ACCOUNT_MISMATCH) throw error as Error;
+      return undefined;
+    }
+  }
+
+  private async exchange(ticket: string, restore: boolean): Promise<CardGrant> {
+    if (this.rememberDirect && restore) {
+      const restored = await this.restoreDirect();
+      await this.check();
+      if (restored) {
+        this.grants.set(this.origin, restored);
+        return restored;
+      }
+    }
+    this.gateway?.reset();
     const code = ticket || await this.acquire();
     if (!code) throw new Error(CARD_REFRESH_FAILED);
     await this.check();
-    const token = await portalGet('ssologin?t=' + encodeURIComponent(code));
-    if (typeof token !== 'string' || !token.trim()) throw new Error(CARD_REFRESH_FAILED);
+    const token = await exchangePortalTicket(code, this.gateway);
     await this.check();
-    const summary = await portalRequest(SUMMARY, token.trim());
-    this.verify(summary);
+    const grant = await this.confirm(token, Date.now());
     await this.check();
-    const grant = new CardGrant(token.trim(), summary);
-    this.grant = grant;
+    if (this.rememberDirect) {
+      await updateDirectLogin({ student: this.student, generation: this.generation, token: token, issuedAt: grant.issuedAt });
+      await this.check();
+    }
+    this.grants.set(this.origin, grant);
     return grant;
   }
 
@@ -301,9 +412,15 @@ class CardSession {
     parseCardBalance(data, this.student);
   }
 
-  private async resolve(ticket: string): Promise<CardGrant> {
+  private async invalidate(grant: CardGrant, rejected: boolean): Promise<void> {
+    if (this.grants.get(this.origin) !== grant) return;
+    this.grants.delete(this.origin);
+    if (this.rememberDirect && rejected) await updateDirectLogin();
+  }
+
+  private async resolve(ticket: string, restore: boolean): Promise<CardGrant> {
     if (this.pending) return this.pending;
-    const task = this.exchange(ticket);
+    const task = this.exchange(ticket, restore);
     this.pending = task;
     try {
       return await task;
@@ -314,32 +431,32 @@ class CardSession {
 
   async read(path: string, timeout: number, ticket: string): Promise<PortalResponse> {
     await this.check();
-    const cached = this.grant;
+    const cached = this.grants.get(this.origin);
     const age = cached ? Date.now() - cached.issuedAt : -1;
-    if (ticket || age < 0 || age >= TOKEN_LIFETIME) this.grant = undefined;
+    if (ticket || age < 0 || age >= TOKEN_LIFETIME) this.grants.delete(this.origin);
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt > 0) await this.check();
-      const existing = this.grant;
-      const grant = existing ?? await this.resolve(attempt === 0 ? ticket : '');
+      const existing = this.grants.get(this.origin);
+      const grant = existing ?? await this.resolve(attempt === 0 ? ticket : '', !cached && !ticket && attempt === 0);
       if (!existing) {
         await this.check();
         if (path === SUMMARY) return grant.summary;
       }
       try {
-        const response = await portalRequest(path, grant.token, timeout);
+        const response = await portalRequest(path, grant.token, timeout, this.gateway);
         await this.check();
         if (path === SUMMARY) {
           try {
             this.verify(response);
           } catch (error) {
-            if (this.grant === grant) this.grant = undefined;
+            await this.invalidate(grant, (error as Error).message === CARD_ACCOUNT_MISMATCH);
             throw error as Error;
           }
         }
         return response;
       } catch (error) {
         if ((error as Error).message !== CARD_LOGIN_REQUIRED) throw error as Error;
-        if (this.grant === grant) this.grant = undefined;
+        await this.invalidate(grant, true);
         if (attempt > 0) throw error as Error;
       }
     }
@@ -348,17 +465,26 @@ class CardSession {
 }
 
 export class CampusCardClient {
+  static clearShenzhenLogin(): Promise<void> {
+    return CardSession.clearLogin();
+  }
+
   private token: string = '';
   private session: CardSession | undefined = undefined;
   private ticket: string = '';
+  private gateway?: CardGateway;
+
+  constructor(gateway?: CardGateway) {
+    this.gateway = gateway;
+  }
 
   bind(student: string, generation: number, acquire: () => Promise<string>,
     current: (student: string, generation: number) => Promise<boolean>, isolated: boolean): void {
-    this.session = CardSession.attach(student, generation, acquire, current, isolated);
+    this.session = CardSession.attach(student, generation, acquire, current, isolated, this.gateway);
   }
 
   private async request(path: string, timeout: number = 15000): Promise<PortalResponse> {
-    if (!this.session) return portalRequest(path, this.token, timeout);
+    if (!this.session) return portalRequest(path, this.token, timeout, this.gateway);
     const ticket = this.ticket;
     this.ticket = '';
     return this.session.read(path, timeout, ticket);
@@ -383,9 +509,8 @@ export class CampusCardClient {
       this.ticket = ticket;
       return;
     }
-    const value = await portalGet('ssologin?t=' + encodeURIComponent(ticket));
-    if (typeof value !== 'string' || !value.trim()) throw new Error('门户登录失败，请重试');
-    this.token = value.trim();
+    this.gateway?.reset();
+    this.token = await exchangePortalTicket(ticket, this.gateway);
   }
 
   async spending(): Promise<ShenzhenSpending> {
@@ -430,7 +555,8 @@ export class CampusCardClient {
   // Reopening the card while the first page is in flight should not restart the slow query.
   private async billPage(path: string, today: string, timeout: number): Promise<PortalResponse> {
     if (!this.verifiedId || !this.sessionGeneration) return this.request(path, timeout);
-    const key = this.verifiedId + ':' + this.sessionGeneration + ':' + this.processedAt + ':' + today + ':' + path;
+    const key = this.verifiedId + ':' + this.sessionGeneration + ':' + !!this.gateway + ':' +
+      this.processedAt + ':' + today + ':' + path;
     const running = CampusCardClient.pending.get(key);
     if (running) return running;
     const request = this.request(path, timeout);
@@ -493,7 +619,7 @@ export class CampusCardClient {
         if (this.verifiedId) {
           CampusCardClient.recent = { studentId: this.verifiedId, sessionGeneration: this.sessionGeneration,
             processedAt: this.processedAt, requestedAt: now, bills: bills };
-          if (this.sessionGeneration > 0) void saveBills(CampusCardClient.recent);
+          if (this.sessionGeneration > 0) void saveCardAsset(BILL_ASSET, CampusCardClient.recent);
         }
         return bills;
       }

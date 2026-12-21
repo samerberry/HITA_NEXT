@@ -1,5 +1,6 @@
 import { HitaDesign } from '../common/theme/HitaDesign';
 import { CampusPortal } from '../feature/portal/CampusPortal';
+import { CampusCardClient } from '../feature/portal/CampusCard';
 import { CalendarSyncStore } from '../feature/timetable/data/CalendarSyncStore';
 import { ScheduleSyncService } from '../feature/timetable/data/ScheduleSyncService';
 import { CourseDetailContent } from '../feature/timetable/views/CourseDetailContent';
@@ -2414,6 +2415,7 @@ struct Home {
     const campus: EasCampus = Home.campusFromCode(this.sessionSheetCampus);
     const isDemo: boolean = this.sessionSheetInfo?.demoMode === true;
     await EasSessionStore.getInstance().clear(campus);
+    if (campus === EasCampus.SHENZHEN) await CampusCardClient.clearShenzhenLogin();
     if (!isDemo) {
       try {
         // The web sign-in would otherwise log the next person straight into this account.

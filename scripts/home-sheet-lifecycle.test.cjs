@@ -27,7 +27,7 @@ function tapLocalDataLoginIcon(page, count = 7) {
 function harness() {
   const state = {
     lastReads: 0, reads: 0, toasts: [], topPage: 'AssistantPage', webCleared: 0, refreshes: 0,
-    keyboardModes: [],
+    keyboardModes: [], cardCleared: 0,
     loadLast: async () => 'WEIHAI',
     load: async campus => ({ campus, name: 'Current session' }),
     clear: async () => {},
@@ -107,7 +107,7 @@ function harness() {
   }).outputText;
   const page = new Function('context', 'EasSessionStore', 'EasCampus', 'KeyboardAvoidMode',
     'TAB_TIMETABLE', 'EasSessionStatus', 'EasDataProvider', 'EasApiClient', 'Status', 'EasWebLoginState',
-    'SheetSize', 'ScrollSizeMode', 'SheetKeyboardAvoidMode', 'HitaDesign', 'EasStudentType',
+    'SheetSize', 'ScrollSizeMode', 'SheetKeyboardAvoidMode', 'HitaDesign', 'EasStudentType', 'CampusCardClient',
     compiled + '; return new Home();')(
     context, { getInstance: () => store },
     { WEIHAI: 'WEIHAI', BENBU: 'BENBU', SHENZHEN: 'SHENZHEN' }, { OFFSET: 'offset', NONE: 'none' }, 1,
@@ -115,7 +115,8 @@ function harness() {
       async checkSessionStatus(session) { state.checks.push(session); return state.verify(session); }
     }, class {}, Status, { clear: async () => { state.webCleared++; } },
     { FIT_CONTENT: 'fit', MEDIUM: 'medium', LARGE: 'large' }, { CONTINUOUS: 'continuous' },
-    { TRANSLATE_AND_SCROLL: 'translate-and-scroll', NONE: 'none' }, { spaceLg: 24 }, { GRAD: 'GRAD' });
+    { TRANSLATE_AND_SCROLL: 'translate-and-scroll', NONE: 'none' }, { spaceLg: 24 }, { GRAD: 'GRAD' },
+    { clearShenzhenLogin: async () => { state.cardCleared++; } });
   return { page, state };
 }
 
@@ -312,11 +313,15 @@ test('going to the background keeps an open sheet, while a pushed page still clo
   assert.equal(page.activeSheetVisible, false);
 });
 
-test('logging out also signs the web views out', async () => {
-  const { page, state } = harness();
-  await page.openSessionSheet();
-  await page.logoutSession();
-  assert.equal(state.webCleared, 1);
+test('logout signs the web views out and only Shenzhen logout clears the direct card login', async () => {
+  for (const campus of ['WEIHAI', 'BENBU', 'SHENZHEN']) {
+    const { page, state } = harness();
+    state.loadLast = async () => campus;
+    await page.openSessionSheet();
+    await page.logoutSession();
+    assert.equal(state.webCleared, 1);
+    assert.equal(state.cardCleared, campus === 'SHENZHEN' ? 1 : 0);
+  }
 });
 
 test('a late logout does not close a newly opened course detail', async () => {
