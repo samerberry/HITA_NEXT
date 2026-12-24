@@ -12,7 +12,7 @@ import { HitaDesign } from '../../../common/theme/HitaDesign';
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { common } from '@kit.AbilityKit';
-import { isWeihaiLoginAsset, loadWeihaiAsset } from './WeihaiLoginAssets';
+import { loginAssetResponse } from './LoginAssets';
 import { EasSession } from '../EasSession';
 import { EasSessionStore } from '../EasSessionStore';
 import { EasWebLoginController } from './EasWebLoginController';
@@ -541,24 +541,12 @@ export struct EasLoginPage {
               if (this.campusCode !== 'WEIHAI' || !this.pageActive || this.loginCompleted ||
                 !event || event.request.isMainFrame() || event.request.getRequestMethod() !== 'GET' ||
                 !/^https:\/\/ids[.]hit[.]edu[.]cn\/authserver\//.test(this.currentPageUrl)) return null;
-              const url = event.request.getRequestUrl();
-              if (!isWeihaiLoginAsset(url)) return null;
-              const response = new WebResourceResponse();
-              response.setResponseIsReady(false);
               const current = this.currentPageUrl;
-              loadWeihaiAsset(url).catch(() => undefined).then((bytes: ArrayBuffer | undefined) => {
-                response.setResponseCode(bytes ? 200 : 503);
-                response.setReasonMessage(bytes ? 'OK' : 'Service Unavailable');
-                response.setResponseMimeType('application/javascript');
-                response.setResponseEncoding('utf-8');
-                response.setResponseHeader([{ headerKey: 'Cache-Control', headerValue: 'no-store' }]);
-                response.setResponseData(bytes ?? new ArrayBuffer(0));
-                response.setResponseIsReady(true);
-                if (!bytes && this.pageActive && !this.loginCompleted && this.currentPageUrl === current) {
+              return loginAssetResponse(event.request.getRequestUrl(), () => {
+                if (this.pageActive && !this.loginCompleted && this.currentPageUrl === current) {
                   this.errorText = '校方认证脚本加载失败，请刷新或切换网络后重试';
                 }
               });
-              return response;
             })
             .onErrorReceive((event) => {
               if (!this.pageActive || this.loginCompleted) return;

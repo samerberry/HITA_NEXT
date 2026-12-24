@@ -1,6 +1,7 @@
 import { DEBUG } from 'BuildProfile';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { common } from '@kit.AbilityKit';
+import { loginAssetResponse } from '../feature/eas/webLogin/LoginAssets';
 import { EasWebLoginController } from '../feature/eas/webLogin/EasWebLoginController';
 import { EasUserAgent } from '../feature/eas/webLogin/EasWebLoginConfig';
 import { isPortalHomePage } from '../feature/eas/webLogin/EasWebLoginProbe';
@@ -81,6 +82,7 @@ struct CampusCardPage {
   private trendTime: number = 0;
   private trendRevision: number = 0;
   private readTimer: number = -1;
+  private benbuAuthPage: boolean = false;
   private pageRevision: number = 0;
   @State spending: BenbuSpending | undefined = undefined;
   @State spendingMessage: string = '';
@@ -126,6 +128,7 @@ struct CampusCardPage {
     this.stopCardNetwork();
     this.stopLoginWait();
     this.clearSpending();
+    this.benbuAuthPage = false;
     this.fadeOpacity = 0;
     this.ledger = undefined;
     this.ledgerStore = undefined;
@@ -912,6 +915,16 @@ struct CampusCardPage {
           .width('100%').layoutWeight(1).javaScriptAccess(true).domStorageAccess(true)
           .multiWindowAccess(this.campus === EasCampus.BENBU)
           .allowWindowOpenMethod(this.campus === EasCampus.BENBU)
+          .onInterceptRequest((event) => {
+            if (this.campus !== EasCampus.BENBU || !this.benbuAuthPage || this.phase !== 'login' || !event ||
+              event.request.isMainFrame() || event.request.getRequestMethod() !== 'GET') return null;
+            const revision = this.pageRevision;
+            return loginAssetResponse(event.request.getRequestUrl(), () => {
+              if (revision !== this.pageRevision || this.phase !== 'login' || !this.benbuAuthPage) return;
+              this.errorText = '校方认证脚本加载失败，请重试或切换网络';
+              this.phase = 'failed';
+            });
+          })
           .onHttpErrorReceive((event) => {
             if (DEBUG && this.campus === EasCampus.BENBU && event) {
               this.reportPage('http-' + event.response.getResponseCode(), event.request.getRequestUrl());
@@ -940,6 +953,7 @@ struct CampusCardPage {
             if (this.phase !== 'login') return;
             this.stopCardRead();
             this.portalVisible = false;
+            this.benbuAuthPage = !!event && /^https:\/\/ids\.hit\.edu\.cn\/authserver\//.test(event.url);
             if (event) {
               this.reportPage('begin', event.url);
               if (/^https:\/\/ids\.hit\.edu\.cn\//.test(event.url)) this.openedDetail = false;

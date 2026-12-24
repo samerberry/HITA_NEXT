@@ -1224,30 +1224,33 @@ test('a transient Weihai loginCAS cannot verify stale cookies after leaving for 
   h.ctrl.stop();
 });
 
-test('Weihai retries only known public CAS assets, without a session or redirects', async () => {
+test('CAS retries only known public CAS assets, without a session or redirects', async () => {
   const h = setup();
-  const {loadWeihaiAsset} = h.load('feature/eas/webLogin/WeihaiLoginAssets.ets');
+  const {loadLoginAsset} = h.load('feature/eas/webLogin/LoginAssets.ets');
   const url = 'https://ids.hit.edu.cn/authserver/cusWhnew/static/common/jquery-latest.min.js?v=20260910.204435';
   for (const invalid of [url.replace('https:', 'http:'),url.replace('.cn/', '.cn.example.org/'),
     url.replace('jquery-latest.min','unknown'),url+'&other=1','https://ids.hit.edu.cn/authserver/login']) {
-    assert.equal(await loadWeihaiAsset(invalid),undefined);
+    assert.equal(await loadLoginAsset(invalid),undefined);
   }
   assert.equal(h.state.requests,0);
   const bytes = new ArrayBuffer(32);
   h.state.onHttp = () => h.state.requests === 1 ? {responseCode:404} : {
     responseCode:200,header:{'content-type':'application/javascript;charset=UTF-8'},result:bytes};
-  assert.equal(await loadWeihaiAsset(url),bytes);
+  assert.equal(await loadLoginAsset(url),bytes);
   assert.equal(h.state.requests,2);
-  for (const call of h.state.httpCalls) {
-    assert.equal(call.url,url);
+  const main = url.replace('cusWhnew','cusHitnew');
+  assert.equal(await loadLoginAsset(main),bytes);
+  assert.equal(h.state.requests,3);
+  for (const [index, call] of h.state.httpCalls.entries()) {
+    assert.equal(call.url,index === 2 ? main : url);
     assert.equal(call.options.header,undefined);
     assert.equal(call.options.method,'GET');
     assert.equal(call.options.maxRedirects,0);
   }
   h.state.onHttp = () => ({responseCode:200,header:{'content-type':'text/html'},result:bytes});
-  assert.equal(await loadWeihaiAsset(url),undefined);
+  assert.equal(await loadLoginAsset(url),undefined);
   h.state.onHttp = () => ({responseCode:404});
   const before = h.state.requests;
-  assert.equal(await loadWeihaiAsset(url),undefined);
+  assert.equal(await loadLoginAsset(url),undefined);
   assert.equal(h.state.requests - before,3);
 });
