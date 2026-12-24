@@ -3,9 +3,24 @@ import { HitaDesign } from '../common/theme/HitaDesign';
  * WebBrowserPage.ets — 应用内浏览器：打开资讯文章与校园入口链接。
  */
 import { webview } from '@kit.ArkWeb';
-import { HeaderBackButton } from '../common/components/HeaderBackButton';
+import { FrameCallback } from '@kit.ArkUI';
+import { HeaderBackButton, HeaderHomeButton, homeButtonTransition } from '../common/components/HeaderBackButton';
 import { ImmersiveHeader } from '../common/components/ImmersiveHeader';
 import { STATUS_BAR_INSET_FALLBACK } from '../common/theme/StatusBarInset';
+import { PortalBrowser } from '../feature/portal/PortalBrowser';
+
+class HeaderReveal extends FrameCallback {
+  private reveal: () => void;
+
+  constructor(reveal: () => void) {
+    super();
+    this.reveal = reveal;
+  }
+
+  onFrame(): void {
+    this.reveal();
+  }
+}
 
 @Entry
 @Component
@@ -16,6 +31,11 @@ struct WebBrowserPage {
   @State titleText: string = '详情';
   @State progress: number = 0;
   @State failed: boolean = false;
+  @State homeVisible: boolean = false;
+  private portalHome: string = '';
+  private portalVisit: string = '';
+  private leaving: boolean = false;
+  private disposed: boolean = false;
   private controller: webview.WebviewController = new webview.WebviewController();
 
   aboutToAppear(): void {
@@ -23,33 +43,61 @@ struct WebBrowserPage {
     if (params !== undefined && params !== null) {
       const record: Record<string, string> = params as Record<string, string>;
       this.url = record['url'] === undefined ? '' : String(record['url']);
+      this.portalHome = record['portalHome'] ?? '';
+      this.portalVisit = record['portalVisit'] ?? '';
       if (record['title'] !== undefined && String(record['title']).length > 0) {
         this.titleText = String(record['title']);
       }
     }
   }
 
-  private goBack(): void {
-    try {
-      if (this.controller.accessBackward()) {
-        this.controller.backward();
-        return;
+  private revealHome(): void {
+    if (!this.portalVisit || !PortalBrowser.homeLabel(this.portalHome) || this.homeVisible) return;
+    this.getUIContext().postFrameCallback(new HeaderReveal(() => {
+      if (this.disposed || this.leaving) return;
+      this.getUIContext().animateTo({ duration: 210, curve: Curve.FastOutSlowIn }, () => {
+        this.homeVisible = true;
+      });
+    }));
+  }
+
+  aboutToDisappear(): void {
+    this.disposed = true;
+  }
+
+  private leaveBrowser(home: boolean): void {
+    if (this.leaving || this.disposed || !this.homeVisible) return;
+    this.leaving = true;
+    this.getUIContext().animateTo({
+      duration: 140, curve: Curve.EaseIn,
+      onFinish: () => {
+        if (this.disposed) return;
+        const router = this.getUIContext().getRouter();
+        if (home) router.back({ url: this.portalHome, params: { portalHomeRequest: this.portalVisit } });
+        else router.back();
       }
-    } catch (e) {
-      // The web view may not be attached yet; fall back to leaving the page.
-    }
-    this.getUIContext().getRouter().back();
+    }, () => {
+      this.homeVisible = false;
+    });
+  }
+
+  private goBack(): void {
+    if (!this.onBackPress()) this.getUIContext().getRouter().back();
   }
 
   onBackPress(): boolean {
+    if (this.leaving || this.disposed) return true;
     try {
       if (this.controller.accessBackward()) {
         this.controller.backward();
         return true;
       }
     } catch (e) {
+      // The web view may not be attached yet.
     }
-    return false;
+    if (!this.homeVisible) return false;
+    this.leaveBrowser(false);
+    return true;
   }
 
   build() {
@@ -59,8 +107,13 @@ struct WebBrowserPage {
           HeaderBackButton({
             onBack: () => this.goBack()
           })
-            .margin({ right: 12 })
+          if (this.homeVisible) {
+            HeaderHomeButton({ label: PortalBrowser.homeLabel(this.portalHome), onHome: () => this.leaveBrowser(true) })
+              .margin({ left: HitaDesign.spaceXs })
+              .transition(homeButtonTransition())
+          }
           Text(this.titleText)
+            .margin({ left: HitaDesign.spaceSm })
             .fontSize(HitaDesign.section)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.hita_text_1a1a1a'))
@@ -88,6 +141,7 @@ struct WebBrowserPage {
         .padding({ left: 16, right: 16, top: 8, bottom: 8 })
         .backgroundColor($r('app.color.hita_surface'))
         .alignItems(VerticalAlign.Center)
+        .onAppear(() => this.revealHome())
       }
 
       if (this.progress > 0 && this.progress < 100) {

@@ -12,6 +12,7 @@ import { NAV_BAR_INSET_FALLBACK, STATUS_BAR_INSET_FALLBACK } from '../common/the
 import { CourseModeSegment } from '../feature/timetable/views/CourseModeSegment';
 import { EasCampus } from '../feature/eas/EasSession';
 import { CampusPortal, CampusPortalGroup } from '../feature/portal/CampusPortal';
+import { PortalBrowser } from '../feature/portal/PortalBrowser';
 import { hoursFromPage, libraryHtml, LibraryLine, noticesFromPage, searchUrl } from '../feature/portal/LibraryInfo';
 
 @Entry
@@ -26,6 +27,7 @@ struct CampusLibraryPage {
   @State loadingHours: boolean = true;
   @State loadingNews: boolean = true;
   private pageScroller: Scroller = new Scroller();
+  private browser: PortalBrowser = new PortalBrowser(PortalBrowser.LIBRARY);
   @State fadeOpacity: number = 0;
   private weihai: boolean = false;
   private groups: CampusPortalGroup[] = [];
@@ -40,6 +42,15 @@ struct CampusLibraryPage {
     this.library = this.weihai ? CampusPortal.weihaiLibrary : CampusPortal.benbuLibrary;
     this.newsUrl = this.library.url + (this.weihai ? 'tzxx/list.htm' : '14793/list.htm');
     this.refresh();
+  }
+
+  onPageShow(): void {
+    if (this.browser.takeHomeRequest(this.getUIContext())) this.goHome();
+  }
+
+  private goHome(): void {
+    this.tab = 0;
+    this.pageScroller.scrollEdge(Edge.Top);
   }
 
   aboutToDisappear(): void {
@@ -73,7 +84,7 @@ struct CampusLibraryPage {
   }
 
   private open(title: string, url: string): void {
-    this.getUIContext().getRouter().pushUrl({ url: 'pages/WebBrowserPage', params: { title: title, url: url } });
+    this.browser.open(this.getUIContext(), title, url);
   }
 
   private search(): void {

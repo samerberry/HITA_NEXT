@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const ts = require('typescript');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 const { DatabaseSync } = require('node:sqlite');
 
 function load(file, rewrite = s => s, dependencies = {}) {
@@ -41,6 +42,7 @@ test('unavailable Shenzhen totals stay blank and actual zero is preserved', () =
 });
 
 const { EasCampus } = load('feature/eas/EasSession');
+const { PortalBrowser } = load('feature/portal/PortalBrowser');
 
 function cardPage(overrides = {}) {
   const portal = {...load("feature/portal/BenbuCard"), ...load("feature/portal/CampusCard"),
@@ -52,7 +54,9 @@ function cardPage(overrides = {}) {
     source.slice(source.indexOf('  private dayValue'), source.indexOf('  private barHeight')) + '}', portal);
   return Object.assign(new Page(), {phase:'login', pageRevision:1, deadline:-1, readTimer:-1,
     manualBalance:false, campus:EasCampus.BENBU, spendingRevision:0, trendRevision:0, generation:0, trendDays:[],
-    routeRevision:0, pageHidden:false, cardWebVPN:false, portalAction:'', loginTimer:-1, loginPending:false});
+    browser:new PortalBrowser(PortalBrowser.CARD), routeRevision:0, pageHidden:false, cardWebVPN:false,
+    portalAction:'', loginTimer:-1, loginPending:false, hallMounted:false, hallVisible:false,
+    hallSession:{prepare:async () => {}, dispose:() => {}}});
 }
 
 test('opening the card runs the campus-specific query instead of leaving the page loading', async () => {
@@ -157,18 +161,56 @@ test('first refresh and ledger expiry never navigate to the login page themselve
   assert.ok(source.indexOf('校园卡余额（元）') < button && button < source.indexOf('消费统计（已同步部分）'));
 });
 
-test('only Shenzhen opens the card hall in the in-app browser without passing credentials', () => {
+test('only Shenzhen mounts the card hall and keeps it alive when returning home', async () => {
   const page = cardPage();
-  const calls = [];
-  page.getUIContext = () => ({ getRouter: () => ({ pushUrl: route => calls.push(route) }) });
-  page.openShenzhenCardHall();
-  assert.equal(calls.length, 0);
+  let opens = 0;
+  page.hallSession.prepare = async () => { opens++; };
+  await page.openShenzhenCardHall();
+  assert.equal(page.hallMounted, false);
+  assert.equal(page.hallVisible, false);
   page.campus = EasCampus.SHENZHEN;
-  page.openShenzhenCardHall();
-  assert.deepEqual(calls, [{
-    url: 'pages/WebBrowserPage',
-    params: { title: '一卡通服务大厅', url: 'https://yktdt.utsz.edu.cn/plat/shouyeUser' }
-  }]);
+  await page.openShenzhenCardHall();
+  assert.equal(page.hallMounted, true);
+  assert.equal(page.hallVisible, true);
+  assert.equal(opens, 1);
+  page.closeShenzhenCardHall();
+  assert.equal(page.hallMounted, true);
+  assert.equal(page.hallVisible, false);
+  await page.openShenzhenCardHall();
+  assert.equal(page.hallMounted, true);
+  assert.equal(page.hallVisible, true);
+});
+
+test('card hall back uses web history before hiding the persistent hall', () => {
+  const page = Object.assign(cardPage(), {
+    campus:EasCampus.SHENZHEN, hallMounted:true, hallVisible:true
+  });
+  let history = 1;
+  page.hallController = {
+    accessBackward: () => history > 0,
+    backward: () => { history--; }
+  };
+  assert.equal(page.onBackPress(), true);
+  assert.equal(history, 0);
+  assert.equal(page.hallVisible, true);
+  assert.equal(page.onBackPress(), true);
+  assert.equal(page.hallVisible, false);
+  assert.equal(page.hallMounted, true);
+});
+
+test('returning home from portal login ignores late callbacks and preserves card data and retry action', () => {
+  const card = {amount:'1.00'};
+  const page = Object.assign(cardPage(), {campus:EasCampus.SHENZHEN, phase:'ready', card, portalAction:'重新登录'});
+  page.openPortalLogin();
+  const attempt = page.loginAttempt;
+  assert.equal(page.isLoggingIn(attempt), true);
+  page.leavePortalLogin();
+  page.failLogin(attempt, 'late');
+  assert.equal(page.phase, 'ready');
+  assert.equal(page.isLoggingIn(attempt), false);
+  assert.equal(page.loginPending, false);
+  assert.equal(page.card, card);
+  assert.equal(page.portalAction, '重新登录');
 });
 
 test('main campus automatic failures stay quiet, explicit retries show errors', async () => {
@@ -663,11 +705,12 @@ function coldStartFixture() {
     state.status = 200;
     return {statusCode, body:JSON.stringify({code:0, data:{sno:state.sno, cardbalance:123}})};
   };
+  state.portal = () => load('feature/portal/CampusCard', undefined, {
+    asset, buffer: Buffer, util: {TextEncoder:class {encodeInto(s) { return Buffer.from(s); }}},
+    EasHttpMethod:{GET:'GET'}, EasApiClient:{requestFirstHop}
+  });
   state.restart = ({student = 'student', generation = 1, isolated = false, vpn = false} = {}) => {
-    const { CampusCardClient } = load('feature/portal/CampusCard', undefined, {
-      asset, buffer: Buffer, util: {TextEncoder:class {encodeInto(s) { return Buffer.from(s); }}},
-      EasHttpMethod:{GET:'GET'}, EasApiClient:{requestFirstHop}
-    });
+    const { CampusCardClient } = state.portal();
     const gateway = {request:(target, headers) => requestFirstHop(target, 'GET', headers), reset() {}};
     const client = new CampusCardClient(vpn ? gateway : undefined);
     client.bind(student, generation, async () => 'ticket' + ++state.tickets, async () => true, isolated);
@@ -682,6 +725,70 @@ function coldStartFixture() {
   };
   return state;
 }
+
+test('hall document startup restores only its own sign-in, including after a process restart', async () => {
+  const f = coldStartFixture();
+  const now = Date.now();
+  let core = f.portal();
+  const create = async (student = 'student') => {
+    const hall = load('feature/portal/ShenzhenCardHall', undefined, core);
+    let frame = hall.CARD_HALL_URL;
+    const bridge = new hall.ShenzhenCardHallSession({getLastJavascriptProxyCallingFrameUrl: () => frame});
+    await bridge.prepare(student, 1);
+    return {hall, bridge, frame: value => { frame = value; }};
+  };
+  const document = ({hall, bridge}, href = hall.CARD_HALL_URL, main = true) => {
+    const location = new URL(href);
+    const window = {[hall.CARD_HALL_BRIDGE]: bridge};
+    window.top = main ? window : {};
+    const context = vm.createContext({location, window, queueMicrotask});
+    vm.runInContext(`
+      class Storage {
+        values = new Map();
+        setItem(key, value) { this.values.set(key, value); }
+        getItem(key) { return this.values.get(key) ?? null; }
+        removeItem(key) { this.values.delete(key); }
+        clear() { this.values.clear(); }
+      }
+      const sessionStorage = new Storage();
+      const localStorage = new Storage();
+    `, context);
+    vm.runInContext(hall.CARD_HALL_SCRIPT, context);
+    return code => vm.runInContext(code, context);
+  };
+  const first = await create();
+  const login = document(first);
+  login(`sessionStorage.setItem('visitor_token', 'guest');
+    sessionStorage.setItem('userInfo', 'private-data');`);
+  await Promise.resolve();
+  assert.equal(await core.loadShenzhenCardHallSession('student', 1), undefined);
+  login(`sessionStorage.setItem('access_token', 'hall-grant');
+    sessionStorage.setItem('token_type', 'bearer');`);
+  await Promise.resolve();
+  const saved = await core.loadShenzhenCardHallSession('student', 1);
+  assert.equal(saved.token, 'hall-grant');
+  assert.ok(saved.savedAt >= now);
+  assert.doesNotMatch(JSON.stringify(saved), /private-data|guest/);
+
+  core = f.portal();
+  const cold = await create();
+  cold.frame(cold.hall.CARD_HALL_ORIGIN + '.example/plat/shouyeUser');
+  assert.equal(cold.bridge.take(), '');
+  cold.bridge.record('foreign', 'bearer');
+  cold.frame(cold.hall.CARD_HALL_URL);
+  assert.equal(document(cold, cold.hall.CARD_HALL_URL, false)(`sessionStorage.getItem('access_token')`), null);
+  assert.equal(document(await create('different'))(`sessionStorage.getItem('access_token')`), null);
+  const reopened = document(cold);
+  assert.equal(reopened(`sessionStorage.getItem('access_token')`), 'hall-grant');
+  await Promise.resolve();
+  assert.equal((await core.loadShenzhenCardHallSession('student', 1)).savedAt, saved.savedAt);
+  assert.equal(cold.bridge.take(), '');
+  assert.equal(await core.loadShenzhenCardHallSession('student', 2), undefined);
+  reopened(`sessionStorage.clear()`);
+  await Promise.resolve();
+  assert.equal(await core.loadShenzhenCardHallSession('student', 1), undefined);
+  assert.equal(document(await create())(`sessionStorage.getItem('access_token')`), null);
+});
 
 test('direct card login survives a cold start, verifies a fresh balance and never extends its lifetime', async () => {
   const f = coldStartFixture(), now = Date.now;

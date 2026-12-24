@@ -10,6 +10,7 @@ import { HitaDesign } from '../common/theme/HitaDesign';
 import { HitaColors } from '../common/theme/HitaColors';
 import { NAV_BAR_INSET_FALLBACK, STATUS_BAR_INSET_FALLBACK } from '../common/theme/StatusBarInset';
 import { CourseModeSegment } from '../feature/timetable/views/CourseModeSegment';
+import { PortalBrowser } from '../feature/portal/PortalBrowser';
 import { Booking, BOOKING_SITE, canReserve, Companion, validGroup, libraryDate, LibraryStats, LIBRARY_SITE, Pod,
   ShenzhenLibrary } from '../feature/portal/ShenzhenLibrary';
 
@@ -19,6 +20,7 @@ struct ShenzhenLibraryPage {
   @StorageProp('hita_status_bar_vp') topInset: number = STATUS_BAR_INSET_FALLBACK;
   @StorageProp('hita_nav_bar_vp') bottomInset: number = NAV_BAR_INSET_FALLBACK;
   private pageScroller: Scroller = new Scroller();
+  private browser: PortalBrowser = new PortalBrowser(PortalBrowser.SHENZHEN_LIBRARY);
   @State fadeOpacity: number = 0;
   @State stats: LibraryStats | undefined = undefined;
   @State loading: boolean = false;
@@ -45,7 +47,15 @@ struct ShenzhenLibraryPage {
   onPageShow(): void {
     this.active = true;
     if (!this.stats || Date.now() - this.stats.updated >= 180000) void this.refreshStats();
-    if (this.tab > 0) void this.reload();
+    if (this.browser.takeHomeRequest(this.getUIContext())) this.goHome();
+    else if (this.tab > 0) void this.reload();
+  }
+
+  private goHome(): void {
+    this.tab = 0;
+    this.dayOffset = 0;
+    void this.reload();
+    this.pageScroller.scrollEdge(Edge.Top);
   }
 
   onPageHide(): void {
@@ -98,7 +108,7 @@ struct ShenzhenLibraryPage {
   }
 
   private open(title: string, path: string): void {
-    this.getUIContext().getRouter().pushUrl({ url: 'pages/WebBrowserPage', params: { title: title, url: path } });
+    this.browser.open(this.getUIContext(), title, path);
   }
 
   private async choose(pod: Pod): Promise<void> {

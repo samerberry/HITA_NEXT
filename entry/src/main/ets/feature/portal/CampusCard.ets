@@ -152,6 +152,8 @@ interface RecentBills {
 
 const BILL_ASSET = 'hita.shenzhen.bills.v1';
 const DIRECT_LOGIN_ASSET = 'hita.shenzhen.card.direct.v1';
+const LEGACY_CARD_HALL_COOKIE_ASSET = 'hita.shenzhen.card.hall.cookies.v1';
+const CARD_HALL_SESSION_ASSET = 'hita.shenzhen.card.hall.session.v1';
 
 function cardAsset(alias: string): asset.AssetMap {
   const attrs: asset.AssetMap = new Map();
@@ -182,6 +184,53 @@ async function readCardAsset(alias: string): Promise<Object | undefined> {
   } catch (_) {
     return undefined;
   }
+}
+
+export interface CardHallSession {
+  student: string;
+  generation: number;
+  token: string;
+  scheme: string;
+  savedAt: number;
+}
+
+const HALL_SESSION_MAX_AGE = 8 * 60 * 60 * 1000;
+let hallSessionWrite: Promise<void> = Promise.resolve();
+
+export function validCardHallToken(token: string, scheme: string): boolean {
+  return typeof token === 'string' && /^[\x21-\x7e]{1,900}$/.test(token) &&
+    typeof scheme === 'string' && /^(?:bearer)?$/i.test(scheme);
+}
+
+export function saveShenzhenCardHallSession(session?: CardHallSession): Promise<void> {
+  hallSessionWrite = hallSessionWrite.then(async () => {
+    if (session) {
+      if (session.student && session.generation > 0 && validCardHallToken(session.token, session.scheme)) {
+        await saveCardAsset(CARD_HALL_SESSION_ASSET, session);
+      }
+      return;
+    }
+    try {
+      await asset.remove(cardAsset(CARD_HALL_SESSION_ASSET));
+    } catch (_) {}
+  });
+  return hallSessionWrite;
+}
+
+export async function loadShenzhenCardHallSession(student: string, generation: number): Promise<CardHallSession | undefined> {
+  await hallSessionWrite;
+  const saved = await readCardAsset(CARD_HALL_SESSION_ASSET) as CardHallSession | undefined;
+  if (!saved || !student || generation <= 0 || saved.student !== student || saved.generation !== generation ||
+    !Number.isSafeInteger(saved.savedAt) || !validCardHallToken(saved.token, saved.scheme)) return undefined;
+  const age = Date.now() - saved.savedAt;
+  return age >= 0 && age < HALL_SESSION_MAX_AGE ? saved : undefined;
+}
+
+async function clearShenzhenCardHallLogin(): Promise<void> {
+  await saveShenzhenCardHallSession();
+  try {
+    await asset.remove(cardAsset(LEGACY_CARD_HALL_COOKIE_ASSET));
+  } catch (_) {}
 }
 
 async function readBills(): Promise<RecentBills | undefined> {
@@ -465,8 +514,9 @@ class CardSession {
 }
 
 export class CampusCardClient {
-  static clearShenzhenLogin(): Promise<void> {
-    return CardSession.clearLogin();
+  static async clearShenzhenLogin(): Promise<void> {
+    await CardSession.clearLogin();
+    await clearShenzhenCardHallLogin();
   }
 
   private token: string = '';
