@@ -22,7 +22,7 @@ export class BenbuExperimentService {
         const equal: number = part.indexOf('=');
         if (equal < 1) continue;
         const key: string = part.substring(0, equal).trim();
-        if (/^(path|domain|expires|max-age|samesite|secure|httponly)$/i.test(key)) continue;
+        if (/^(path|domain|expires|max-age|samesite|secure|httponly|priority|partitioned)$/i.test(key)) continue;
         target.set(key, part.substring(equal + 1).trim());
       }
     }

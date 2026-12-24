@@ -158,6 +158,23 @@ export class EasSessionStore {
     return saved;
   }
 
+  /** 仅在同一代本部研究生会话仍有效时回写刚桥接好的 gcourseCookies，供后续课表/成绩直连复用。 */
+  async updateGcourseCookies(requestSession: EasSession): Promise<void> {
+    if (requestSession.demoMode || requestSession.gcourseCookies.size === 0) return;
+    return this.enqueue(async () => {
+      if (this.store === undefined) return;
+      try {
+        const current = await this.load(requestSession.campus);
+        if (current === undefined || current.demoMode ||
+          current.sessionGeneration !== requestSession.sessionGeneration ||
+          current.getStudentType() !== requestSession.getStudentType()) return;
+        current.gcourseCookies = EasSession.copyMap(requestSession.gcourseCookies);
+        await this.store.put(this.keyOf(current.campus), current.encode());
+        await this.store.flush();
+      } catch (_) {}
+    });
+  }
+
   /** 只修改发起该请求的同一会话；保留身份资料、凭据和当前校区选择。reason 记录判定依据，供弹层显示。 */
   async markExpired(requestSession: EasSession, reason: string = ''): Promise<void> {
     if (requestSession.demoMode) return;

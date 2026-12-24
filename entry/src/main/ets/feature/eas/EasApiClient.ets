@@ -10,12 +10,13 @@
 import { http } from '@kit.NetworkKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { EasCampusConfig, EasCampusUrls, EasUserAgent, isWeihaiDirect, shenzhenTeachingBase,
   weihaiDataBaseUrl } from './webLogin/EasWebLoginConfig';
 import { EasCampus, EasSession } from './EasSession';
 import { sameShenzhenSession, shenzhenCookiesFor, shenzhenUpdates, validShenzhenPayload } from './ShenzhenCookies';
 import { EasSessionStore } from './EasSessionStore';
-import { describeExpiredEvidence, EasSessionResponse, expiredEvidence,
+import { benbuGraduateRedirectEvidence, describeExpiredEvidence, EasSessionResponse, expiredEvidence,
   isShenzhenGatewayLoginRedirect, isShenzhenTeachingLoginRedirect } from './EasSessionStatus';
 
 const TAG: string = 'HitaEasApi';
@@ -175,7 +176,11 @@ export class EasApiClient {
       }
       if (directWeihai) resp.weihaiDirect = true;
       if (gatewayChecked) resp.shenzhenBase = base;
-      const evidence: string = expiredEvidence(resp);
+      const rawEvidence: string = (isBenbuGraduateUrl(url) ? benbuGraduateRedirectEvidence(resp) : '') ||
+        expiredEvidence(resp);
+      const deferToBridge: boolean = isBenbuGraduateUrl(url) && path.indexOf('/yjsgl/outInterface/') >= 0 &&
+        (rawEvidence === 'vpn-verify-redirect' || rawEvidence === 'vpn-shortcut-bootstrap');
+      const evidence: string = deferToBridge ? '' : rawEvidence;
       if (expected) {
         const latest = await EasSessionStore.getInstance().load(EasCampus.SHENZHEN);
         if (!latest || !sameShenzhenSession(expected, latest)) {
@@ -233,6 +238,27 @@ export class EasApiClient {
       return resp;
     }
     return new EasApiResponse(); // 理论不可达
+  }
+
+  /** 允许跨子系统桥接流程（如本部研究生 gcourse）在遇到 VPN/认证跳转时复用静默续期。 */
+  async tryRelogin(session: EasSession, reason: string): Promise<boolean> {
+    if (session.demoMode) return false;
+    const relogin: EasReloginHandler | undefined = this.reloginHandler ?? EasApiClient.defaultReloginHandler;
+    if (relogin === undefined) return false;
+    return await relogin(session, reason);
+  }
+
+  /** Record authentication failures discovered on multi-hop course bridge requests that bypass request(). */
+  static async recordAuthFailure(session: EasSession, url: string, resp: EasApiResponse): Promise<void> {
+    const evidence: string = (isBenbuGraduateUrl(url) ? benbuGraduateRedirectEvidence(resp) : '') ||
+      expiredEvidence(resp);
+    if (evidence.length === 0) return;
+    const rawPath: string = url.replace(/^https?:\/\/[^\/]+/, '') || '/';
+    const target: string = EasApiClient.redirectTarget(rawPath);
+    hilog.warn(DOMAIN, TAG, 'Marking session expired campus=%{public}s path=%{public}s evidence=%{public}s',
+      session.campus.toString(), target, evidence);
+    await EasSessionStore.getInstance().markExpired(session,
+      describeExpiredEvidence(evidence) + '（' + target + '）');
   }
 
   /** 威海按培养层次及已登录线路访问；历史威海本科会话默认走 WebVPN。 */
@@ -318,6 +344,7 @@ export class EasApiClient {
   static async requestFirstHop(url: string, method: EasHttpMethod, header: Map<string, string>, body: string,
     timeoutMs: number): Promise<EasApiResponse> {
     const out: EasApiResponse = new EasApiResponse();
+    // The Benbu graduate VPN bridge is the only first-hop flow that uses plaintext HTTP.
     if (!url.startsWith('https://') && !isBenbuGraduateUrl(url)) return out;
     let session: rcp.Session | undefined;
     try {
@@ -331,8 +358,12 @@ export class EasApiClient {
       out.body = resp.toString() ?? '';
       out.cookies = EasApiClient.responseHeader(resp.headers, 'set-cookie');
       out.location = EasApiClient.responseHeader(resp.headers, 'location');
-    } catch (_) {
-      // The caller handles a missing response as a transport failure.
+    } catch (error) {
+      if (isBenbuGraduateUrl(url)) {
+        const code: number = (error as BusinessError)?.code ?? 0;
+        hilog.warn(DOMAIN, TAG, 'Benbu graduate first hop failed method=%{public}s host=%{public}s code=%{public}d',
+          method, url.split('/')[2], code);
+      }
     } finally {
       session?.close();
     }

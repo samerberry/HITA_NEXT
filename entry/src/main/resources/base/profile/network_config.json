@@ -1,5 +1,8 @@
 {
   "network-security-config": {
+    "base-config": {
+      "cleartextPermitted": true
+    },
     "component-config": {
       "Remote Communication Kit": true
     }

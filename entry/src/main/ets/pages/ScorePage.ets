@@ -1,5 +1,6 @@
 import { HitaDesign } from '../common/theme/HitaDesign';
 import { common } from '@kit.AbilityKit';
+import { webview } from '@kit.ArkWeb';
 import { HeaderBackButton } from '../common/components/HeaderBackButton';
 import { HeaderActionButton } from '../common/components/HeaderActionButton';
 import { HitaButton } from '../common/components/HitaButton';
@@ -16,8 +17,12 @@ import { EasDataProvider } from '../feature/eas/EasDataProvider';
 import { EasApiClient } from '../feature/eas/EasApiClient';
 import { EasCourseScoreItem, EasTermItem } from '../feature/eas/model/EasModels';
 import { ScoreService } from '../feature/eas/ScoreService';
+import { BenbuGcourseBridgeNeededError, BenbuGraduateData, BenbuGraduateScores, isBenbuGraduate } from '../feature/eas/data/BenbuGraduateData';
+import { EasCampusUrls, EasUserAgent } from '../feature/eas/webLogin/EasWebLoginConfig';
+import { EasWebLoginController } from '../feature/eas/webLogin/EasWebLoginController';
+import { hostOf, parseCookiesHeader, pathOf } from '../feature/eas/webLogin/EasWebLoginProbe';
 import { ScoreTestType, OfficialScoreSummary, LocalScoreStatistics, localScoreStatistics,
-  numericScore, scoreErrorMessage } from '../feature/eas/data/ScoreData';
+  numericScore, parseLegacyScores, scoreErrorMessage } from '../feature/eas/data/ScoreData';
 
 const CAMPUSES: EasCampus[] = [EasCampus.SHENZHEN, EasCampus.BENBU, EasCampus.WEIHAI];
 const CAMPUS_NAMES: string[] = ['深圳', '本部', '威海'];
@@ -35,6 +40,11 @@ export struct ScorePage {
   @State termIndex: number = 0;
   @State typeIndex: number = 0;
   @State graduateScores: boolean = false;
+  @State benbuGraduateSession: boolean = false;
+  @State webBridgeActive: boolean = false;
+  @State webHint: string = '';
+  @State webInitialUrl: string = '';
+  @State webCurrentUrl: string = '';
   @State terms: EasTermItem[] = [];
   @State scores: EasCourseScoreItem[] = [];
   @State summary: OfficialScoreSummary = new OfficialScoreSummary();
@@ -52,6 +62,12 @@ export struct ScorePage {
   private sheetLoadStarted: boolean = false;
   private service: ScoreService = new ScoreService();
   private pageScroller: Scroller = new Scroller();
+  private webCtrl: webview.WebviewController | undefined = undefined;
+  private webGeneration: number = 0;
+  private webAttempt: number = 0;
+  private webTimeout: number = -1;
+  private webProbe: number = -1;
+  private benbuCachedAllScores: EasCourseScoreItem[] | undefined = undefined;
 
   async aboutToAppear(): Promise<void> {
     if (this.presentedAsSheet && !this.sheetLoadStarted) await this.onPageShow();
@@ -75,8 +91,20 @@ export struct ScorePage {
     if (generation === this.generation) await this.loadTerms();
   }
 
-  onPageHide(): void { this.generation++; this.sheetLoadStarted = false; }
-  aboutToDisappear(): void { this.generation++; this.sheetLoadStarted = false; }
+  onPageHide(): void { this.generation++; this.sheetLoadStarted = false; this.closeWebBridge(); }
+  aboutToDisappear(): void { this.generation++; this.sheetLoadStarted = false; this.closeWebBridge(); }
+
+  private closeWebBridge(message: string = ''): void {
+    this.webGeneration++;
+    this.webBridgeActive = false;
+    clearTimeout(this.webTimeout);
+    clearTimeout(this.webProbe);
+    this.webTimeout = -1;
+    this.webProbe = -1;
+    if (message.length > 0) {
+      this.errorText = message;
+    }
+  }
 
   private resetResult(): void {
     this.scores = []; this.summary = new OfficialScoreSummary();
@@ -89,6 +117,7 @@ export struct ScorePage {
     const generation = ++this.generation;
     const oldCode = this.terms[this.termIndex]?.getCode() ?? '';
     this.resetResult(); this.loading = true; this.terms = []; this.graduateScores = false;
+    this.benbuCachedAllScores = undefined;
     try {
       const session = await EasSessionStore.getInstance().load(CAMPUSES[this.campusIndex]);
       if (generation !== this.generation) return;
@@ -97,17 +126,27 @@ export struct ScorePage {
         throw new Error('请先在“更多 → 教务账号”登录' + CAMPUS_NAMES[this.campusIndex] + '教务');
       }
       this.graduateScores = session.campus !== EasCampus.SHENZHEN && session.getStudentType() === '2';
+      this.benbuGraduateSession = isBenbuGraduate(session);
       if (this.graduateScores) this.typeIndex = TYPES.indexOf(ScoreTestType.ALL);
-      const terms = await new EasDataProvider(new EasApiClient()).getAllTerms(session);
+      const fetchedTerms = await new EasDataProvider(new EasApiClient()).getAllTerms(session);
       if (generation !== this.generation) return;
-      if (terms.length === 0) throw new Error('未获取到学期列表，请稍后重试');
+      if (fetchedTerms.length === 0) throw new Error('未获取到学期列表，请稍后重试');
+      const terms: EasTermItem[] = this.benbuGraduateSession ?
+        [BenbuGraduateData.allTermsOption(), ...fetchedTerms] : fetchedTerms;
       this.terms = terms;
       const oldIndex = terms.findIndex((term: EasTermItem) => term.getCode() === oldCode);
       const currentIndex = terms.findIndex((term: EasTermItem) => term.isCurrent);
-      this.termIndex = oldIndex >= 0 ? oldIndex : Math.max(0, currentIndex);
+      this.termIndex = oldIndex >= 0 ? oldIndex : (this.benbuGraduateSession ? 0 : Math.max(0, currentIndex));
       await this.queryReal();
     } catch (error) {
-      if (generation === this.generation) this.errorText = scoreErrorMessage(error instanceof Error ? error.message : '');
+      if (generation !== this.generation) return;
+      if (this.benbuGraduateSession && error instanceof BenbuGcourseBridgeNeededError) {
+        this.terms = [BenbuGraduateData.allTermsOption(), ...BenbuGraduateData.fallbackTerms()];
+        this.termIndex = 0;
+        await this.openBenbuGradeWebBridge('正在通过校内 VPN 网页通道读取研究生成绩…');
+        return;
+      }
+      this.errorText = scoreErrorMessage(error instanceof Error ? error.message : '');
     } finally {
       if (generation === this.generation) this.loading = false;
     }
@@ -117,6 +156,10 @@ export struct ScorePage {
     const session = this.session;
     const term = this.terms[this.termIndex];
     if (session === undefined || term === undefined) { await this.loadTerms(); return; }
+    if (this.benbuGraduateSession && this.benbuCachedAllScores !== undefined) {
+      this.applyBenbuGradeItems(this.benbuCachedAllScores, term, false);
+      return;
+    }
     const generation = ++this.generation;
     this.resetResult(); this.loading = true;
     try {
@@ -126,10 +169,241 @@ export struct ScorePage {
       this.statistics = localScoreStatistics(result.items, TYPES[this.typeIndex] !== ScoreTestType.MIDTERM);
       this.summaryMessage = result.summaryMessage; this.queried = true;
     } catch (error) {
-      if (generation === this.generation) this.errorText = scoreErrorMessage(error instanceof Error ? error.message : '');
+      if (generation !== this.generation) return;
+      if (this.benbuGraduateSession && error instanceof BenbuGcourseBridgeNeededError) {
+        await this.openBenbuGradeWebBridge('正在通过校内 VPN 网页通道读取研究生成绩…');
+        return;
+      }
+      this.errorText = scoreErrorMessage(error instanceof Error ? error.message : '');
     } finally {
       if (generation === this.generation) this.loading = false;
     }
+  }
+
+  private applyBenbuGradeItems(items: EasCourseScoreItem[], term: EasTermItem, fromWeb: boolean): void {
+    this.errorText = '';
+    try {
+      let filtered: BenbuGraduateScores = BenbuGraduateData.filterScoresForTerm(items, term);
+      // 若指定学期无结果但总成绩单有其他学期成绩，自动切至“全部学期”展示，避免误以为未查到成绩
+      if (filtered.items.length === 0 && items.length > 0 && !BenbuGraduateData.isAllTermsOption(term)) {
+        const allIdx: number = this.terms.findIndex((t: EasTermItem) => BenbuGraduateData.isAllTermsOption(t));
+        if (allIdx >= 0) {
+          this.termIndex = allIdx;
+          filtered = BenbuGraduateData.filterScoresForTerm(items, this.terms[allIdx]);
+        }
+      }
+      this.scores = filtered.items;
+      this.summary = new OfficialScoreSummary();
+      this.statistics = localScoreStatistics(filtered.items, true);
+      if (BenbuGraduateData.isAllTermsOption(this.terms[this.termIndex])) {
+        this.summaryMessage = fromWeb ? '已通过网页通道同步全部研究生成绩' : '已显示全部已公布研究生成绩';
+      } else {
+        this.summaryMessage = filtered.includesAllTerms ? '教务成绩表未区分学期，已显示全部成绩' :
+          (fromWeb ? '已通过网页通道同步研究生成绩' : '教务未提供官方统计');
+      }
+      this.queried = true;
+    } catch (e) {
+      this.scores = items;
+      this.summary = new OfficialScoreSummary();
+      this.statistics = localScoreStatistics(items, true);
+      this.summaryMessage = '已显示全部研究生成绩';
+      this.queried = true;
+    }
+  }
+
+  private async openBenbuGradeWebBridge(initialHint: string): Promise<void> {
+    const session: EasSession | undefined = this.session;
+    if (session === undefined || !isBenbuGraduate(session) || DemoAccount.isSession(session)) {
+      return;
+    }
+    if (this.terms.length === 0) {
+      this.terms = [BenbuGraduateData.allTermsOption(), ...BenbuGraduateData.fallbackTerms()];
+      this.termIndex = 0;
+    }
+    EasWebLoginController.applyItpBypass();
+    await this.seedBenbuWebCookiesIfEmpty(session);
+    this.loading = false;
+    this.errorText = '';
+    this.webGeneration++;
+    this.webCtrl = new webview.WebviewController();
+    this.webAttempt = 0;
+    this.webInitialUrl = this.benbuGradeBridgeUrl(session);
+    this.webCurrentUrl = this.webInitialUrl;
+    this.webHint = initialHint;
+    this.webBridgeActive = true;
+    clearTimeout(this.webTimeout);
+    this.webTimeout = setTimeout(() => {
+      this.closeWebBridge('网页通道等待超时，请点击“重新查询”或“网页通道读取成绩”重试');
+    }, 120000);
+  }
+
+  private benbuGradeBridgeUrl(session: EasSession): string {
+    const xh: string = (session.stuId || session.username || '').trim();
+    if (xh.length >= 4) {
+      return EasCampusUrls.GRADUATE_BASE + BenbuGraduateData.GRADE_ENTRY + '?xh=' + encodeURIComponent(xh);
+    }
+    return EasCampusUrls.GRADUATE_BASE + BenbuGraduateData.GRADE_ENTRY;
+  }
+
+  private async seedBenbuWebCookiesIfEmpty(session: EasSession): Promise<void> {
+    try {
+      webview.WebCookieManager.putAcceptCookieEnabled(true);
+      webview.WebCookieManager.putAcceptThirdPartyCookieEnabled(true);
+      const existingYjsgl: string = await webview.WebCookieManager.fetchCookie(
+        EasCampusUrls.GRADUATE_BASE + BenbuGraduateData.PROFILE_PATH
+      );
+      if (!existingYjsgl || existingYjsgl.trim().length === 0) {
+        session.webCookies.forEach((value: string, key: string) => {
+          try {
+            const cookiePath: string = key.toLowerCase() === 'jsessionid' ? '/yjsgl' : '/';
+            webview.WebCookieManager.configCookieSync(
+              EasCampusUrls.GRADUATE_BASE + '/', key + '=' + value + '; Path=' + cookiePath
+            );
+          } catch (_) {
+          }
+        });
+      }
+      const existingGcourse: string = await webview.WebCookieManager.fetchCookie(
+        EasCampusUrls.GRADUATE_COURSE_BASE + BenbuGraduateData.GRADE_PAGE
+      );
+      if ((!existingGcourse || existingGcourse.trim().length === 0) && session.gcourseCookies.size > 0) {
+        session.gcourseCookies.forEach((value: string, key: string) => {
+          try {
+            webview.WebCookieManager.configCookieSync(EasCampusUrls.GRADUATE_COURSE_BASE + '/', key + '=' + value + '; Path=/');
+          } catch (_) {
+          }
+        });
+      }
+      await webview.WebCookieManager.saveCookieAsync();
+    } catch (_) {
+    }
+  }
+
+  private async handleBenbuGradeWebPageEnd(url: string): Promise<void> {
+    const session: EasSession | undefined = this.session;
+    if (!this.webBridgeActive || session === undefined) {
+      return;
+    }
+    this.webCurrentUrl = url;
+    clearTimeout(this.webProbe);
+    const generation: number = this.webGeneration;
+    const attempt: number = ++this.webAttempt;
+    const path: string = pathOf(url);
+    if (path.includes('/authserver/login') || path.includes('/authserver/reauthcheck/')) {
+      this.webHint = '需要完成哈工大统一身份认证，登录后将自动读取成绩';
+      return;
+    }
+    if (path.includes('/to-welcome')) {
+      this.webHint = '课程系统返回未登录/无权限页（/to-welcome）：请返回并到“更多 → 教务账号”重新登录';
+      return;
+    }
+    const host: string = hostOf(url);
+    if (host !== hostOf(EasCampusUrls.GRADUATE_BASE) && host !== hostOf(EasCampusUrls.GRADUATE_COURSE_BASE)) {
+      this.webHint = '正在完成校内 VPN 跳转，若出现登录页请完成认证…';
+      return;
+    }
+    this.webHint = '已进入研究生系统，正在提取成绩表…';
+    await this.probeBenbuGrades(session, generation, attempt, 0, false);
+  }
+
+  private async probeBenbuGrades(session: EasSession, generation: number, attempt: number,
+    retry: number, manual: boolean): Promise<void> {
+    if (generation !== this.webGeneration || attempt !== this.webAttempt) {
+      return;
+    }
+    const term: EasTermItem = this.terms[this.termIndex] ?? BenbuGraduateData.fallbackTerms()[0];
+    const xh: string = (session.stuId || session.username || '').trim();
+    const endpoint: string = xh.length >= 4 ?
+      BenbuGraduateData.GRADE_PAGE + '?xh=' + encodeURIComponent(xh) :
+      BenbuGraduateData.GRADE_PAGE;
+    const gcourseHost: string = JSON.stringify(hostOf(EasCampusUrls.GRADUATE_COURSE_BASE));
+    const script: string =
+      '(function(){' +
+      '  var chunks = [];' +
+      '  function collect(doc, depth){' +
+      '    if(!doc || depth > 3) return;' +
+      '    try { if(doc.documentElement) chunks.push(doc.documentElement.outerHTML); } catch(e){}' +
+      '    try {' +
+      '      var frames = doc.querySelectorAll("iframe, frame");' +
+      '      for(var i=0;i<frames.length;i++){' +
+      '        try { collect(frames[i].contentDocument, depth + 1); } catch(e){}' +
+      '      }' +
+      '    } catch(e){}' +
+      '  }' +
+      '  if(location.hostname.toLowerCase() === ' + gcourseHost + ' && !window.__hitaGradGradeRequested){' +
+      '    window.__hitaGradGradeRequested = true;' +
+      '    try {' +
+      '      fetch(' + JSON.stringify(endpoint) + ', { credentials: "same-origin" })' +
+      '        .then(function(r){ return r.ok ? r.text() : ""; })' +
+      '        .then(function(t){ window.__hitaGradGradeHtml = t; })' +
+      '        .catch(function(){ window.__hitaGradGradeRequested = false; });' +
+      '    } catch(e){ window.__hitaGradGradeRequested = false; }' +
+      '  }' +
+      '  if(window.__hitaGradGradeHtml) chunks.push(window.__hitaGradGradeHtml);' +
+      '  collect(document, 0);' +
+      '  return chunks.join("\\n<!--FRAME-->\\n");' +
+      '})()';
+
+    let items: EasCourseScoreItem[] | undefined = undefined;
+    let htmlCombined: string = '';
+    const wc: webview.WebviewController | undefined = this.webCtrl;
+    if (wc === undefined) return;
+    try {
+      const raw: string = await wc.runJavaScript(script);
+      htmlCombined = raw.startsWith('"') ? JSON.parse(raw) as string : raw;
+      if (htmlCombined.includes('没有参与研究生教学工作')) {
+        this.webHint = '课程系统提示“没有参与研究生教学工作”：会话已失效或系统维护中，请重新登录教务';
+        return;
+      }
+      items = parseLegacyScores(htmlCombined, term, false);
+    } catch (_) {
+    }
+    if (generation !== this.webGeneration || attempt !== this.webAttempt) {
+      return;
+    }
+
+    if (items === undefined || (items.length === 0 && retry < 6 && !manual)) {
+      if (!manual && retry < 8) {
+        this.webProbe = setTimeout(() => {
+          void this.probeBenbuGrades(session, generation, attempt, retry + 1, false);
+        }, 1000);
+      } else {
+        this.webHint = '暂未自动识别到成绩表：若页面已显示成绩，可点击右上角“立即读取”';
+      }
+      return;
+    }
+
+    this.closeWebBridge();
+    this.benbuCachedAllScores = items;
+    this.applyBenbuGradeItems(items, term, true);
+    try {
+      const cookie: string = await EasWebLoginController.tryFetchCookieWithPartitioned(
+        EasCampusUrls.GRADUATE_COURSE_BASE + endpoint
+      );
+      const parsed: Map<string, string> = parseCookiesHeader(cookie ?? '');
+      BenbuGraduateData.extractGatewayCookies(session.webCookies).forEach((value: string, key: string) => {
+        if (!parsed.has(key)) {
+          parsed.set(key, value);
+        }
+      });
+      if (EasSession.isNotBlank(EasSession.cookieValue(parsed, 'JSESSIONID'))) {
+        session.gcourseCookies = parsed;
+        await EasSessionStore.getInstance().updateGcourseCookies(session);
+      }
+    } catch (_) {
+    }
+  }
+
+  private triggerManualGradeRead(): void {
+    const session: EasSession | undefined = this.session;
+    if (!this.webBridgeActive || session === undefined) {
+      return;
+    }
+    clearTimeout(this.webProbe);
+    const generation: number = this.webGeneration;
+    const attempt: number = ++this.webAttempt;
+    this.webHint = '正在读取当前网页中的成绩表…';
+    void this.probeBenbuGrades(session, generation, attempt, 8, true);
   }
 
   private details(item: EasCourseScoreItem): void {
@@ -225,7 +499,61 @@ export struct ScorePage {
 
   build() {
     Stack({ alignContent: Alignment.Top }) {
-      if (this.loading || this.errorText) {
+      if (this.webBridgeActive && this.webCtrl !== undefined && this.webInitialUrl.length > 0) {
+        Column() {
+          Blank().height(HEADER_HEIGHT);
+          Column({ space: HitaDesign.space2xs }) {
+            Text(this.webHint)
+              .fontSize(HitaDesign.caption)
+              .fontColor($r('app.color.hita_primary'))
+              .width('100%');
+            if (this.webCurrentUrl.length > 0) {
+              Text(this.webCurrentUrl)
+                .fontSize(HitaDesign.label)
+                .fontColor($r('app.color.hita_text_secondary'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%');
+            }
+          }
+          .width('100%')
+          .padding({ left: HitaDesign.inset, right: HitaDesign.inset, top: HitaDesign.spaceXs, bottom: HitaDesign.spaceXs })
+          .backgroundColor($r('app.color.hita_selected_e8f3fd'));
+          Web({ src: this.webInitialUrl, controller: this.webCtrl })
+            .javaScriptAccess(true)
+            .domStorageAccess(true)
+            .databaseAccess(true)
+            .mixedMode(MixedMode.All)
+            .multiWindowAccess(true)
+            .allowWindowOpenMethod(true)
+            .onControllerAttached(() => {
+              try {
+                this.webCtrl?.setCustomUserAgent(EasUserAgent.SHENZHEN_DESKTOP);
+              } catch (_) {
+              }
+            })
+            .onWindowNew((event) => {
+              if (event && event.targetUrl && event.targetUrl.length > 0) {
+                try {
+                  this.webCtrl?.loadUrl(event.targetUrl);
+                } catch (_) {
+                }
+              }
+            })
+            .onPageEnd((event) => {
+              void this.handleBenbuGradeWebPageEnd(event?.url ?? '');
+            })
+            .onLoadFinished((event) => {
+              if (event && event.url && event.url !== this.webCurrentUrl) {
+                void this.handleBenbuGradeWebPageEnd(event.url);
+              }
+            })
+            .width('100%')
+            .layoutWeight(1);
+        }
+        .width('100%')
+        .height('100%');
+      } else if (this.loading || this.errorText) {
         Column() {
           this.queryFilters()
           if (this.loading) {
@@ -238,6 +566,10 @@ export struct ScorePage {
               Text(this.errorText).fontSize(HitaDesign.body).fontColor($r('app.color.hita_text')).textAlign(TextAlign.Center)
               HitaButton({ label: '重新查询', buttonHeight: HitaDesign.controlHeight, fitContent: true,
                 onTap: () => this.loadTerms() })
+              if (this.benbuGraduateSession) {
+                HitaButton({ label: '网页通道读取成绩', buttonHeight: HitaDesign.controlHeight, fitContent: true,
+                  onTap: () => { void this.openBenbuGradeWebBridge('正在通过校内 VPN 网页通道读取研究生成绩…'); } })
+              }
             }.width('100%').layoutWeight(1).padding(28).justifyContent(FlexAlign.Center)
           }
         }.width('100%').height('100%')
@@ -276,14 +608,21 @@ export struct ScorePage {
         CompatibleSheetMaterial.isEnabled() }) {
         Row({ space: 12 }) {
           HeaderBackButton({ onBack: () => {
-            if (this.presentedAsSheet) this.onClose();
+            if (this.webBridgeActive) this.closeWebBridge();
+            else if (this.presentedAsSheet) this.onClose();
             else this.getUIContext().getRouter().back();
           } })
-          Text('成绩与统计').fontSize(HitaDesign.title).fontWeight(FontWeight.Medium).fontColor($r('app.color.hita_text'))
+          Text(this.webBridgeActive ? '网页通道读取成绩' : '成绩与统计').fontSize(HitaDesign.title).fontWeight(FontWeight.Medium).fontColor($r('app.color.hita_text'))
             .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          HeaderActionButton({ label: '刷新', disabled: this.loading,
-            materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(),
-            onTap: () => this.loadTerms() })
+          if (this.webBridgeActive) {
+            HeaderActionButton({ label: '立即读取', disabled: false,
+              materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(),
+              onTap: () => this.triggerManualGradeRead() })
+          } else {
+            HeaderActionButton({ label: '刷新', disabled: this.loading,
+              materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(),
+              onTap: () => this.loadTerms() })
+          }
         }.width('100%').height(HEADER_HEIGHT).padding({ left: 16, right: 16 })
           .alignItems(VerticalAlign.Center).hitTestBehavior(HitTestMode.Transparent)
       }

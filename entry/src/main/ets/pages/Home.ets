@@ -1843,6 +1843,10 @@ struct Home {
         if (showToast) {
           this.getUIContext().getPromptAction().showToast({ message: result.message });
         }
+      } else if (result.needsWebBridge && this.canOpenSheet()) {
+        this.importMessage = '';
+        this.importError = '';
+        this.openImportTimetableSheet();
       } else {
         this.importMessage = '';
         this.importError = result.message.length > 0 ? result.message : '导入课表失败';

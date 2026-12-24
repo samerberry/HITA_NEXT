@@ -111,8 +111,11 @@ export class EasSessionRenewal {
         const renewed: EasSession | undefined = EasSession.decode(expected.encode());
         if (renewed !== undefined) {
           renewed.adoptWebLogin(login);
-          if ((renewed.campus === EasCampus.SHENZHEN || renewed.campus === EasCampus.WEIHAI) && renewed.stuId.length === 0) {
+          if (renewed.stuId.length === 0 && login.stuId.length > 0) {
             renewed.stuId = login.stuId;
+          }
+          if (renewed.name.length === 0 && login.name.length > 0) {
+            renewed.name = login.name;
           }
           if (await store.save(renewed, expected)) {
             hilog.info(DOMAIN, TAG, 'Silent renewal saved: campus=%{public}s', key);
@@ -142,8 +145,10 @@ export class EasSessionRenewal {
 
   private static matchesAccount(expected: EasSession, candidate: EasSession): boolean {
     if (expected.campus === EasCampus.SHENZHEN) return expected.stuId === candidate.stuId;
-    return expected.campus !== EasCampus.WEIHAI ||
-      expected.stuId.length === 0 || candidate.stuId === expected.stuId;
+    if (expected.campus === EasCampus.WEIHAI) {
+      return expected.stuId.length === 0 || candidate.stuId === expected.stuId;
+    }
+    return expected.stuId.length === 0 || candidate.stuId.length === 0 || candidate.stuId === expected.stuId;
   }
 
   private static keyOf(session: EasSession): string {

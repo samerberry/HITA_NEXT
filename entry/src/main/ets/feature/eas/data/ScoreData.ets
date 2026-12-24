@@ -67,7 +67,9 @@ export function legacyScoreRequest(campus: string, term: EasTermItem, type: Scor
 }
 
 export function scoreHtmlText(html: string): string {
-  return html.replace(/<!--[\s\S]*?-->/g, '').replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+  return html.replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
     .replace(/<[^>]*>/g, ' ').replace(/&nbsp;|&#160;/gi, ' ').replace(/&amp;/gi, '&')
     .replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
     .replace(/&#(\d+);/g, (_match: string, n: string): string => String.fromCharCode(Number(n)))
@@ -90,42 +92,59 @@ function column(headers: string[], values: string[], names: string[]): string {
 /** undefined means an unrecognised response, distinct from a recognised empty grade table. */
 export function parseLegacyScores(html: string, term: EasTermItem,
   fallbackTerm: boolean = true): EasCourseScoreItem[] | undefined {
+  const sanitized: string = html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
+  const scoreHeaders: string[] = [
+    '最终成绩', '总成绩', '成绩', '总评成绩', '考核成绩', '考试成绩', '课程成绩', '原始成绩',
+    '有效成绩', '最终总评', '综合成绩', '百分制成绩', '等级成绩', '总评', '分数'
+  ];
   const tables = /<table\b[^>]*>([\s\S]*?)<\/table>/gi;
-  let table = tables.exec(html);
+  let table = tables.exec(sanitized);
   let best: EasCourseScoreItem[] | undefined = undefined;
   while (table !== null) {
     const rows = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
     let row = rows.exec(table[1]);
     let headers: string[] = [];
+    let nameIndex: number = -1;
     const items: EasCourseScoreItem[] = [];
     while (row !== null) {
       const values = cells(row[1]);
       if (headers.length === 0) {
-        const candidate = values.map((v: string) => v.replace(/[\s:：]/g, ''));
-        if (candidate.includes('课程名称') && ['最终成绩', '总成绩', '成绩'].some((v: string) => candidate.includes(v))) headers = candidate;
-      } else if (values.length >= headers.length) {
+        const candidate = values.map((v: string) => v.replace(/[\s:：]/g, '').replace(/[(（][^()（）]{1,8}[)）]$/, ''));
+        const courseIdx: number = candidate.indexOf('课程名称') >= 0 ?
+          candidate.indexOf('课程名称') : candidate.indexOf('课程名');
+        if (courseIdx >= 0 && scoreHeaders.some((v: string) => candidate.includes(v))) {
+          headers = candidate;
+          nameIndex = courseIdx;
+        }
+      } else if (values.length > nameIndex) {
         const item = new EasCourseScoreItem();
-        item.courseName = column(headers, values, ['课程名称']);
-        item.courseCode = column(headers, values, ['课程代码', '课程号', '课程编号']);
-        item.finalScoresText = column(headers, values, ['最终成绩', '成绩', '总成绩']);
+        item.courseName = column(headers, values, ['课程名称', '课程名']);
+        item.courseCode = column(headers, values, ['课程代码', '课程号', '课程编号', '课号']);
+        // 严格按精确表头名匹配成绩列，避免误匹配“成绩学期 / 获得成绩时间”
+        item.finalScoresText = column(headers, values, scoreHeaders);
         item.finalScores = numericScore(item.finalScoresText);
-        item.credits = Number(column(headers, values, ['学分'])) || 0;
+        item.credits = Number(column(headers, values, ['学分', '课程学分'])) || 0;
         item.hours = Number(column(headers, values, ['学时'])) || 0;
-        item.termName = column(headers, values, ['学年学期', '开课学期', '学期']) ||
+        item.termName = column(headers, values, ['学年学期', '开课学期', '学期', '修读学期', '成绩学期', '获得成绩时间']) ||
           (fallbackTerm ? term.name : '');
-        item.courseProperty = column(headers, values, ['课程性质']);
-        item.courseCategory = column(headers, values, ['课程类别']);
+        item.courseProperty = column(headers, values, ['课程性质', '修读方式']);
+        item.courseCategory = column(headers, values, ['课程类别', '类别']);
         item.assessMethod = column(headers, values, ['考核方式', '是否考试课']);
         item.schoolName = column(headers, values, ['开课院系', '开课学院']);
-        if (item.courseName.length > 0 && item.courseName !== '课程名称') items.push(item);
+        if (item.courseName.length > 0 && item.courseName !== '课程名称' && item.courseName !== '课程名') {
+          items.push(item);
+        }
       }
       row = rows.exec(table[1]);
     }
     if (headers.length > 0 && (best === undefined || items.length > best.length)) best = items;
-    table = tables.exec(html);
+    table = tables.exec(sanitized);
   }
-  if (best === undefined && /queryQ[mz]cj|pageBkcxbj|queryListXfj/i.test(html) &&
-    /暂无(?:成绩|数据|记录)|没有(?:符合|查询到|成绩)|无记录/.test(scoreHtmlText(html))) return [];
+  if (best === undefined && /queryQ[mz]cj|pageBkcxbj|queryListXfj|queryXscjbByXh|研究生成绩|个人成绩单/i.test(html) &&
+    /暂无(?:成绩|数据|记录|已公布)|没有(?:符合|查询到|成绩|数据)|无(?:成绩)?记录|查询结果为空/.test(scoreHtmlText(html))) return [];
   return best;
 }
 
@@ -183,7 +202,7 @@ export function localScoreStatistics(items: EasCourseScoreItem[], classifyComple
     stats.credits += credits;
     const text = item.displayScore().trim().toUpperCase();
     const numeric = numericScore(text);
-    const passed = classifyCompletion && (numeric >= 60 || /^(优秀|优|良好|良|中等|中|及格|合格|通过|P|PASS)$/.test(text));
+    const passed = classifyCompletion && (numeric >= 60 || /^(优秀|优|良好|良|中等|中|及格|合格|通过|免修|P|PASS)$/.test(text));
     const failed = classifyCompletion && ((numeric >= 0 && numeric < 60) || /^(不及格|不合格|未通过|不通过|F|FAIL)$/.test(text));
     if (passed) { stats.passed++; stats.passedCredits += credits; }
     else if (failed) stats.failed++;
