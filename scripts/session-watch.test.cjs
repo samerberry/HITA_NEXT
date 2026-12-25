@@ -272,3 +272,62 @@ test('missing local cookies never pass session invalid to renewal', async () => 
   assert.equal(calls.length, 1);
   assert.equal(calls[0], undefined, 'missing cookies must never authorize credential submission');
 });
+
+test('a fast foreground return queues exactly one fresh check after an obsolete 401',async()=>{
+  const h=setup();
+  await h.saveRaw(h.makeSession());
+  let release;
+  let renewed=0;
+  h.EasApiClient.doHttp=async()=>new Promise(r=>{release=r;});
+  h.EasSessionRenewal.getInstance().renew=async(s,reason,active)=>{
+    assert.ok(active()); renewed++;return true;
+  };
+  h.EasAccess.visible(true);h.EasSessionWatch.enterForeground();await flush();
+  h.EasAccess.visible(false);h.EasSessionWatch.leaveForeground();
+  h.EasAccess.visible(true);h.EasSessionWatch.enterForeground();h.EasSessionWatch.enterForeground();
+  release(response('',401));await flush();await flush();
+  assert.equal(renewed,1);
+});
+
+test('browsing another campus affects the sheet only, not timetable or business campus',async()=>{
+  const h=setup();
+  const s=h.makeSession({credentialRevision:0});
+  assert.ok(await h.store.save(s));
+  await h.store.setSheetCampus(h.EasCampus.WEIHAI);
+  assert.equal(await h.store.loadSheetCampus(),h.EasCampus.WEIHAI);
+  assert.equal(await h.store.loadLastCampus(),h.EasCampus.SHENZHEN);
+  assert.equal((await h.store.loadPreferred()).stuId,s.stuId);
+});
+
+test('preference failures preserve the prior binding on create, update and deletion',async()=>{
+  for(const action of ['create','update','delete']) {
+    for(const op of ['put','flush']) {
+      const h=setup();
+      const s=h.makeSession({credentialRevision:action==='create'?0:7});
+      await h.saveRaw(s);
+      let changes=0;
+      h.store.bindCredentialRemoval(async()=>{changes++;});
+      const original=h.store.store[op];
+      let fail=true;
+      h.store.store[op]=async(...args)=>{if(fail){fail=false;throw Error('storage');}return original(...args);};
+      await assert.rejects(h.store.configureCredentials(s,action==='delete'?undefined:async()=>{changes++;}));
+      assert.equal(changes,0);
+      assert.equal((await h.store.load(s.campus)).credentialRevision,s.credentialRevision);
+    }
+  }
+});
+
+test('asset failure rolls settings back; trust is disabled by default and clears on deletion',async()=>{
+  const h=setup();
+  const s=h.makeSession({credentialRevision:0});
+  await h.saveRaw(s);
+  h.store.bindCredentialRemoval(async()=>{});
+  await assert.rejects(h.store.configureCredentials(s,async()=>{throw Error('asset');},true));
+  assert.equal((await h.store.load(s.campus)).credentialRevision,0);
+  assert.equal((await h.store.load(s.campus)).trustDevice,false);
+  await h.store.configureCredentials(s,async()=>{},true);
+  const enabled=await h.store.load(s.campus);
+  assert.equal(enabled.trustDevice,true);
+  await h.store.configureCredentials(enabled);
+  assert.equal((await h.store.load(s.campus)).trustDevice,false);
+});

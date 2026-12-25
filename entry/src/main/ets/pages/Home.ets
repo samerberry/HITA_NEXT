@@ -2332,7 +2332,7 @@ struct Home {
     const generation: number = ++this.sheetRequestGeneration;
     this.sessionSheetLoading = true;
     try {
-      const storedCampus: EasCampus | undefined = await EasSessionStore.getInstance().loadLastCampus();
+      const storedCampus: EasCampus | undefined = await EasSessionStore.getInstance().loadSheetCampus();
       if (generation !== this.sheetRequestGeneration || !this.canOpenSheet()) {
         return;
       }
@@ -2369,7 +2369,7 @@ struct Home {
     }
     const generation: number = ++this.sheetRequestGeneration;
     this.sessionSheetCampus = code;
-    void EasSessionStore.getInstance().setLastCampus(Home.campusFromCode(code));
+    void EasSessionStore.getInstance().setSheetCampus(Home.campusFromCode(code));
     this.sessionSheetStudentType = '1';
     this.sessionStudentTypeManuallySelected = false;
     this.sessionSheetInfo = undefined;
@@ -4743,19 +4743,20 @@ struct Home {
       studentId: this.sessionSheetInfo?.stuId ?? '',
       sessionGeneration: this.sessionSheetInfo?.sessionGeneration ?? 0,
       credentialRevision: this.sessionSheetInfo?.credentialRevision ?? 0,
+      savedTrust: this.sessionSheetInfo?.trustDevice ?? false,
       onEditing: (editing: boolean) => {
         this.editingCredentials = editing;
         this.updateHomeKeyboardAvoidMode();
       },
       onChange: async (studentId: string, generation: number, revision: number,
-        credentials?: EasCredentials): Promise<void> => {
+        credentials?: EasCredentials, trustDevice: boolean = false): Promise<void> => {
         // ArkUI 会复用组件的回调。读取当前弹层状态，并与点击时的账号和版本比对。
         const current = this.sessionSheetInfo;
         if (!this.sessionSheetOpen || current?.campus !== EasCampus.SHENZHEN ||
           current.stuId !== studentId || current.sessionGeneration !== generation ||
           current.credentialRevision !== revision) throw new Error('当前账号已变化');
         await EasSessionStore.getInstance().configureCredentials(current,
-          credentials ? () => EasCredentialStore.save(current.campus, credentials) : undefined);
+          credentials ? () => EasCredentialStore.save(current.campus, credentials) : undefined, trustDevice);
       }
     })
       .width('100%')

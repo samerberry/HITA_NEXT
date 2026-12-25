@@ -194,7 +194,7 @@ export class EasCas {
       if (!ready()) return false;
       if (step === 'wait' || this.attempted.has(step)) return ++this.unchanged < 20;
       if (step === 'trust') {
-        if (!this.attempted.has('otp') || !await this.current() || !ready() || this.attempted.has(step)) return false;
+        if (!this.expected.trustDevice || !this.attempted.has('otp') || !await this.current() || !ready() || this.attempted.has(step)) return false;
         this.attempted.add(step);
         this.unchanged = 0;
         return resultOf(await web.runJavaScript(casScript(address, step))) === 'sent';

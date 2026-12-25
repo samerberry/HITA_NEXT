@@ -111,6 +111,19 @@ export class BenbuGraduateData {
     }
   }
 
+  static async verifiedWebStudent(session: EasSession, browser: Map<string, string>): Promise<string> {
+    if (!isBenbuGraduate(session) || session.demoMode || !EasSession.cookieValue(browser, 'JSESSIONID')) return '';
+    try {
+      const expected = session.stuId.trim() ||
+        BenbuGraduateData.studentId(await BenbuGraduateData.verifyLogin(EasSession.copyMap(session.webCookies)));
+      if (!expected) return '';
+      const actual = BenbuGraduateData.studentId(await BenbuGraduateData.verifyLogin(browser));
+      return actual === expected ? expected : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
   static studentName(response: EasApiResponse): string {
     try {
       const root = JSON.parse(response.body) as BenbuRow;
@@ -341,15 +354,8 @@ export class BenbuGraduateData {
 
   static matchesTerm(code: string, term: EasTermItem): boolean {
     if (code === term.getCode()) return true;
-    const startYear: string = term.yearCode.substring(0, 4);
-    if (code === startYear + term.termCode) return true;
-    const endYear: string = term.yearCode.length >= 9 ? term.yearCode.substring(5, 9) : '';
-    // 春/夏/冬季学期在成绩单中常标注自然年（如 2025-2026 学年春季记为 2026春季 -> 20262）。
-    if (endYear.length === 4 && (term.termCode === '2' || term.termCode === '3' || term.termCode === '4') &&
-      code === endYear + term.termCode) {
-      return true;
-    }
-    return false;
+    // Compact numeric codes use the academic start year. Calendar labels are expanded in gradeTerm.
+    return code === term.yearCode.substring(0, 4) + term.termCode;
   }
 
   static gradeTerm(label: string): string {
@@ -377,6 +383,10 @@ export class BenbuGraduateData {
     const season: number = SEASONS.findIndex((name: string): boolean => value.includes(name));
     const ordinal: number = ORDINALS.findIndex((name: string): boolean => value.includes('第' + name));
     const term: number = season >= 0 ? season : ordinal;
+    if (year[1].length === 4 && season >= 0) {
+      const start = Number(year[1]) - (season === 0 ? 0 : 1);
+      return String(start) + '-' + String(start + 1) + String(season + 1);
+    }
     return term < 0 ? '' : year[1] + (term + 1).toString();
   }
 
@@ -708,7 +718,6 @@ export class BenbuGraduateData {
     const seen: Set<string> = new Set<string>();
     let recognizedPeriodRows: number = 0;
     let nonEmptyLines: number = 0;
-    let disjointConflict: boolean = false;
 
     for (const row of rows as BenbuRow[]) {
       if (!row || typeof row !== 'object') continue;
@@ -739,11 +748,12 @@ export class BenbuGraduateData {
           }
         }
         for (const line of cleanedLines) {
+          if (/^(?:备注|说明|注)\s*[:：]/.test(line)) continue;
           nonEmptyLines++;
           const outcome: BenbuLineParseOutcome = BenbuGraduateData.meetings(line, day + 1, period);
           if (outcome.disjointPeriod) {
-            disjointConflict = true;
-            continue;
+            // A partial import could delete existing courses during synchronization.
+            throw BenbuGraduateData.invalidTimetable();
           }
           for (const item of outcome.items) {
             const key: string = item.name + '|' + item.dayOfWeek.toString() + '|' + item.beginSection.toString() +
@@ -757,9 +767,6 @@ export class BenbuGraduateData {
       }
     }
     if (rows.length > 0 && recognizedPeriodRows === 0) {
-      throw BenbuGraduateData.invalidTimetable();
-    }
-    if (disjointConflict && result.length === 0) {
       throw BenbuGraduateData.invalidTimetable();
     }
     if (nonEmptyLines > 0 && result.length === 0) {

@@ -32,8 +32,10 @@ export struct EasCredentialEditor {
   @Prop @Watch('resetState') studentId: string = '';
   @Prop @Watch('resetState') sessionGeneration: number = 0;
   @Prop @Watch('resetState') credentialRevision: number = 0;
+  @Prop savedTrust: boolean = false;
+  @State private trustDevice: boolean = false;
   @Require onChange: (studentId: string, generation: number, revision: number,
-    credentials?: EasCredentials) => Promise<void> = async () => {};
+    credentials?: EasCredentials, trustDevice?: boolean) => Promise<void> = async () => {};
   onEditing: (editing: boolean) => void = () => {};
 
   @State private expanded: boolean = false;
@@ -62,6 +64,7 @@ export struct EasCredentialEditor {
     if (this.expanded) {
       this.resetState();
     } else {
+      this.trustDevice = this.savedTrust;
       this.expanded = true;
       this.onEditing(true);
     }
@@ -75,7 +78,7 @@ export struct EasCredentialEditor {
         this.errorText = '请输入有效的 Base32 密钥，或留空';
         return;
       }
-      if (this.credentialRevision > 0 && !this.password && !secret) {
+      if (this.credentialRevision > 0 && !this.password && !secret && this.trustDevice === this.savedTrust) {
         this.errorText = '请输入要更新的密码或 TOTP 密钥';
         return;
       }
@@ -89,16 +92,23 @@ export struct EasCredentialEditor {
         let secretToSave: string = secret;
         if (this.credentialRevision > 0 && (!passwordToSave || !secretToSave)) {
           const existing: EasCredentials | undefined = await EasCredentialStore.load(EasCampus.SHENZHEN, this.studentId);
-          if (!passwordToSave) passwordToSave = existing?.password ?? '';
-          if (!secretToSave) secretToSave = existing?.totpSecret ?? '';
+          if (revision !== this.revision || !this.expanded) return;
+          if (!existing) throw new Error('未读取到原有凭据，请解锁后重试');
+          if (!passwordToSave) passwordToSave = existing.password;
+          if (!secretToSave) secretToSave = existing.totpSecret;
         }
         if (!passwordToSave) {
           this.errorText = '请输入统一认证密码';
           this.busyAction = ACTION_NONE;
           return;
         }
+        if (this.trustDevice && !secretToSave) {
+          this.errorText = '自动信任本设备需要先设置 TOTP 密钥';
+          this.busyAction = ACTION_NONE;
+          return;
+        }
         const credentials = new EasCredentials(this.studentId, passwordToSave, secretToSave);
-        await this.onChange(this.studentId, this.sessionGeneration, this.credentialRevision, credentials);
+        await this.onChange(this.studentId, this.sessionGeneration, this.credentialRevision, credentials, this.trustDevice && !!secretToSave);
       } else {
         await this.onChange(this.studentId, this.sessionGeneration, this.credentialRevision, undefined);
       }
@@ -192,7 +202,14 @@ export struct EasCredentialEditor {
           .width('100%')
           .alignItems(VerticalAlign.Top);
 
-          Text('仅在前台打开应用或查询深圳教务且认证失效时使用。提交动态码后，如校方询问，将选择信任本设备。密码与密钥保存在本机，不参与备份。更新时留空一项会保留已保存的原值；如需清除请使用删除。')
+          Row({ space: HitaDesign.gap }) {
+            Text('动态码验证后自动信任本设备').fontSize(HitaDesign.body).fontColor(HitaColors.onSurface).layoutWeight(1)
+            Toggle({ type: ToggleType.Switch, isOn: this.trustDevice })
+              .enabled(this.busyAction === ACTION_NONE)
+              .onChange((value: boolean) => { this.trustDevice = value; })
+          }.width('100%')
+
+          Text('仅在前台打开应用或查询深圳教务且认证失效时使用。开启信任后，校方可能减少后续验证。密码与密钥保存在本机，不参与备份。更新时留空一项会保留已保存的原值；如需清除请使用删除。')
             .fontSize(HitaDesign.caption)
             .fontColor(HitaColors.onSurfaceVariant)
             .width('100%');

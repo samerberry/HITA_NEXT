@@ -15,6 +15,8 @@ const FOREGROUND_PROBE_TIMEOUT_MS: number = 6000;
 export class EasSessionWatch {
   private static generation: number = 0;
   private static checking: boolean = false;
+  private static queued: boolean = false;
+  private static runningGeneration: number = -1;
 
   /** 前台/应用打开：幂等触发一次检查，不中断已在进行的冷启动检查。 */
   static enterForeground(): void {
@@ -24,13 +26,18 @@ export class EasSessionWatch {
   /** 离开前台：递增代次，防止在途检查返回后继续发起续期。 */
   static leaveForeground(): void {
     EasSessionWatch.generation++;
+    EasSessionWatch.queued = false;
   }
 
   private static async checkForeground(): Promise<void> {
-    if (EasSessionWatch.checking) return;
+    if (EasSessionWatch.checking) {
+      if (EasSessionWatch.runningGeneration !== EasSessionWatch.generation) EasSessionWatch.queued = true;
+      return;
+    }
     const active: () => boolean = EasAccess.capture(EasCampus.SHENZHEN);
     if (!active()) return;
     const generation: number = EasSessionWatch.generation;
+    EasSessionWatch.runningGeneration = generation;
     EasSessionWatch.checking = true;
     try {
       const store: EasSessionStore = EasSessionStore.getInstance();
@@ -65,6 +72,10 @@ export class EasSessionWatch {
       hilog.warn(DOMAIN, TAG, 'Foreground check failed');
     } finally {
       EasSessionWatch.checking = false;
+      if (EasSessionWatch.queued) {
+        EasSessionWatch.queued = false;
+        void EasSessionWatch.checkForeground();
+      }
     }
   }
 }

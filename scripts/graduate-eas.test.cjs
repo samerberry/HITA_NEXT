@@ -539,3 +539,36 @@ test('Benbu grad allTermsOption shows all published grades across terms and Scor
     ['高等结构动力学', '93']
   ]);
 });
+
+test('calendar seasons belong to just one academic year; full and compact school codes keep their year', () => {
+  for (const [season,termCode] of [['春','2'],['夏','3'],['冬','4']]) {
+    const old = Object.assign(currentTerm(),{yearCode:'2025-2026',termCode});
+    const next = Object.assign(currentTerm(),{yearCode:'2026-2027',termCode});
+    const parsed = Benbu.gradeTerm('2026'+season+'季');
+    assert.equal(Benbu.matchesTerm(parsed,old),true);
+    assert.equal(Benbu.matchesTerm(parsed,next),false);
+    assert.equal(Benbu.matchesTerm(Benbu.gradeTerm('2025'+season+'季'),old),false);
+    assert.equal(Benbu.matchesTerm(Benbu.gradeTerm('2026-2027'+season+'季'),next),true);
+    assert.equal(Benbu.matchesTerm('2026'+termCode,old),false);
+  }
+});
+
+test('a mixed timetable cannot silently drop a period conflict; notes stay ignorable',()=>{
+  const good={JCMC:monday.JCMC,TUES:monday.TUES};
+  const bad={JCMC:'1,2',MON:monday.MON};
+  assert.throws(()=>Benbu.parseTimetable(JSON.stringify([bad,good])),/无法识别/);
+  assert.equal(Benbu.parseTimetable(JSON.stringify([good,{JCMC:'1,2',MON:'备注：非课程说明'}])).length,1);
+});
+
+test('graduate bridge rejects another portal identity or missing session',async()=>{
+  const original=Benbu.verifyLogin;
+  const s=session(EasCampus.BENBU);s.stuId='studentA';
+  const cookies=new Map([['JSESSIONID','fixture']]);
+  try{
+    Benbu.verifyLogin=async()=>reply({isSuccess:true,module:{data:{XH:'studentB'}}});
+    assert.equal(await Benbu.verifiedWebStudent(s,cookies),'');
+    s.stuId='studentB';
+    assert.equal(await Benbu.verifiedWebStudent(s,cookies),'studentB');
+    assert.equal(await Benbu.verifiedWebStudent(s,new Map()),'');
+  }finally{Benbu.verifyLogin=original;}
+});

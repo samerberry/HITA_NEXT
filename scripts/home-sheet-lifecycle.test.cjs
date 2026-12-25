@@ -35,8 +35,8 @@ function harness() {
     verify: async () => Status.CONNECTED
   };
   const store = {
-    async loadLastCampus() { state.lastReads++; return state.loadLast(); },
-    async setLastCampus(campus) { state.lastSet = campus; },
+    async loadSheetCampus() { state.lastReads++; return state.loadLast(); },
+    async setSheetCampus(campus) { state.lastSet = campus; },
     async load(campus) { state.reads++; return state.load(campus); },
     async clear(campus) { return state.clear(campus); }
   };

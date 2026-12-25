@@ -1,3 +1,4 @@
+import { BenbuGraduateBridge } from '../../eas/webLogin/BenbuGraduateBridge';
 import { HitaDesign } from '../../../common/theme/HitaDesign';
 /** Android-style timetable import configuration page. */
 import { common } from '@kit.AbilityKit';
@@ -21,7 +22,7 @@ import { isWeihaiGraduate } from '../../eas/data/WeihaiGraduateTimetable';
 import { BenbuGcourseBridgeNeededError, BenbuGraduateData, isBenbuGraduate } from '../../eas/data/BenbuGraduateData';
 import { EasCampusUrls, EasUserAgent } from '../../eas/webLogin/EasWebLoginConfig';
 import { EasWebLoginController } from '../../eas/webLogin/EasWebLoginController';
-import { hostOf, parseCookiesHeader, pathOf } from '../../eas/webLogin/EasWebLoginProbe';
+import { hostOf, pathOf } from '../../eas/webLogin/EasWebLoginProbe';
 import { EasUserMessages } from '../../eas/EasUserMessages';
 import { EasImportResult, EasReimportConfirm, EasTermStartResult, EasTimetableImporter } from '../../eas/EasTimetableImporter';
 import { TimetableChangeGroup } from '../data/TimetableUpdateDiff';
@@ -520,26 +521,6 @@ export struct ImportTimetablePanel {
       generation !== this.webGeneration || attempt !== this.webAttempt) {
       return;
     }
-    try {
-      const ckRaw: string = await EasWebLoginController.tryFetchCookieWithPartitioned(
-        EasCampusUrls.GRADUATE_COURSE_BASE + BenbuGraduateData.COURSE_TIMETABLE_CURRENT
-      );
-      const parsedCk: Map<string, string> = parseCookiesHeader(ckRaw ?? '');
-      BenbuGraduateData.extractGatewayCookies(session.webCookies).forEach((v: string, k: string) => {
-        if (!parsedCk.has(k)) {
-          parsedCk.set(k, v);
-        }
-      });
-      if (EasSession.isNotBlank(EasSession.cookieValue(parsedCk, 'JSESSIONID'))) {
-        session.gcourseCookies = parsedCk;
-        await EasSessionStore.getInstance().updateGcourseCookies(session);
-      }
-    } catch (_) {
-    }
-    if (generation !== this.webGeneration || attempt !== this.webAttempt || this.webFetchDone) {
-      return;
-    }
-
     let xh: string = (session.stuId || session.username || '').trim();
     if (xh.length < 4) {
       try {
@@ -562,10 +543,10 @@ export struct ImportTimetablePanel {
     const secondaryEndpoint: string = (term.isCurrent ? BenbuGraduateData.COURSE_TIMETABLE_HISTORY :
       BenbuGraduateData.COURSE_TIMETABLE_CURRENT) + '?xh=' + encodeURIComponent(xh) +
       '&xnxq=' + encodeURIComponent(term.getCode()) + (term.isCurrent ? '' : '&ys=1');
-    const gcourseHost: string = JSON.stringify(hostOf(EasCampusUrls.GRADUATE_COURSE_BASE));
+    const gcourseHost: string = JSON.stringify(EasCampusUrls.GRADUATE_COURSE_BASE);
     const script: string =
       '(function(){' +
-      '  if(location.hostname.toLowerCase() !== ' + gcourseHost + '){' +
+      '  if(location.origin !== ' + gcourseHost + '){' +
       '    return JSON.stringify({ status: 0, hostMismatch: true, body: "" });' +
       '  }' +
       '  function fetchSync(ep){' +
@@ -600,6 +581,14 @@ export struct ImportTimetablePanel {
       if (status === 200 && body.trim().length > 2) {
         try {
           const courses: EasCourseItem[] = BenbuGraduateData.parseTimetable(body);
+          const active = (): boolean => generation === this.webGeneration && attempt === this.webAttempt &&
+            !this.webFetchDone && this.session === session;
+          const verified = await BenbuGraduateBridge.accept(session, primaryEndpoint, active);
+          if (!active()) return;
+          if (!verified) {
+            this.webBridgeHint = '无法确认网页账号与当前教务账号一致，请重新登录后再试';
+            return;
+          }
           this.webFetchDone = true;
           this.closeBenbuWebBridge();
           const ctx: common.Context = this.getUIContext().getHostContext() as common.Context;

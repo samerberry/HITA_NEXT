@@ -165,7 +165,7 @@ export class EasSessionRenewal {
 
   private static matchesAccount(expected: EasSession, candidate: EasSession): boolean {
     if (expected.campus === EasCampus.SHENZHEN) return expected.stuId === candidate.stuId;
-    if (expected.campus === EasCampus.WEIHAI) {
+    if (expected.campus === EasCampus.WEIHAI || expected.getStudentType() === '2') {
       return expected.stuId.length === 0 || candidate.stuId === expected.stuId;
     }
     return expected.stuId.length === 0 || candidate.stuId.length === 0 || candidate.stuId === expected.stuId;
