@@ -445,7 +445,13 @@ struct Home {
     this.updateHomeKeyboardAvoidMode();
     const ctx: common.Context = this.getUIContext().getHostContext() as common.Context;
     await EasSessionStore.getInstance().init(ctx);
-    EasSessionStore.getInstance().bindCredentialRemoval((campus: EasCampus) => EasCredentialStore.clear(campus));
+    EasSessionStore.getInstance().bindCredentialRemoval(
+      (campus: EasCampus) => EasCredentialStore.clear(campus),
+      async (campus: EasCampus, studentId: string): Promise<(() => Promise<void>) | undefined> => {
+        const saved: EasCredentials | undefined = await EasCredentialStore.load(campus, studentId);
+        return saved !== undefined ? () => EasCredentialStore.save(campus, saved) : undefined;
+      }
+    );
     attachEasSilentRenewal(this.getUIContext());
     this.sessionWatchReady = true;
     EasSessionWatch.enterForeground();
@@ -2328,7 +2334,7 @@ struct Home {
     const generation: number = ++this.sheetRequestGeneration;
     this.sessionSheetLoading = true;
     try {
-      const storedCampus: EasCampus | undefined = await EasSessionStore.getInstance().loadLastCampus();
+      const storedCampus: EasCampus | undefined = await EasSessionStore.getInstance().loadSheetCampus();
       if (generation !== this.sheetRequestGeneration || !this.canOpenSheet()) {
         return;
       }
@@ -2365,7 +2371,7 @@ struct Home {
     }
     const generation: number = ++this.sheetRequestGeneration;
     this.sessionSheetCampus = code;
-    void EasSessionStore.getInstance().setLastCampus(Home.campusFromCode(code));
+    void EasSessionStore.getInstance().setSheetCampus(Home.campusFromCode(code));
     this.sessionSheetStudentType = '1';
     this.sessionStudentTypeManuallySelected = false;
     this.sessionSheetInfo = undefined;
@@ -4739,19 +4745,31 @@ struct Home {
       studentId: this.sessionSheetInfo?.stuId ?? '',
       sessionGeneration: this.sessionSheetInfo?.sessionGeneration ?? 0,
       credentialRevision: this.sessionSheetInfo?.credentialRevision ?? 0,
+      trustDevice: this.sessionSheetInfo?.trustDevice === true,
       onEditing: (editing: boolean) => {
         this.editingCredentials = editing;
         this.updateHomeKeyboardAvoidMode();
       },
-      onChange: async (studentId: string, generation: number, revision: number,
+      onSave: async (studentId: string, generation: number, revision: number, trustDevice: boolean,
         credentials?: EasCredentials): Promise<void> => {
         // ArkUI 会复用组件的回调。读取当前弹层状态，并与点击时的账号和版本比对。
         const current = this.sessionSheetInfo;
         if (!this.sessionSheetOpen || current?.campus !== EasCampus.SHENZHEN ||
           current.stuId !== studentId || current.sessionGeneration !== generation ||
           current.credentialRevision !== revision) throw new Error('当前账号已变化');
-        await EasSessionStore.getInstance().configureCredentials(current,
-          credentials ? () => EasCredentialStore.save(current.campus, credentials) : undefined);
+        if (credentials !== undefined) {
+          await EasSessionStore.getInstance().configureCredentials(current,
+            () => EasCredentialStore.save(current.campus, credentials), trustDevice);
+        } else {
+          await EasSessionStore.getInstance().updateCredentialTrustDevice(current, trustDevice);
+        }
+      },
+      onDelete: async (studentId: string, generation: number, revision: number): Promise<void> => {
+        const current = this.sessionSheetInfo;
+        if (!this.sessionSheetOpen || current?.campus !== EasCampus.SHENZHEN ||
+          current.stuId !== studentId || current.sessionGeneration !== generation ||
+          current.credentialRevision !== revision) throw new Error('当前账号已变化');
+        await EasSessionStore.getInstance().configureCredentials(current, undefined);
       }
     })
       .width('100%')

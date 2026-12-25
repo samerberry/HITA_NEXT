@@ -15,23 +15,50 @@ const FOREGROUND_PROBE_TIMEOUT_MS: number = 6000;
 export class EasSessionWatch {
   private static generation: number = 0;
   private static checking: boolean = false;
+  private static inForeground: boolean = false;
+  private static pendingRecheck: boolean = false;
+  private static currentActive: () => boolean = (): boolean => false;
 
-  /** 前台/应用打开：幂等触发一次检查，不中断已在进行的冷启动检查。 */
+  /** 前台/应用打开：同一次前台生命周期内幂等；新一轮前台事件在旧检查结束后补检一次。 */
   static enterForeground(): void {
+    const newCycle: boolean = !EasSessionWatch.inForeground;
+    EasSessionWatch.inForeground = true;
+    if (EasSessionWatch.checking) {
+      if (newCycle || !EasSessionWatch.currentActive()) {
+        EasSessionWatch.pendingRecheck = true;
+      }
+      return;
+    }
     void EasSessionWatch.checkForeground();
   }
 
-  /** 离开前台：递增代次，防止在途检查返回后继续发起续期。 */
+  /** 离开前台：递增代次并取消待补检，防止在途检查返回后继续发起续期。 */
   static leaveForeground(): void {
+    EasSessionWatch.inForeground = false;
+    EasSessionWatch.pendingRecheck = false;
     EasSessionWatch.generation++;
   }
 
   private static async checkForeground(): Promise<void> {
     if (EasSessionWatch.checking) return;
-    const active: () => boolean = EasAccess.capture(EasCampus.SHENZHEN);
-    if (!active()) return;
-    const generation: number = EasSessionWatch.generation;
     EasSessionWatch.checking = true;
+    try {
+      while (true) {
+        EasSessionWatch.pendingRecheck = false;
+        const active: () => boolean = EasAccess.capture(EasCampus.SHENZHEN);
+        EasSessionWatch.currentActive = active;
+        if (!active()) return;
+        const generation: number = EasSessionWatch.generation;
+        await EasSessionWatch.runCheck(generation, active);
+        if (!EasSessionWatch.pendingRecheck || !EasSessionWatch.inForeground) return;
+      }
+    } finally {
+      EasSessionWatch.checking = false;
+      EasSessionWatch.currentActive = (): boolean => false;
+    }
+  }
+
+  private static async runCheck(generation: number, active: () => boolean): Promise<void> {
     try {
       const store: EasSessionStore = EasSessionStore.getInstance();
       const session = await store.load(EasCampus.SHENZHEN);
@@ -63,8 +90,6 @@ export class EasSessionWatch {
       }
     } catch (_) {
       hilog.warn(DOMAIN, TAG, 'Foreground check failed');
-    } finally {
-      EasSessionWatch.checking = false;
     }
   }
 }

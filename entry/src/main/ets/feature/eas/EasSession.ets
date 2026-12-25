@@ -46,6 +46,8 @@ export class EasSession {
   loginExpired: boolean = false;
   /** 只记录本次登录绑定的凭据版本。手填学号、密码及动态密钥仅存系统资产库。 */
   credentialRevision: number = 0;
+  /** 是否允许在本次提交 TOTP 后自动选择信任本设备（仅深圳，默认关闭）。 */
+  trustDevice: boolean = false;
   /** 标记失效时命中的判定和请求路径，显示在教务认证弹层，便于从反馈截图定位；重新登录成功时清除。 */
   expiredReason: string = '';
 
@@ -112,6 +114,7 @@ export class EasSession {
     this.sessionGeneration = source.sessionGeneration;
     this.loginExpired = source.loginExpired;
     this.credentialRevision = source.credentialRevision;
+    this.trustDevice = source.trustDevice;
     this.expiredReason = source.expiredReason;
   }
 
@@ -188,6 +191,9 @@ export class EasSession {
     };
     if (this.campus === EasCampus.SHENZHEN && !this.demoMode && this.credentialRevision > 0) {
       o['credentialRevision'] = this.credentialRevision;
+      if (this.trustDevice) {
+        o['trustDevice'] = true;
+      }
     }
     if (this.campus === EasCampus.SHENZHEN && this.shenzhenScopes.length > 0) {
       o['shenzhenScopes'] = this.shenzhenScopes;
@@ -226,6 +232,7 @@ export class EasSession {
       const revision = Number(o['credentialRevision'] ?? 0);
       if (campusRaw === EasCampus.SHENZHEN && !s.demoMode && Number.isSafeInteger(revision) && revision > 0) {
         s.credentialRevision = revision;
+        s.trustDevice = o['trustDevice'] === true;
       }
       s.expiredReason = str('expiredReason');
       s.accessToken = str('accessToken');

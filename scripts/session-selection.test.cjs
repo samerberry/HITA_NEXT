@@ -134,3 +134,116 @@ test('home and timetable import share session selection; active timetable action
   assert.match(chooser, /this\.importIcs\(ret\.index === 1 \? current\.id : undefined\)/);
   assert.match(read('pages/TimetableDetailPage.ets'), /this\.confirmDeleteCourse\(row\)/);
 });
+
+function writableSetup() {
+  const data = new Map();
+  const appState = new Map();
+  const cache = new Map();
+  global.AppStorage = {
+    get: key => appState.get(key),
+    setOrCreate: (key, value) => appState.set(key, value)
+  };
+  const preferences = {
+    getPreferences: async () => ({
+      get: async (key, fallback) => data.has(key) ? data.get(key) : fallback,
+      put: async (key, value) => { data.set(key, value); },
+      delete: async key => { data.delete(key); },
+      flush: async () => {}
+    })
+  };
+  function load(file) {
+    file = path.resolve(root, file);
+    if (cache.has(file)) return cache.get(file).exports;
+    const mod = { exports: {} };
+    cache.set(file, mod);
+    const output = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
+    }).outputText;
+    const requireLocal = name => {
+      if (name === '@kit.ArkData') return { preferences };
+      assert.ok(name.startsWith('.'), name);
+      return load(path.resolve(path.dirname(file), name + '.ets'));
+    };
+    new Function('require', 'module', 'exports', output)(requireLocal, mod, mod.exports);
+    return mod.exports;
+  }
+  const { EasSessionStore } = load('feature/eas/EasSessionStore.ets');
+  const { EasSession, EasCampus } = load('feature/eas/EasSession.ets');
+  return { data, store: new EasSessionStore(), EasSession, EasCampus };
+}
+
+test('sheet campus selection never overrides last logged-in campus or timetable import session', async () => {
+  const { data, store, EasSession, EasCampus } = writableSetup();
+  await store.init({});
+  const sz = new EasSession();
+  sz.campus = EasCampus.SHENZHEN;
+  sz.stuId = 'sz-student';
+  sz.webBaseUrl = 'https://jw.hitsz.edu.cn';
+  sz.webCookies.set('JSESSIONID', 'sz-cookie');
+  assert.equal(await store.save(sz), true);
+
+  await store.setSheetCampus(EasCampus.WEIHAI);
+  assert.equal(data.get('eas_last_campus'), EasCampus.SHENZHEN);
+  assert.equal(data.get('eas_sheet_campus'), EasCampus.WEIHAI);
+  assert.equal(await store.loadLastCampus(), EasCampus.SHENZHEN);
+  assert.equal(await store.loadSheetCampus(), EasCampus.WEIHAI);
+  assert.equal((await store.loadPreferred())?.campus, EasCampus.SHENZHEN);
+  // Mirrors ImportTimetablePanel.load()
+  const importCampus = await store.loadLastCampus();
+  assert.equal(importCampus, EasCampus.SHENZHEN);
+  const importSession = await store.load(importCampus);
+  assert.equal(importSession?.isLogin(), true);
+  assert.equal(importSession?.campus, EasCampus.SHENZHEN);
+});
+
+test('multi-campus coexistence keeps last login campus, sheet campus, renewal and logout semantics independent', async () => {
+  const { data, store, EasSession, EasCampus } = writableSetup();
+  await store.init({});
+  // Legacy store with only eas_last_campus falls back cleanly in loadSheetCampus().
+  data.set('eas_last_campus', EasCampus.BENBU);
+  assert.equal(await store.loadSheetCampus(), EasCampus.BENBU);
+
+  const make = (campus, cookie, stuId = '') => {
+    const s = new EasSession();
+    s.campus = campus;
+    s.stuId = stuId;
+    if (campus === EasCampus.SHENZHEN) s.webBaseUrl = 'https://jw.hitsz.edu.cn';
+    s.webCookies.set('JSESSIONID', cookie);
+    return s;
+  };
+  const benbu = make(EasCampus.BENBU, 'bb-1');
+  const sz = make(EasCampus.SHENZHEN, 'sz-1', 'sz-student');
+  assert.equal(await store.save(benbu), true);
+  assert.equal(await store.save(sz), true);
+  assert.equal(await store.loadLastCampus(), EasCampus.SHENZHEN);
+  assert.equal(await store.loadSheetCampus(), EasCampus.SHENZHEN);
+
+  // Switch sheet to Weihai without logging in; silent renewal of Shenzhen touches neither key.
+  await store.setSheetCampus(EasCampus.WEIHAI);
+  const renewed = make(EasCampus.SHENZHEN, 'sz-2', 'sz-student');
+  assert.equal(await store.save(renewed, sz), true);
+  assert.equal(await store.loadLastCampus(), EasCampus.SHENZHEN);
+  assert.equal(await store.loadSheetCampus(), EasCampus.WEIHAI);
+
+  // Logging out a non-last campus leaves last campus and sheet campus intact.
+  await store.clear(EasCampus.BENBU);
+  assert.equal(await store.loadLastCampus(), EasCampus.SHENZHEN);
+  assert.equal(await store.loadSheetCampus(), EasCampus.WEIHAI);
+
+  // Logging out the last campus deletes eas_last_campus (origin/main behavior) while retaining sheet campus.
+  const weihai = make(EasCampus.WEIHAI, 'wh-1');
+  assert.equal(await store.save(weihai), true);
+  assert.equal(await store.loadLastCampus(), EasCampus.WEIHAI);
+  await store.clear(EasCampus.WEIHAI);
+  assert.equal(data.has('eas_last_campus'), false);
+  assert.equal(await store.loadLastCampus(), undefined);
+  assert.equal(await store.loadSheetCampus(), EasCampus.WEIHAI);
+  assert.equal((await store.loadPreferred())?.campus, EasCampus.SHENZHEN);
+
+  // Logging out the last remaining campus clears last campus and preserves it for quick re-login.
+  await store.save(renewed);
+  await store.clear(EasCampus.SHENZHEN);
+  assert.equal(data.has('eas_last_campus'), false);
+  assert.equal(await store.loadSheetCampus(), EasCampus.SHENZHEN);
+  assert.equal(await store.loadPreferred(), undefined);
+});
