@@ -723,3 +723,62 @@ test('Shenzhen transport and malformed business responses preserve the saved ses
   }
   assert.equal(runs, 0);
 });
+
+test('tryRenewShenzhenHttp calls onInteraction when CAS returns a login form', async () => {
+  const h = setup();
+  const base = h.EasCampusUrls.SHENZHEN_DIRECT_BASE;
+  const cas = 'https://ids.hit.edu.cn/authserver/login?service=' + encodeURIComponent(base + '/casLogin');
+  const saved = szAccount(h, true);
+  saved.stuId = 'student-fixture';
+  h.EasApiClient.requestFirstHop = async target => {
+    if (target === base + '/cas') return { ...response('', 302), location: cas };
+    return response('<form id="pwdFromId"><input type="password" name="passwordText"></form>', 200);
+  };
+  const { tryRenewShenzhenHttp } = h.load('feature/eas/webLogin/ShenzhenHttpRenewal.ets');
+  let interacted = 0;
+  assert.equal(await tryRenewShenzhenHttp(saved, base, () => { interacted++; }), undefined);
+  assert.equal(interacted, 1);
+});
+
+test('session invalid skips route probe while stored session expired probes routes', async () => {
+  const h = setup();
+  const saved = szAccount(h, true);
+  await h.store.save(saved);
+  await h.store.markExpired(saved);
+  let probes = 0;
+  h.EasApiClient.requestFirstHop = async () => response('', 503);
+  h.EasApiClient.doHttp = async (_url, _method, headers) => {
+    if (!headers.has('Cookie')) {
+      probes++;
+      return response('<title>教务</title>');
+    }
+    return response('ok');
+  };
+  const renewal = renewalWith(h, async () => undefined);
+  await renewal.renew(saved, 'session invalid');
+  assert.equal(probes, 0);
+  await h.tick(60001);
+  await renewal.renew(saved, 'stored session expired');
+  assert.equal(probes, 1);
+});
+
+test('EasSilentLogin polls faster when a CAS handler is provided', async () => {
+  const h = setup();
+  const cas = { advance: async () => true, submitted: () => false };
+  const mounted = {};
+  const pending = new h.EasSilentLogin(h.EasCampus.SHENZHEN, '1', h.EasCampusUrls.SHENZHEN_DIRECT_BASE, cas)
+    .run((_url, _ctrl, login) => {
+      mounted.login = login;
+      return () => {};
+    });
+  mounted.login.attached();
+  h.state.currentUrl = 'https://trust.hitsz.edu.cn/portal/';
+  mounted.login.pageBegin(h.state.currentUrl);
+  mounted.login.pageEnd(h.state.currentUrl);
+  await flush();
+  const initialCount = h.state.scripts.length;
+  await h.tick(350);
+  assert.ok(h.state.scripts.length > initialCount, 'expected 300ms poll to fire before 1500ms');
+  mounted.login.cancel();
+  assert.equal(await pending, undefined);
+});

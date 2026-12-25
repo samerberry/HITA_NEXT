@@ -275,8 +275,8 @@ test('the window fills the status bar instead of leaving a white top inset', () 
   const systemInsets = fs.readFileSync(path.join(etsRoot, 'common/theme/StatusBarInset.ets'), 'utf8');
   assert.match(systemInsets, /NAV_BAR_INSET_FALLBACK: number = 28;/);
   assert.match(ability, /AppStorage\.setOrCreate\(NAV_BAR_INSET_KEY, Math\.max\(NAV_BAR_INSET_FALLBACK, bottomVp\)\)/);
-  // The school Web uses system keyboard avoidance.
-  assert.match(home, /setKeyboardAvoidMode\(\s*this\.sessionSheetOpen && this\.sessionWebVisible \? KeyboardAvoidMode\.OFFSET : KeyboardAvoidMode\.NONE\)/);
+  // The school Web and Shenzhen credential editor use system keyboard avoidance.
+  assert.match(home, /setKeyboardAvoidMode\(\s*this\.sessionSheetOpen && \(this\.sessionWebVisible \|\| this\.editingCredentials\) \? KeyboardAvoidMode\.OFFSET : KeyboardAvoidMode\.NONE\)/);
   assert.match(home, /setKeyboardAvoidMode\(KeyboardAvoidMode\.OFFSET\)/);
   assert.match(home, /SafeAreaType\.KEYBOARD/);
   assert.match(home, /padding\(\{ top: this\.statusBarInset \}\)/);
