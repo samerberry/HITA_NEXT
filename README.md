@@ -4,7 +4,7 @@
 
 # HITA NEXT
 
-当前版本：**1.1.2**。
+当前版本：**1.1.3**。
 
 HITA NEXT 是基于开源项目 [HITA Android](https://github.com/HIT-A/HITA_Android) 开发的 HarmonyOS NEXT 客户端，采用 ArkTS 与 ArkUI 原生实现，为哈尔滨工业大学一校三区学生提供课表查看、教务登录和本地学习信息管理功能。
 
@@ -170,6 +170,7 @@ node scripts/static-checks.cjs
 
 使用和验证说明：
 
+- [1.1.3 版本说明](docs/release-1.1.3.md)
 - [1.1.2 版本说明](docs/release-1.1.2.md)
 - [0.4.0 版本说明](docs/release-0.4.0.md)
 - [0.3.0 版本说明](docs/release-0.3.0.md)
