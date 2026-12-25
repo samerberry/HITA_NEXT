@@ -1,3 +1,4 @@
+import { EasAccess } from '../feature/eas/auth/EasAccess';
 import { BackupService } from '../feature/backup/BackupService';
 import { ScheduleSyncService } from '../feature/timetable/data/ScheduleSyncService';
 import { CloudLiveReminders } from '../feature/timetable/data/CloudLiveReminders';
@@ -72,6 +73,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    EasAccess.visible(false);
     TimetableExecutionContext.detach(this.context);
     ScheduleSyncService.detach();
     hilog.info(DOMAIN, TAG, 'Ability onDestroy');
@@ -168,6 +170,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   async onForeground(): Promise<void> {
+    EasAccess.visible(true);
     const pending = AppStorage.get<string>('hita_campus_operation_waiting');
     if (pending !== undefined && pending.length > 0) {
       this.campusOperation = pending;
@@ -189,6 +192,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
+    EasAccess.visible(false);
     AppStorage.setOrCreate('hita_app_foreground', false);
     hilog.info(DOMAIN, TAG, 'Ability onBackground');
     void NextClassWidgetService.refreshAll();

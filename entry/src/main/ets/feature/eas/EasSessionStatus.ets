@@ -61,7 +61,7 @@ export function isShenzhenGatewayLoginRedirect(response: EasSessionResponse): bo
 export function isShenzhenTeachingLoginRedirect(response: EasSessionResponse, base: string): boolean {
   if (response.statusCode < 300 || response.statusCode >= 400) return false;
   const location: string = response.location?.trim() ?? '';
-  if (/^https:\/\/(?:ids\.hit\.edu\.cn|ids-hit-edu-cn-s\.hitsz\.edu\.cn)\/authserver\/login(?:[/?#]|$)/i.test(location)) {
+  if (/^https:\/\/(?:ids\.hit\.edu\.cn|ids-hit-edu-cn-s\.hitsz\.edu\.cn)\/authserver\/(?:login|reAuthCheck)(?:[/?#]|$)/i.test(location)) {
     return true;
   }
   const httpBase: string = base.replace(/^https:/, 'http:');

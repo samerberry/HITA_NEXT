@@ -1,9 +1,10 @@
 import { url } from '@kit.ArkTS';
 import { EasApiClient, EasApiResponse, EasHttpMethod } from '../EasApiClient';
 import { EasCampus, EasSession } from '../EasSession';
+import { expiredEvidence } from '../EasSessionStatus';
 import { EasCampusUrls, EasUserAgent, secureShenzhenDirectUrl, shenzhenTeachingBase } from './EasWebLoginConfig';
 import { EasWebLoginController } from './EasWebLoginController';
-import { isMfaPage, isShenzhenTeachingPage, parseCookiesHeader } from './EasWebLoginProbe';
+import { isCredentialPromptPage, isMfaPage, isShenzhenTeachingPage, parseCookiesHeader } from './EasWebLoginProbe';
 import { verifyShenzhenWebSession } from './ShenzhenWebSession';
 
 const HTTP_RENEWAL_TIMEOUT_MS: number = 7000;
@@ -91,6 +92,10 @@ export async function tryRenewShenzhenHttp(previous: EasSession, base: string = 
         continue;
       }
       if (response.statusCode !== 200 || target.origin !== base || !isShenzhenTeachingPage(target.toString())) {
+        if (response.statusCode === 200 && target.origin !== base &&
+          (isCredentialPromptPage(target.toString()) || expiredEvidence(response).startsWith('login-form'))) {
+          onInteraction();
+        }
         return undefined;
       }
       const userUrl: url.URL = url.URL.parseURL(base + '/user/me');

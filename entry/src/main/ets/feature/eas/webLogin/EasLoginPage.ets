@@ -13,7 +13,8 @@ import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { common } from '@kit.AbilityKit';
 import { loginAssetResponse } from './LoginAssets';
-import { EasSession } from '../EasSession';
+import { EasCampus, EasSession } from '../EasSession';
+import { EasAccess } from '../auth/EasAccess';
 import { EasSessionStore } from '../EasSessionStore';
 import { EasWebLoginController } from './EasWebLoginController';
 import { easWebLoginConfigFor, EasCampusConfig, isDirectEasBase, secureShenzhenDirectUrl } from './EasWebLoginConfig';
@@ -71,6 +72,7 @@ export struct EasLoginPage {
     this.weihaiPortalRetried = false;
     this.campusDisplayName = cfg.displayName;
     if (this.campusCode === 'WEIHAI' || this.campusCode === 'SHENZHEN') {
+      if (campus === EasCampus.SHENZHEN) EasAccess.invalidate(campus);
       const generation: number = this.callbackGeneration;
       resolveEasLoginRoute(campus, this.studentType).then((selected: EasCampusConfig) => {
         if (!this.pageActive || generation !== this.callbackGeneration) return;
@@ -104,7 +106,8 @@ export struct EasLoginPage {
         if (!this.pageActive || generation !== this.callbackGeneration) {
           return Promise.resolve(false);
         }
-        return EasSessionStore.getInstance().save(session);
+        const live = (): boolean => this.pageActive && generation === this.callbackGeneration;
+        return EasSessionStore.getInstance().save(session, undefined, session.campus === EasCampus.SHENZHEN ? live : undefined);
       }).then((saved: boolean) => {
         if (this.pageActive && generation === this.callbackGeneration && saved) {
           this.onLoggedIn(session);
@@ -478,7 +481,7 @@ export struct EasLoginPage {
             .fileAccess(true)
             .imageAccess(true)
             .onlineImageAccess(true)
-            .mixedMode(MixedMode.All)
+            .mixedMode(this.campusCode === 'SHENZHEN' ? MixedMode.None : MixedMode.All)
             // 安卓版启用了多窗口；CAS/WebVPN 部分页面会通过新窗口继续认证。
             .multiWindowAccess(true)
             .allowWindowOpenMethod(true)

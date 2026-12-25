@@ -5,6 +5,7 @@
  */
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
+import { EasAccess } from './auth/EasAccess';
 import { sameShenzhenSession } from './ShenzhenCookies';
 import { EasCampus, EasSession, ShenzhenCookieScope } from './EasSession';
 
@@ -17,6 +18,42 @@ export class EasSessionStore {
   private static instance: EasSessionStore | undefined = undefined;
   private store: preferences.Preferences | undefined = undefined;
   private mutation: Promise<void> = Promise.resolve();
+
+  private removeCredentials: ((campus: EasCampus) => Promise<void>) | undefined = undefined;
+
+  bindCredentialRemoval(remove: (campus: EasCampus) => Promise<void>): void {
+    this.removeCredentials = remove;
+  }
+
+  /** 本地设置与登录、退出及续期串行。更新凭据不更改过期状态或最近校区。 */
+  async configureCredentials(expected: EasSession, save?: () => Promise<void>): Promise<void> {
+    if (expected.campus !== EasCampus.SHENZHEN || !expected.stuId.trim()) throw new Error('请先登录深圳教务');
+    EasAccess.invalidate(expected.campus);
+    await this.enqueue(async () => {
+      const current = await this.load(expected.campus);
+      if (!this.store || !current || current.demoMode || !current.isLogin() ||
+        current.sessionGeneration !== expected.sessionGeneration || current.stuId !== expected.stuId ||
+        current.getStudentType() !== expected.getStudentType() ||
+        current.credentialRevision !== expected.credentialRevision || !this.removeCredentials) {
+        throw new Error('教务账号已变化，请重新打开');
+      }
+      if (save) {
+        await save();
+        current.credentialRevision = Math.max(Date.now(), current.credentialRevision + 1);
+      } else {
+        await this.removeCredentials(expected.campus);
+        current.credentialRevision = 0;
+      }
+      try {
+        await this.store.put(this.keyOf(current.campus), current.encode());
+        await this.store.flush();
+      } catch (_) {
+        if (save) await this.removeCredentials(expected.campus);
+        throw new Error('本机设置未能保存');
+      }
+      this.notifyChanged();
+    });
+  }
 
   private cookieOrder: Map<string, number> = new Map<string, number>();
   private cookieGeneration: number = -1;
@@ -127,18 +164,32 @@ export class EasSessionStore {
    * 静默续期传入 replacing：只有存储中仍是发起续期的那一代会话时才写入，
    * 且不改变当前校区选择。返回是否已写入。
    */
-  async save(session: EasSession, replacing?: EasSession): Promise<boolean> {
+  async save(session: EasSession, replacing?: EasSession, currentLogin?: () => boolean): Promise<boolean> {
+    // 手动登录页已在打开时停用旧会话；传入 currentLogin 时保留该页刚通过验证的登录态。
+    if (!replacing && !currentLogin) EasAccess.invalidate(session.campus);
     let saved: boolean = false;
     await this.enqueue(async () => {
       if (this.store === undefined) return;
       try {
         const previous = await this.load(session.campus);
+        if (currentLogin && !currentLogin()) return;
         // A local test account must never overwrite a real campus session.
         if (session.demoMode && previous !== undefined && !previous.demoMode) return;
         if (replacing !== undefined && (previous === undefined ||
           (session.campus === EasCampus.SHENZHEN && !sameShenzhenSession(previous, replacing)) ||
           previous.sessionGeneration !== replacing.sessionGeneration ||
+          previous.stuId !== replacing.stuId || previous.credentialRevision !== replacing.credentialRevision ||
           previous.getStudentType() !== replacing.getStudentType())) return;
+        // 仅可确认是同一账号的手动登录可以继承绑定。仅有 Cookie 时无法证明没有换人。
+        const keepBinding = previous !== undefined && (replacing !== undefined ||
+          (!session.demoMode && !!session.stuId && previous.stuId === session.stuId &&
+            previous.getStudentType() === session.getStudentType()));
+        session.credentialRevision = keepBinding ? previous?.credentialRevision ?? 0 : 0;
+        if (!keepBinding && previous?.credentialRevision) {
+          if (!this.removeCredentials || (currentLogin && !currentLogin())) return;
+          await this.removeCredentials(session.campus);
+          if (currentLogin && !currentLogin()) return;
+        }
         session.sessionGeneration = Math.max(Date.now(), (previous?.sessionGeneration ?? 0) + 1);
         if (session.campus === EasCampus.SHENZHEN) {
           session.sessionGeneration = Math.max(this.lastShenzhenGeneration + 1, session.sessionGeneration);
@@ -181,6 +232,16 @@ export class EasSessionStore {
     });
   }
 
+  /** 记录最近选择的校区；退出登录后仍保留，方便直接重新登录。 */
+  async setLastCampus(campus: EasCampus): Promise<void> {
+    if (this.store === undefined) return;
+    try {
+      await this.store.put(LAST_CAMPUS_KEY, campus.toString());
+      await this.store.flush();
+    } catch (e) {
+    }
+  }
+
   /** 最近一次完成登录的校区，用于多校区并存时选择正确的数据会话。 */
   async loadLastCampus(): Promise<EasCampus | undefined> {
     if (this.store === undefined) {
@@ -205,12 +266,16 @@ export class EasSessionStore {
 
   /** 清除某校区会话（退出登录）。 */
   async clear(campus: EasCampus): Promise<void> {
+    EasAccess.invalidate(campus);
     return this.enqueue(async () => {
+      if (campus === EasCampus.SHENZHEN && (await this.load(campus))?.credentialRevision) {
+        if (!this.removeCredentials) throw new Error('本机凭据暂时不可用');
+        await this.removeCredentials(campus);
+      }
       if (this.store === undefined) return;
       try {
         await this.store.delete(this.keyOf(campus));
-        const last = await this.loadLastCampus();
-        if (last === campus) await this.store.delete(LAST_CAMPUS_KEY);
+        // 退出登录时保留最近校区，重新登录弹层默认回到刚才的校区。
         await this.store.flush();
         this.notifyChanged();
       } catch (_) {}
