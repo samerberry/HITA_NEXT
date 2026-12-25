@@ -310,3 +310,144 @@ test('category expansion remains stable when a saved goal updates totals', () =>
   assert.deepEqual(page.expanded, [T.COM_A]);
   assert.equal(page.local.categories[0].goal, 8);
 });
+
+const { WeihaiPlanService } = load('feature/credit/WeihaiStudyPlan.ets');
+const { ScoreService } = load('feature/eas/ScoreService.ets');
+const { ScoreTestType } = load('feature/eas/data/ScoreData.ets');
+function whSession() {
+  const s = new EasSession();
+  s.campus = C.WEIHAI;
+  s.webCookies.set('JSESSIONID','fixture');
+  return s;
+}
+function whForm(year) {
+  return '<form name="queryform"><select name="pageNj"><option value="2025">2025级</option></select>'+
+    '<input type="hidden" name="pageYxdm" value="11"><select name="pageZydm"><option value="4">[4] 计算机</option></select>'+
+    '<select name="pageKkxn">'+[1,2].map(n=>'<option value="'+n+'" '+(year===n?'selected':'')+'>'+n+'</option>').join('')+
+    '</select></form>';
+}
+const whTable = rows => '<table>'+rows.map(row=>'<tr>'+row.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</table>';
+function whApi(broken='') {
+  return {request:async (s,config,path,opt)=>{
+    const fields=new URLSearchParams(opt.body);
+    if(path.endsWith('queryZxkc')) {
+      if(!opt.body) return response(whForm(1));
+      assert.equal(fields.get('pageZydm'),'4');
+      const year=Number(fields.get('pageKkxn'));
+      return response(whForm(broken==='year'?1:year)+whTable([
+        ['课程代码','课程名称','开课学年','开课学期','学分','课程类别'],
+        ['A'+year,'算法'+year,year,'秋季','3','专业']
+      ]));
+    }
+    if(path.endsWith('queryZxfx')) return response('毕业要求总学分：150'+whTable([['课程类别','学分'],['专业','42']]));
+    if(path.endsWith('queryZxbz')) return response(whTable([['年级','院系','专业','状态','备注'],['2025','11','计算机','已发布','见附件']]));
+    if(path.endsWith('queryListXfj')) return response(whTable([['课程名称','学分绩','学分'],['英语','3.7','2']]));
+    assert.equal(path,'/cjcx/queryQmcj');
+    if(!opt.body) return response(whTable([['课程代码','课程名称','最终成绩','学分','学年学期']]));
+    assert.equal(fields.get('pageXnxq'),'');
+    const n=Number(fields.get('pageNo') || 1);
+    if(n===2) assert.equal(fields.get('hiddenKey'),'keep');
+    const pager='<form name="page"><input name="hiddenKey" value="keep"><input name="pageCount" value="2">'+
+      '<input name="pageNo" value="'+(broken==='page'?1:n)+'"></form>';
+    return response(pager+whTable([['课程代码','课程名称','最终成绩','学分','学年学期'],
+      ...(n===1?[['A1','算法1','通过',3,'秋'],['A2','算法2','不及格',3,'秋']]:
+        [['A1','算法1','88',3,'春'],['X','英语','60',1.5,'春']])]));
+  }};
+}
+function whService(broken) {
+  const api=whApi(broken);
+  const score=new ScoreService();
+  score.api=api;
+  return new WeihaiPlanService(api,score);
+}
+
+test('Weihai reads each plan year, requirements and notes, reconciles all final pages once per passed code',async()=>{
+  const plan=await whService().query(whSession(),()=>true);
+  assert.equal(plan.target,150);
+  assert.equal(plan.earned,4.5);
+  assert.equal(plan.matched,3);
+  assert.deepEqual(plan.years.map(y=>y.passed),[1,0]);
+  assert.equal(plan.outside[0].courseName,'英语');
+  assert.match(plan.requirements[0],/42/);
+  assert.match(plan.notes[0],/已发布/);
+  assert.match(plan.profile,/计算机/);
+});
+
+test('wrong year, cancelled requests and incomplete transcripts cannot produce false completion',async()=>{
+  await assert.rejects(whService('year').query(whSession(),()=>true),/其他学期或学年/);
+  await assert.rejects(whService().query(whSession(),()=>false));
+  const plan=await whService('page').query(whSession(),()=>true);
+  assert.equal(plan.scoresReady,false);
+  assert.equal(plan.years.length,2);
+  assert.match(plan.notices.join(''),/暂不计算/);
+});
+
+test('Weihai credit-grade table stays separate from final marks',async()=>{
+  const score=new ScoreService();
+  score.api=whApi();
+  const rows=await score.weihaiTranscript(whSession(),new EasTermItem(),ScoreTestType.CREDIT);
+  assert.equal(rows[0].displayScore(),'3.7');
+});
+
+test('Weihai program totals use the actual total column, never the sum of overlapping elective groups',async()=>{
+  const { WeihaiStudyPlan }=load('feature/credit/WeihaiStudyPlan.ets');
+  const plan=new WeihaiStudyPlan();
+  plan.readDetails(whTable([['模块名称','要求学分'],['任选','20'],['方向','10']]),false);
+  assert.equal(plan.target,0);
+  plan.readDetails(whTable([['专业方向名称','毕业总学分'],['软件工程','152.5']]),false);
+  assert.equal(plan.target,152.5);
+  plan.readDetails(whTable([['专业方向名称','毕业总学分'],['另一方向','155']]),false);
+  assert.equal(plan.target,0);
+});
+
+test('manual graduation goals are separate for each session and major and can be removed',async()=>{
+  const goals=new CreditGoalStore();
+  const values=new Map();
+  goals.store={put:(k,v)=>values.set(k,v),get:(k,f)=>values.get(k)??f,delete:k=>values.delete(k),flush:()=>{}};
+  await goals.savePlanTarget('1:CS',150);
+  assert.equal(await goals.planTarget('1:CS'),150);
+  assert.equal(await goals.planTarget('2:CS'),0);
+  assert.equal(await goals.planTarget('1:SE'),0);
+  await goals.savePlanTarget('1:CS',0);
+  assert.equal(await goals.planTarget('1:CS'),0);
+});
+
+test('Weihai midterms use the populated GET and match single calendar years without leaking across terms',async()=>{
+  const service=new ScoreService();
+  const calls=[];
+  service.api={request:async (s,c,path,opt)=>{
+    calls.push([path,opt.method]);
+    const header=['课程代码','学年学期','课程名称','学分','成绩','成绩备注'];
+    return response('<form name="queryform"><select name="pageXnxq"><option value="">全部</option></select></form>'+
+      whTable(opt.body?[header]:[header,['A','2026秋季','本学期',4,'90',''],['B','2025秋季','上学年',3,'80',''],
+        ['C','2026春季','春学期',1,'70','']]));
+  }};
+  const selected=Object.assign(new EasTermItem(),{yearCode:'2026-2027',termCode:'1'});
+  const result=await service.query(whSession(),selected,ScoreTestType.MIDTERM);
+  assert.deepEqual(result.items.map(x=>x.courseCode),['A']);
+  assert.deepEqual(calls,[['/cjcx/queryQzcj','GET']]);
+  selected.yearCode='2025-2026';selected.termCode='2';
+  assert.deepEqual((await service.query(whSession(),selected,ScoreTestType.MIDTERM)).items.map(x=>x.courseCode),['C']);
+});
+
+test('Weihai dynamic major and blank pageNo use the selected pager, with no pageNo on the first query',async()=>{
+  const api=whApi();
+  const original=api.request;
+  const calls=[];
+  api.request=async(s,c,path,opt)=>{
+    if(!path.endsWith('queryZxkc')) return original(s,c,path,opt);
+    const fields=new URLSearchParams(opt.body);
+    const year=Number(fields.get('pageKkxn')||1);
+    const n=Number(fields.get('pageNo')||1);
+    if(opt.body) calls.push([year,fields.get('pageZydm'),fields.get('pageNo')]);
+    const form=whForm(year).replace('<option value="4">[4] 计算机</option>','')+'<script>var zydm = "000123";</script>';
+    const pager='<form name="page"><input name="pageCount" value="2"><input name="pageNo" value=""></form>'+
+      '<ul class="list-page" ><li><span class="cur">'+n+'</span></li></ul>';
+    return response(form+whTable([['课程代码','课程名称','开课学年','学分'],['A'+year+n,'课程',year,2]])+pager);
+  };
+  const scores=new ScoreService();
+  scores.api=api;
+  const plan=await new WeihaiPlanService(api,scores).query(whSession(),()=>true);
+  assert.deepEqual(calls,[[1,'000123',null],[1,'000123','2'],[2,'000123',null],[2,'000123','2']]);
+  assert.deepEqual(plan.years.map(y=>y.courses.length),[2,2]);
+});

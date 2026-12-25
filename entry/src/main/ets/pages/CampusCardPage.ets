@@ -1,3 +1,4 @@
+import { WEIHAI_CARD_LOGIN, isWeihaiCardPage, weihaiBalanceScript, weihaiBalanceResult } from '../feature/portal/WeihaiCard';
 import { DEBUG } from 'BuildProfile';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { common } from '@kit.AbilityKit';
@@ -204,6 +205,15 @@ struct CampusCardPage {
         this.balanceBusy = true;
         this.phase = 'ready';
       }
+    }
+    if (this.campus === EasCampus.WEIHAI) {
+      const cached = this.ledger?.state;
+      if (cached) {
+        this.card = cached.card;
+        this.localBalance = shanghaiTime(cached.balanceAt).slice(0, 16);
+      }
+      this.openWeihaiCard(!this.studentId);
+      return;
     }
     if (this.campus === EasCampus.BENBU) {
       this.controller = new webview.WebviewController();
@@ -778,6 +788,139 @@ struct CampusCardPage {
     }
   }
 
+  private openWeihaiCard(isolated: boolean): void {
+    this.stopCardRead();
+    this.benbuAuthPage = false;
+    this.privateLogin = isolated;
+    this.errorText = '';
+    this.controller = new webview.WebviewController();
+    this.loginAttempt = ++this.generation;
+    this.phase = 'login';
+    this.waitWeihaiCard();
+  }
+
+  private waitWeihaiCard(): void {
+    this.stopCardRead();
+    this.loginPending = true;
+    this.balanceBusy = true;
+    const revision = this.pageRevision;
+    this.deadline = setTimeout(() => {
+      if (revision === this.pageRevision) this.failWeihaiCard('威海缴费平台响应超时，请重试');
+    }, 20000);
+  }
+
+  private failWeihaiCard(message: string): void {
+    this.stopCardRead();
+    this.balanceBusy = false;
+    this.loginPending = false;
+    this.errorText = message;
+    this.phase = this.card ? 'ready' : 'failed';
+  }
+
+  private refreshWeihaiCard(): void {
+    if (this.balanceBusy) return;
+    if (this.errorText) {
+      this.openWeihaiCard(this.privateLogin);
+      return;
+    }
+    this.phase = 'login';
+    this.waitWeihaiCard();
+    void this.readWeihaiCard(this.pageRevision);
+  }
+
+  private async readWeihaiCard(revision: number): Promise<void> {
+    if (revision !== this.pageRevision || this.phase !== 'login' || this.campus !== EasCampus.WEIHAI) return;
+    let result: string = 'failed';
+    try {
+      result = weihaiBalanceResult(await this.controller.runJavaScript(
+        weihaiBalanceScript(revision, this.studentId)));
+    } catch (_) {}
+    if (revision !== this.pageRevision || this.phase !== 'login') return;
+    if (result === 'guest') {
+      // A single-page login can complete without another navigation event.
+      if (this.deadline !== -1) clearTimeout(this.deadline);
+      this.deadline = -1;
+      this.loginPending = false;
+      this.balanceBusy = false;
+      this.readTimer = setTimeout(() => { void this.readWeihaiCard(revision); }, 1200);
+      return;
+    }
+    if (result === 'pending' && !this.loginPending) {
+      this.waitWeihaiCard();
+      void this.readWeihaiCard(this.pageRevision);
+      return;
+    }
+    if (result === 'pending') {
+      this.readTimer = setTimeout(() => { void this.readWeihaiCard(revision); }, 500);
+      return;
+    }
+    if (result === 'mismatch' || result === 'auth' || result === 'failed') {
+      this.failWeihaiCard(result === 'mismatch' ? '缴费平台账号与威海教务学号不一致，请重新登录' :
+        result === 'auth' ? '威海缴费平台登录已失效，请重新登录' : '未获取到有效余额，请重试');
+      return;
+    }
+    this.stopCardRead();
+    this.loginPending = false;
+    this.balanceBusy = false;
+    this.errorText = '';
+    this.card = { amount: result, status: '威海校区', processedAt: '' };
+    const now = Date.now();
+    this.localBalance = shanghaiTime(now).slice(0, 16);
+    this.phase = 'ready';
+    if (this.ledger && this.ledgerStore) {
+      this.ledger.begin(this.card, now);
+      const state = this.ledger.state;
+      if (state) {
+        try {
+          await this.ledgerStore.saveMonth(state, []);
+        } catch (_) {
+          // The verified live balance remains usable without the local cache.
+        }
+      }
+    }
+  }
+
+  @Builder
+  weihaiPortal(attempt: number) {
+    Web({ src: WEIHAI_CARD_LOGIN, controller: this.controller, incognitoMode: this.privateLogin })
+      .width('100%').layoutWeight(1).javaScriptAccess(true).domStorageAccess(true)
+      .mixedMode(MixedMode.None)
+      .visibility(this.phase === 'ready' ? Visibility.None : Visibility.Visible)
+      .onControllerAttached(() => {
+        if (attempt === this.generation) this.controller.setCustomUserAgent(EasUserAgent.ANDROID_MOBILE_REF);
+      })
+      .onInterceptRequest((event) => {
+        if (attempt !== this.generation || !event || event.request.isMainFrame() ||
+          event.request.getRequestMethod() !== 'GET' || !this.benbuAuthPage) return null;
+        const revision = this.pageRevision;
+        return loginAssetResponse(event.request.getRequestUrl(), () => {
+          if (revision === this.pageRevision) this.failWeihaiCard('校方认证脚本加载失败，请重试');
+        });
+      })
+      .onPageBegin((event) => {
+        if (attempt !== this.generation || this.phase !== 'login') return;
+        this.benbuAuthPage = !!event && /^https:\/\/ids\.hit\.edu\.cn\/authserver\//.test(event.url);
+        this.waitWeihaiCard();
+      })
+      .onPageEnd((event) => {
+        if (attempt !== this.generation || this.phase !== 'login' || !event) return;
+        if (isWeihaiCardPage(event.url)) {
+          this.waitWeihaiCard();
+          void this.readWeihaiCard(this.pageRevision);
+        } else {
+          this.stopCardRead();
+          this.loginPending = false;
+          this.balanceBusy = false;
+        }
+      })
+      .onErrorReceive((event) => {
+        if (attempt === this.generation && this.phase === 'login' && event?.request.isMainFrame()) {
+          this.failWeihaiCard('威海缴费平台加载失败，请检查网络后重试');
+        }
+      })
+
+  }
+
   @Builder
   shenzhenPortal(attempt: number) {
     Stack() {
@@ -938,7 +1081,8 @@ struct CampusCardPage {
               .transition(homeButtonTransition().animation({ duration: 180, curve: Curve.FastOutSlowIn }))
           }
           Text(this.hallVisible ? '一卡通服务大厅' : this.phase === 'login' && !(this.loginPending && this.card) ?
-            (this.campus === EasCampus.BENBU ? '本部校园门户' : '深圳综合信息门户') : '校园卡')
+            (this.campus === EasCampus.BENBU ? '本部校园门户' :
+              this.campus === EasCampus.WEIHAI ? '威海缴费平台' : '深圳综合信息门户') : '校园卡')
             .fontSize(HitaDesign.section).fontWeight(FontWeight.Bold)
             .fontColor(HitaColors.onSurface).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           if (this.hallVisible) {
@@ -947,6 +1091,12 @@ struct CampusCardPage {
                 this.hallController.refresh();
               } catch (_) {}
             } })
+          } else if (this.campus === EasCampus.WEIHAI && (this.phase === 'login' || this.phase === 'ready')) {
+            HeaderActionButton({ label: this.balanceBusy ? '刷新中' : '刷新', disabled: this.balanceBusy,
+              onTap: () => {
+                if (this.phase === 'ready') this.refreshWeihaiCard();
+                else this.openWeihaiCard(this.privateLogin);
+              } })
           } else if (this.campus === EasCampus.SHENZHEN && this.phase === 'login') {
             HeaderActionButton({ label: '刷新', onTap: () => this.openPortalLogin() })
           } else if (this.campus === EasCampus.BENBU && this.phase === 'login' && !this.portalVisible) {
@@ -992,6 +1142,10 @@ struct CampusCardPage {
         // Even two resets in the same frame must bind a new Web controller and callbacks.
         ForEach([this.loginAttempt], (attempt: number) => {
           this.shenzhenPortal(attempt)
+        }, (attempt: number) => attempt.toString())
+      } else if (this.campus === EasCampus.WEIHAI && (this.phase === 'login' || this.phase === 'ready')) {
+        ForEach([this.loginAttempt], (attempt: number) => {
+          this.weihaiPortal(attempt)
         }, (attempt: number) => attempt.toString())
       } else if (this.campus === EasCampus.BENBU && (this.phase === 'login' || this.phase === 'ready')) {
         if (this.balanceHint) {
@@ -1076,6 +1230,10 @@ struct CampusCardPage {
             Text(this.errorText).fontSize(HitaDesign.body).fontColor(HitaColors.onSurface)
             if (this.campus === EasCampus.SHENZHEN) {
               HitaButton({ label: '重试', fitContent: true, onTap: () => { void this.refresh(); } })
+            } else if (this.campus === EasCampus.WEIHAI) {
+              HitaButton({ label: '重试', fitContent: true, onTap: () => this.openWeihaiCard(this.privateLogin) })
+              HitaButton({ label: '重新登录', fitContent: true, variant: HitaButtonVariant.SECONDARY,
+                onTap: () => this.openWeihaiCard(true) })
             } else {
               HitaButton({ label: '重新登录门户', fitContent: true, onTap: () => {
                 this.privateLogin = true;
@@ -1083,7 +1241,7 @@ struct CampusCardPage {
               } })
             }
           } else {
-            Text('请先登录本部或深圳校区教务').fontSize(HitaDesign.body).fontColor(HitaColors.onSurface)
+            Text('请先登录教务系统').fontSize(HitaDesign.body).fontColor(HitaColors.onSurface)
           }
         }.layoutWeight(1).justifyContent(FlexAlign.Center).padding({ left: HitaDesign.inset, right: HitaDesign.inset })
       }
@@ -1137,54 +1295,15 @@ struct CampusCardPage {
                 this.spendingBusy || this.trendBusy, onTap: () => this.openPortalLogin() })
                 .width('92%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
             }
-            Column({ space: HitaDesign.spaceSm }) {
-              Text(this.history && !this.history.complete && this.shenzhenSpending ? '消费统计（已同步部分）' : '消费统计')
-                .fontSize(HitaDesign.section).fontWeight(FontWeight.Medium)
-                .fontColor(HitaColors.onSurface)
-              if (this.spendingBusy && !this.shenzhenSpending) {
-                Text('正在加载消费统计…').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
-              } else if (this.shenzhenSpending) {
-                Row() {
-                  SpendingCell({ label: '昨日消费', amount: this.shenzhenSpending.yesterday }).layoutWeight(1)
-                  SpendingCell({ label: '本周消费', amount: this.shenzhenSpending.week }).layoutWeight(1)
-                  SpendingCell({ label: '本月消费', amount: this.shenzhenSpending.month }).layoutWeight(1)
-                }.width('100%')
-                if (this.todayPending) {
-                  Text((this.latestBillDay ? '最新流水 ' + this.latestBillDay.slice(5) + '，' : '') + '今日明细待同步')
-                    .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
-                }
-                if (this.spendingMessage) {
-                  Text(this.spendingMessage).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
-                }
-              } else if (this.campus === EasCampus.SHENZHEN && (this.history || this.portalAction)) {
-                Text('交易明细尚未同步').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
-              } else if (this.spending) {
-                if (this.spending.skipped > 0) {
-                  Text('仅统计已识别消费，另有 ' + this.spending.skipped + ' 笔未计入')
-                    .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
-                }
-                Row() {
-                  SpendingCell({ label: '今日消费', amount: this.spending.today }).layoutWeight(1)
-                  SpendingCell({ label: '昨日消费', amount: (this.spending.daily[5] / 100).toFixed(2) }).layoutWeight(1)
-                }.width('100%')
-                Row() {
-                  SpendingCell({ label: '本周消费', amount: this.spending.week }).layoutWeight(1)
-                  SpendingCell({ label: '本月消费', amount: this.spending.month }).layoutWeight(1)
-                }.width('100%')
-                Text(this.spending.count === 0 ? '近七天暂无消费' :
-                  '近七天共 ' + this.spending.count + ' 笔，合计 ¥ ' + this.spending.total)
-                  .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
-              } else {
-                Row() {
-                  Text(this.spendingMessage).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
-                    .layoutWeight(1)
-                  HitaButton({ label: '重试', fitContent: true, onTap: () => this.loadSpending() })
-                }.width('100%')
+            if (this.campus === EasCampus.WEIHAI) {
+              if (this.errorText) {
+                HitaButton({ label: '重新登录威海缴费平台', variant: HitaButtonVariant.SECONDARY,
+                  onTap: () => this.openWeihaiCard(true) })
+                  .width('92%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
               }
+            } else {
+              this.spendingSummary()
             }
-            .width('92%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
-            .alignItems(HorizontalAlign.Start).padding(HitaDesign.spaceLg)
-            .backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.heroRadius)
             if ((this.campus === EasCampus.SHENZHEN &&
               ((!this.history && !this.portalAction) || this.trendDays.length === 7)) || this.spending) {
               this.trendChart()
@@ -1211,6 +1330,58 @@ struct CampusCardPage {
           this.fadeOpacity = HeaderFade.opacity(this.pageScroller.currentOffset().yOffset);
         })
     }
+  }
+
+  @Builder
+  spendingSummary() {
+    Column({ space: HitaDesign.spaceSm }) {
+      Text(this.history && !this.history.complete && this.shenzhenSpending ? '消费统计（已同步部分）' : '消费统计')
+        .fontSize(HitaDesign.section).fontWeight(FontWeight.Medium)
+        .fontColor(HitaColors.onSurface)
+      if (this.spendingBusy && !this.shenzhenSpending) {
+        Text('正在加载消费统计…').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+      } else if (this.shenzhenSpending) {
+        Row() {
+          SpendingCell({ label: '昨日消费', amount: this.shenzhenSpending.yesterday }).layoutWeight(1)
+          SpendingCell({ label: '本周消费', amount: this.shenzhenSpending.week }).layoutWeight(1)
+          SpendingCell({ label: '本月消费', amount: this.shenzhenSpending.month }).layoutWeight(1)
+        }.width('100%')
+        if (this.todayPending) {
+          Text((this.latestBillDay ? '最新流水 ' + this.latestBillDay.slice(5) + '，' : '') + '今日明细待同步')
+            .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+        }
+        if (this.spendingMessage) {
+          Text(this.spendingMessage).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+        }
+      } else if (this.campus === EasCampus.SHENZHEN && (this.history || this.portalAction)) {
+        Text('交易明细尚未同步').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+      } else if (this.spending) {
+        if (this.spending.skipped > 0) {
+          Text('仅统计已识别消费，另有 ' + this.spending.skipped + ' 笔未计入')
+            .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+        }
+        Row() {
+          SpendingCell({ label: '今日消费', amount: this.spending.today }).layoutWeight(1)
+          SpendingCell({ label: '昨日消费', amount: (this.spending.daily[5] / 100).toFixed(2) }).layoutWeight(1)
+        }.width('100%')
+        Row() {
+          SpendingCell({ label: '本周消费', amount: this.spending.week }).layoutWeight(1)
+          SpendingCell({ label: '本月消费', amount: this.spending.month }).layoutWeight(1)
+        }.width('100%')
+        Text(this.spending.count === 0 ? '近七天暂无消费' :
+          '近七天共 ' + this.spending.count + ' 笔，合计 ¥ ' + this.spending.total)
+          .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+      } else {
+        Row() {
+          Text(this.spendingMessage).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+            .layoutWeight(1)
+          HitaButton({ label: '重试', fitContent: true, onTap: () => this.loadSpending() })
+        }.width('100%')
+      }
+    }
+    .width('92%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
+    .alignItems(HorizontalAlign.Start).padding(HitaDesign.spaceLg)
+    .backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.heroRadius)
   }
 }
 

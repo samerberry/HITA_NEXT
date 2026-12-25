@@ -45,7 +45,7 @@ const { EasCampus } = load('feature/eas/EasSession');
 const { PortalBrowser } = load('feature/portal/PortalBrowser');
 
 function cardPage(overrides = {}) {
-  const portal = {...load("feature/portal/BenbuCard"), ...load("feature/portal/CampusCard"),
+  const portal = {...load("feature/portal/BenbuCard"), ...load("feature/portal/WeihaiCard"), ...load("feature/portal/CampusCard"),
     EasCampus, webview:{WebviewController:class {}}, canReachCardPortal:async () => true,
     watchCardNetwork:() => () => {}, ...overrides};
   const { Page } = load('pages/CampusCardPage', source =>
@@ -65,7 +65,7 @@ test('opening the card runs the campus-specific query instead of leaving the pag
   const page = cardPage({
     canReachCardPortal:async () => { probes++; return true; },
     EasSessionStore:{getInstance:() => ({loadPreferred:async () => ({campus,stuId:'student',sessionGeneration:1})})},
-    CampusPortal:{canUseCampusCard:session => session.campus !== EasCampus.WEIHAI},
+    CampusPortal:{canUseCampusCard:() => true},
     EasWebLoginController:{configureWebCookies() {}},
     ShenzhenLedger:class {},
     ShenzhenLedgerStore:class { async open() {} },
@@ -86,7 +86,9 @@ test('opening the card runs the campus-specific query instead of leaving the pag
   assert.equal(page.loginPending, false);
   campus = EasCampus.WEIHAI;
   await page.reset();
-  assert.equal(page.phase, 'blocked');
+  assert.equal(page.phase, 'login');
+  assert.equal(page.loginPending, true);
+  page.stopCardRead();
   assert.equal(queries, 1);
   assert.equal(probes, 1);
 });
@@ -1345,4 +1347,97 @@ test('a failed bill sync revalidates the new route and shares the balance retry 
   await page.syncLedger(ledger, page.spendingRevision);
   assert.equal(page.historyError, CARD_VPN_NETWORK_ERROR);
   assert.deepEqual(routes, [false, true]);
+});
+
+test('Weihai only reads the signed-in card, once per refresh, including zero yuan', async () => {
+  const { weihaiBalanceScript, weihaiBalanceResult, isWeihaiCardPage } = load('feature/portal/WeihaiCard');
+  const origin = 'https://hebgydxwh.mp.sinojy.cn';
+  assert.equal(isWeihaiCardPage(origin+'/home'), true);
+  assert.equal(isWeihaiCardPage(origin+'.example.org'), false);
+  const calls = [];
+  let amount = 0;
+  const loader = () => ({b:async (url, params) => {
+    calls.push([url,params]);
+    return {data:{code:'30300000',datajson:{deviceInfo:[{infos:[
+      {key:'nMoney',keyValue:'999'}, {key:'money',keyValue:amount}
+    ]}]}}};
+  }});
+  loader.m = {client:() => 'requestSiteDomain'};
+  const window = {
+    sessionStorage:{getItem:() => JSON.stringify({userInfoId:7,payUserNO:'A'})},
+    'webpackJsonpnew-react':{push:chunk => Object.values(chunk[1])[0]({}, {}, loader)}
+  };
+  const ctx = vm.createContext({window,location:{origin},document:{querySelectorAll:() => []}});
+  const poll = (rev, user='A') => weihaiBalanceResult(vm.runInContext(weihaiBalanceScript(rev,user),ctx));
+  assert.equal(poll(1,'B'),'mismatch');
+  assert.equal(calls.length,0);
+  assert.equal(poll(1),'pending');
+  assert.equal(poll(1),'pending');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(poll(1),'0.00');
+  assert.equal(calls.length,1);
+  assert.equal(calls[0][1].custRechNo,'A');
+  assert.equal(calls[0][1].rechMerMapId,184);
+  amount=' 52.6 元';
+  assert.equal(poll(2,''),'pending');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(poll(2,''),'52.60');
+  assert.equal(calls.length,2);
+  for (const bad of ['money:', 'money:NaN', 'money:1.234', 'money:12abc']) {
+    assert.equal(weihaiBalanceResult(bad),'failed');
+  }
+  assert.equal(weihaiBalanceResult('"auth"'),'auth');
+});
+
+test('Weihai ignores stale replies and keeps the previous balance on expired login', async () => {
+  let resolve;
+  const page = Object.assign(cardPage({shanghaiTime:()=>'2026-01-01 12:34'}), {
+    campus:EasCampus.WEIHAI, studentId:'A', controller:{runJavaScript:()=>new Promise(r => {resolve=r})}
+  });
+  const old = page.readWeihaiCard(page.pageRevision);
+  page.stopCardRead();
+  resolve('money:42');
+  await old;
+  assert.equal(page.card,undefined);
+  page.controller.runJavaScript = async () => '"money:13"';
+  await page.readWeihaiCard(page.pageRevision);
+  assert.equal(page.card.amount,'13.00');
+  page.phase='login';
+  page.controller.runJavaScript = async () => 'auth';
+  await page.readWeihaiCard(page.pageRevision);
+  assert.equal(page.phase,'ready');
+  assert.match(page.errorText,/重新登录/);
+  assert.equal(page.card.amount,'13.00');
+});
+
+test('Weihai isolates unidentified sessions and restores verified balances without starting ledger sync', async () => {
+  let id = '';
+  let opened = 0;
+  const cached = {amount:'15.40',status:'威海校区',processedAt:''};
+  const page = cardPage({
+    EasSessionStore:{getInstance:()=>({loadPreferred:async()=>({
+      campus:EasCampus.WEIHAI,stuId:id,sessionGeneration:8
+    })})},
+    CampusPortal:{canUseCampusCard:()=>true}, EasWebLoginController:{configureWebCookies(){}},
+    ShenzhenLedger:class {}, shanghaiTime:()=> '2026-01-01 12:34',
+    ShenzhenLedgerStore:class {
+      constructor(student, rev, campus) {
+        assert.deepEqual([student,rev,campus],['A',8,EasCampus.WEIHAI]);
+      }
+      async open(ctx,ledger) { opened++; ledger.state={card:cached,balanceAt:1}; }
+    }
+  });
+  page.getUIContext=()=>({getHostContext:()=>({})});
+  try {
+    await page.reset();
+    assert.equal(page.privateLogin,true);
+    assert.equal(opened,0);
+    id='A';
+    await page.reset();
+    assert.equal(page.privateLogin,false);
+    assert.equal(page.card,cached);
+    assert.equal(page.loginPending,true);
+    assert.equal(opened,1);
+    assert.equal(page.history,undefined);
+  } finally {page.stopCardRead();}
 });

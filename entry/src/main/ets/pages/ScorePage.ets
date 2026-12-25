@@ -27,8 +27,8 @@ import { ScoreTestType, OfficialScoreSummary, LocalScoreStatistics, localScoreSt
 
 const CAMPUSES: EasCampus[] = [EasCampus.SHENZHEN, EasCampus.BENBU, EasCampus.WEIHAI];
 const CAMPUS_NAMES: string[] = ['深圳', '本部', '威海'];
-const TYPES: ScoreTestType[] = [ScoreTestType.NORMAL, ScoreTestType.MIDTERM, ScoreTestType.ALL, ScoreTestType.RETAKE];
-const TYPE_NAMES: string[] = ['期末', '期中', '全部', '重修'];
+const TYPES: ScoreTestType[] = [ScoreTestType.NORMAL, ScoreTestType.MIDTERM, ScoreTestType.ALL, ScoreTestType.RETAKE, ScoreTestType.CREDIT];
+const TYPE_NAMES: string[] = ['期末', '期中', '全部', '重修', '学分绩'];
 const HEADER_HEIGHT: number = 60;
 
 @Entry
@@ -116,6 +116,7 @@ export struct ScorePage {
 
   private async loadTerms(): Promise<void> {
     const generation = ++this.generation;
+    const keepAll = this.terms[this.termIndex]?.name === '全部学期';
     const oldCode = this.terms[this.termIndex]?.getCode() ?? '';
     this.resetResult(); this.loading = true; this.terms = []; this.graduateScores = false;
     this.benbuCachedAllScores = undefined;
@@ -134,8 +135,15 @@ export struct ScorePage {
       if (fetchedTerms.length === 0) throw new Error('未获取到学期列表，请稍后重试');
       const terms: EasTermItem[] = this.benbuGraduateSession ?
         [BenbuGraduateData.allTermsOption(), ...fetchedTerms] : fetchedTerms;
-      this.terms = terms;
-      const oldIndex = terms.findIndex((term: EasTermItem) => term.getCode() === oldCode);
+      if (session.campus === EasCampus.WEIHAI && !this.graduateScores && !this.demoMode) {
+        const all = new EasTermItem();
+        all.yearName = '全部学期';
+        this.terms = terms.concat(all);
+      } else {
+        this.terms = terms;
+      }
+      const oldIndex = this.terms.findIndex((term: EasTermItem) => term.getCode() === oldCode &&
+        (oldCode.length > 0 || keepAll));
       const currentIndex = terms.findIndex((term: EasTermItem) => term.isCurrent);
       this.termIndex = oldIndex >= 0 ? oldIndex : (this.benbuGraduateSession ? 0 : Math.max(0, currentIndex));
       await this.queryReal();
@@ -167,7 +175,7 @@ export struct ScorePage {
       const result = await this.service.query(session, term, TYPES[this.typeIndex]);
       if (generation !== this.generation) return;
       this.scores = result.items; this.summary = result.summary;
-      this.statistics = localScoreStatistics(result.items, TYPES[this.typeIndex] !== ScoreTestType.MIDTERM);
+      this.statistics = localScoreStatistics(result.items, TYPES[this.typeIndex] !== ScoreTestType.MIDTERM && TYPES[this.typeIndex] !== ScoreTestType.CREDIT);
       this.summaryMessage = result.summaryMessage; this.queried = true;
     } catch (error) {
       if (generation !== this.generation) return;
@@ -395,7 +403,7 @@ export struct ScorePage {
   private details(item: EasCourseScoreItem): void {
     this.getUIContext().getPromptAction().showDialog({
       title: item.courseName,
-      message: '成绩：' + item.displayScore() + '\n课程代码：' + (item.courseCode || '—') +
+      message: (TYPES[this.typeIndex] === ScoreTestType.CREDIT ? '学分绩：' : '成绩：') + item.displayScore() + '\n课程代码：' + (item.courseCode || '—') +
         '\n学分：' + item.credits + '\n学时：' + item.hours + '\n学期：' + item.termName +
         '\n课程性质：' + (item.courseProperty || '—') + '\n课程类别：' + (item.courseCategory || '—') +
         '\n考核方式：' + (item.assessMethod || '—') + '\n开课单位：' + (item.schoolName || '—'),
@@ -415,7 +423,7 @@ export struct ScorePage {
 
   @Builder
   statisticsCard() {
-    if (this.summary.available()) {
+    if (TYPES[this.typeIndex] !== ScoreTestType.MIDTERM && this.summary.available()) {
       Column({ space: HitaDesign.spaceSm }) {
         Text(this.summary.scope).fontSize(HitaDesign.caption).fontWeight(FontWeight.Medium).fontColor($r('app.color.hita_text'))
         Row() {
@@ -434,28 +442,31 @@ export struct ScorePage {
         }
       }.width('100%').padding(HitaDesign.inset).borderRadius(HitaDesign.cardRadius).backgroundColor($r('app.color.hita_surface'))
     }
-    if (this.summaryMessage) {
+    if (TYPES[this.typeIndex] !== ScoreTestType.MIDTERM && this.summaryMessage) {
       Text(this.summaryMessage).fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).width('100%')
     }
     Column({ space: 12 }) {
       Text('当前列表统计 · ' + this.statistics.count + ' 门').fontSize(HitaDesign.caption).fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.hita_text')).width('100%')
-      if (TYPES[this.typeIndex] !== ScoreTestType.MIDTERM) {
+      if (TYPES[this.typeIndex] !== ScoreTestType.MIDTERM && TYPES[this.typeIndex] !== ScoreTestType.CREDIT) {
         Row() {
           this.metric('通过', this.statistics.passed.toString())
           this.metric('未通过', this.statistics.failed.toString())
           this.metric('待定 / 未识别', this.statistics.pending.toString())
         }.width('100%')
+        Row() {
+          this.metric('平均分', this.number(this.statistics.average))
+          this.metric('学分加权均分', this.number(this.statistics.weightedAverage))
+        }.width('100%')
       }
-      Row() {
-        this.metric('平均分', this.number(this.statistics.average))
-        this.metric('学分加权均分', this.number(this.statistics.weightedAverage))
-      }.width('100%')
-      Text('学分合计 ' + this.number(this.statistics.credits) + (TYPES[this.typeIndex] === ScoreTestType.MIDTERM ? '' :
+      Text('学分合计 ' + this.number(this.statistics.credits) + (TYPES[this.typeIndex] === ScoreTestType.MIDTERM ||
+        TYPES[this.typeIndex] === ScoreTestType.CREDIT ? '' :
         ' · 通过学分 ' + this.number(this.statistics.passedCredits)))
         .fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).width('100%')
-      Text('均分仅统计百分制成绩')
-        .fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).width('100%')
+      if (TYPES[this.typeIndex] !== ScoreTestType.MIDTERM && TYPES[this.typeIndex] !== ScoreTestType.CREDIT) {
+        Text('均分仅统计百分制成绩')
+          .fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).width('100%')
+      }
     }.width('100%').padding(HitaDesign.inset).borderRadius(HitaDesign.cardRadius).backgroundColor($r('app.color.hita_surface'))
   }
 
@@ -471,7 +482,7 @@ export struct ScorePage {
             this.campusIndex = index; this.typeIndex = 0; this.terms = []; this.loadTerms();
           })
         if (!this.graduateScores) {
-          Select(TYPE_NAMES.slice(0, this.campusIndex === 0 ? 2 : 4).map((name: string): SelectOption => ({ value: name })))
+          Select(TYPE_NAMES.slice(0, this.campusIndex === 0 ? 2 : (CAMPUSES[this.campusIndex] === EasCampus.WEIHAI ? 5 : 4)).map((name: string): SelectOption => ({ value: name })))
             .selected(this.typeIndex).value(TYPE_NAMES[this.typeIndex]).layoutWeight(1).enabled(this.terms.length > 0)
             .onSelect((index: number) => { this.typeIndex = index; this.queryReal(); })
         }
@@ -573,10 +584,11 @@ export struct ScorePage {
                 Row({ space: 12 }) {
                   Text(item.courseName).fontSize(HitaDesign.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.hita_text')).layoutWeight(1)
                   Text(item.displayScore()).fontSize(HitaDesign.title).fontWeight(FontWeight.Medium)
-                    .fontColor(numericScore(item.displayScore()) >= 0 && numericScore(item.displayScore()) < 60 ?
+                    .fontColor(TYPES[this.typeIndex] !== ScoreTestType.CREDIT && numericScore(item.displayScore()) >= 0 && numericScore(item.displayScore()) < 60 ?
                       $r('app.color.hita_error') : $r('app.color.hita_primary'))
                 }.width('100%')
-                Text([item.courseCode, item.courseProperty, item.credits + ' 学分'].filter((v: string) => v.length > 0).join(' · '))
+                Text([this.terms[this.termIndex]?.name === '全部学期' ? item.termName : '',
+                  item.courseCode, item.courseProperty, item.credits + ' 学分'].filter((v: string) => v.length > 0).join(' · '))
                   .fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).width('100%')
               }.width('100%').padding(16).borderRadius(HitaDesign.cardRadius).backgroundColor($r('app.color.hita_surface'))
                 .onClick(() => this.details(item))

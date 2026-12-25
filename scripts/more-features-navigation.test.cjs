@@ -585,8 +585,11 @@ test('card access requires an active supported campus and excludes demo sessions
   const main = { campus: 'BENBU', stuId: 'test-id', isLogin: () => true };
   assert.equal(CampusPortal.canUseCampusCard(main), true);
   assert.equal(CampusPortal.canUseCampusCard({ ...main, stuId: '' }), true);
+  const weihai = { ...main, campus: 'WEIHAI', stuId: '' };
+  assert.equal(CampusPortal.canUseCampusCard(weihai), true);
   for (const session of [undefined, { ...main, isLogin: () => false },
-    { ...main, demoMode: true }, { ...main, loginExpired: true }, { ...active, campus: 'WEIHAI' },
+    { ...main, demoMode: true }, { ...main, loginExpired: true }, { ...weihai, isLogin: () => false },
+    { ...weihai, loginExpired: true }, { ...weihai, demoMode: true },
     { ...active, demoMode: true }, { ...active, loginExpired: true }, { ...active, hasShenzhenWebSession: () => false }]) {
     assert.equal(CampusPortal.canUseCampusCard(session), false);
   }

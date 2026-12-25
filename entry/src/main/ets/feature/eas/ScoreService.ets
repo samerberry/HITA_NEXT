@@ -1,3 +1,5 @@
+import { EasLegacyCourseCatalogParser as Catalog } from './data/EasLegacyCourseCatalogParser';
+import { academicPages } from './data/WeihaiAcademic';
 import { EasCampus, EasSession } from './EasSession';
 import { BenbuGraduateData, isBenbuGraduate } from './data/BenbuGraduateData';
 import { WeihaiGraduateRecords } from './data/WeihaiGraduateRecords';
@@ -32,6 +34,41 @@ interface ShenzhenScoreBody {
 export class ScoreService {
   private api: EasApiClient = new EasApiClient();
 
+  async weihaiTranscript(session: EasSession, term: EasTermItem, type: ScoreTestType,
+    active: () => boolean = () => true): Promise<EasCourseScoreItem[]> {
+    if (session.campus !== EasCampus.WEIHAI || session.getStudentType() !== '1' || DemoAccount.isSession(session)) {
+      throw new Error('仅支持威海本科教务');
+    }
+    const spec = legacyScoreRequest(session.campus, term, type);
+    if (!active()) throw new Error('成绩查询已取消');
+    const first = type === ScoreTestType.RETAKE ? undefined : await this.request(session, spec.path);
+    const filters = Catalog.parseFormFields(first?.body ?? '', type === ScoreTestType.CREDIT ? 'pageXnxqks' : 'pageXnxq');
+    // On the Weihai portal a default GET can contain marks which disappear on filtered POSTs.
+    const available = first ? parseLegacyScores(first.body, term, false, type === ScoreTestType.CREDIT, true) : undefined;
+    const useFirst = !!available?.length && !!filters && !filters.get('pageXnxq') && !filters.get('pageXnxqks') &&
+      !filters.get('pageXnxqjs') && !filters.get('pageKcmc') && !filters.get('pageBkcxbj') && !filters.get('pageSfjg');
+    const fields = useFirst && filters ? filters : spec.fields;
+    const pages = await academicPages(spec.path, fields, async (path: string, body: string): Promise<string> => {
+      if (!active()) throw new Error('成绩查询已取消');
+      return (await this.request(session, path, body)).body;
+    }, useFirst ? first?.body : undefined);
+    const items: EasCourseScoreItem[] = [];
+    for (const page of pages) {
+      const rows = parseLegacyScores(page, term, !useFirst && !!term.getCode(), type === ScoreTestType.CREDIT, true);
+      if (!rows || (pages.length > 1 && !rows.length)) throw new Error('未识别到成绩表，请确认教务登录状态后重试');
+      items.push(...rows);
+    }
+    if (!useFirst || !term.getCode()) return items;
+    return items.filter((item: EasCourseScoreItem) => {
+      if (Catalog.matchesTerm(item.termName, term)) return true;
+      const short = /^(\d{4})年?([秋春夏冬])/.exec(item.termName.trim());
+      if (!short) return false;
+      const index = '秋春夏冬'.indexOf(short[2]);
+      return term.termCode === String(index + 1) &&
+        short[1] === (index === 0 ? term.yearCode.slice(0, 4) : term.yearCode.slice(-4));
+    });
+  }
+
   async query(session: EasSession, term: EasTermItem, type: ScoreTestType): Promise<ScoreQueryResult> {
     if (DemoAccount.isSession(session)) return new ScoreQueryResult();
     const result = new ScoreQueryResult();
@@ -62,6 +99,8 @@ export class ScoreService {
       const content = root['content'] as Record<string, Object>;
       if (!content || !Array.isArray(content['list'])) throw new Error('教务未返回有效成绩列表，请稍后重试');
       result.items = parsed.list;
+    } else if (session.campus === EasCampus.WEIHAI) {
+      result.items = await this.weihaiTranscript(session, term, type);
     } else {
       const spec = legacyScoreRequest(session.campus, term, type);
       const pairs: string[] = [];
@@ -71,6 +110,7 @@ export class ScoreService {
       if (items === undefined) throw new Error('未识别到成绩表，请确认教务登录状态后重试');
       result.items = items;
     }
+    if (type === ScoreTestType.MIDTERM && session.campus === EasCampus.WEIHAI) return result;
     try {
       if (session.campus === EasCampus.SHENZHEN) {
         const response = await this.request(session, '/cjgl/grcjcx/getgpa', JSON.stringify({

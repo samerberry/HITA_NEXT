@@ -117,7 +117,7 @@ export class CampusPortal {
 
   static canUseCampusCard(session: EasSession | undefined): boolean {
     if (!session || session.demoMode || session.loginExpired) return false;
-    if (session.campus === EasCampus.BENBU) return session.isLogin();
+    if (session.campus === EasCampus.BENBU || session.campus === EasCampus.WEIHAI) return session.isLogin();
     return session.campus === EasCampus.SHENZHEN && session.hasShenzhenWebSession();
   }
 

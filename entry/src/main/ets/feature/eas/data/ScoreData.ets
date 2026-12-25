@@ -1,11 +1,11 @@
 import { EasCourseScoreItem, EasTermItem } from '../model/EasModels';
 import { EasUserMessages } from '../EasUserMessages';
 
-export enum ScoreTestType { ALL = 'ALL', NORMAL = 'NORMAL', MIDTERM = 'MIDTERM', RETAKE = 'RETAKE' }
+export enum ScoreTestType { ALL = 'ALL', NORMAL = 'NORMAL', MIDTERM = 'MIDTERM', RETAKE = 'RETAKE', CREDIT = 'CREDIT' }
 
 export function scoreErrorMessage(message: string): string {
   const known: string[] = [
-    '未获取到学期列表，请稍后重试', '成绩响应解析失败，请稍后重试',
+    '教务分页不完整，请重试', '教务返回了其他学期或学年', '未获取到学期列表，请稍后重试', '成绩响应解析失败，请稍后重试',
     '教务未返回有效成绩列表，请稍后重试', '未识别到成绩表，请确认教务登录状态后重试',
     '教务会话已过期，请在“更多”的教务账号中重新登录', '成绩查询失败，请检查网络或稍后重试'
   ];
@@ -50,7 +50,7 @@ export class ScoreRequestSpec {
 /** Same endpoints and form parameters as Android Benbu/WeihaiEASWebSource.requestScores. */
 export function legacyScoreRequest(campus: string, term: EasTermItem, type: ScoreTestType): ScoreRequestSpec {
   const request = new ScoreRequestSpec();
-  if (type === ScoreTestType.ALL && campus === 'BENBU') {
+  if ((type === ScoreTestType.ALL && campus === 'BENBU') || (type === ScoreTestType.CREDIT && campus === 'WEIHAI')) {
     request.path = '/xfj/queryListXfj';
     request.fields.set('pageXnxqks', term.getCode());
     request.fields.set('pageXnxqjs', term.getCode());
@@ -91,12 +91,12 @@ function column(headers: string[], values: string[], names: string[]): string {
 
 /** undefined means an unrecognised response, distinct from a recognised empty grade table. */
 export function parseLegacyScores(html: string, term: EasTermItem,
-  fallbackTerm: boolean = true): EasCourseScoreItem[] | undefined {
+  fallbackTerm: boolean = true, creditTable: boolean = false, weihai: boolean = false): EasCourseScoreItem[] | undefined {
   const sanitized: string = html
     .replace(/<!--[\s\S]*?-->/g, '')
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
-  const scoreHeaders: string[] = [
+  const scoreHeaders: string[] = creditTable ? ['学分绩'] : [
     '最终成绩', '总成绩', '成绩', '总评成绩', '考核成绩', '考试成绩', '课程成绩', '原始成绩',
     '有效成绩', '最终总评', '综合成绩', '百分制成绩', '等级成绩', '总评', '分数'
   ];
@@ -119,7 +119,8 @@ export function parseLegacyScores(html: string, term: EasTermItem,
           headers = candidate;
           nameIndex = courseIdx;
         }
-      } else if (values.length > nameIndex) {
+      } else if (values.length > nameIndex && (!weihai ||
+        scoreHeaders.some((key: string) => headers.indexOf(key) >= 0 && headers.indexOf(key) < values.length))) {
         const item = new EasCourseScoreItem();
         item.courseName = column(headers, values, ['课程名称', '课程名']);
         item.courseCode = column(headers, values, ['课程代码', '课程号', '课程编号', '课号']);

@@ -1,3 +1,5 @@
+import { PlanYear, WeihaiStudyPlan, WeihaiPlanService } from '../feature/credit/WeihaiStudyPlan';
+import { LegacyCourseAttributes } from '../feature/eas/data/EasLegacyCourseCatalogParser';
 import { HitaDesign } from '../common/theme/HitaDesign';
 import { common } from '@kit.AbilityKit';
 import { RdbHelper } from '../common/db/RdbHelper';
@@ -16,7 +18,7 @@ import { DemoAccount } from '../feature/eas/demo/DemoAccount';
 import { EasSessionStore } from '../feature/eas/EasSessionStore';
 import { EasDataProvider } from '../feature/eas/EasDataProvider';
 import { EasApiClient } from '../feature/eas/EasApiClient';
-import { EasTermItem } from '../feature/eas/model/EasModels';
+import { EasCourseScoreItem, EasTermItem } from '../feature/eas/model/EasModels';
 import { CreditGoalStore } from '../feature/credit/CreditGoalStore';
 import { CreditGoalDialog } from '../feature/credit/CreditGoalDialog';
 import { CreditService, creditErrorMessage } from '../feature/credit/CreditService';
@@ -32,6 +34,9 @@ const CATEGORY_DOT_SIZE: number = 8;
 export struct CreditPage {
   @Prop presentedAsSheet: boolean = false;
   onClose: () => void = () => {};
+  @State manualTarget: number = 0;
+  private targetKey: string = '';
+  @State plan: WeihaiStudyPlan | undefined = undefined;
   @State official: boolean = false;
   @State loading: boolean = true;
   @State ready: boolean = false;
@@ -92,6 +97,9 @@ export struct CreditPage {
     const previousSession = this.session?.sessionGeneration;
     this.reset();
     this.termNotice = '';
+    this.plan = undefined;
+    this.manualTarget = 0;
+    this.targetKey = '';
     try {
       const context = this.getUIContext().getHostContext() as common.Context;
       const store = EasSessionStore.getInstance();
@@ -100,6 +108,33 @@ export struct CreditPage {
       if (generation !== this.generation) return;
       this.session = session;
       this.official = session?.campus === EasCampus.SHENZHEN && !DemoAccount.isSession(session);
+      if (session && session.campus === EasCampus.WEIHAI && session.getStudentType() === '1' &&
+        !DemoAccount.isSession(session) && session.isLogin()) {
+        try {
+          const plan = await new WeihaiPlanService().query(session, () => this.generation === generation);
+          if (generation !== this.generation) return;
+          if (!plan.target && session.sessionGeneration > 0) {
+            const key = session.sessionGeneration.toString() + ':' + plan.profileKey;
+            try {
+              await this.goalStore.init(context);
+              const target = await this.goalStore.planTarget(key);
+              if (generation !== this.generation) return;
+              this.targetKey = key;
+              this.manualTarget = target;
+            } catch (_) {
+              if (generation !== this.generation) return;
+              plan.notices.push('本机毕业学分目标暂不可用');
+            }
+          }
+          this.plan = plan;
+          this.ready = true;
+          return;
+        } catch (error) {
+          if (generation !== this.generation) return;
+          this.termNotice = session.loginExpired || (error instanceof Error && error.message.includes('会话已失效')) ?
+            '威海教务会话已失效，请重新登录后刷新培养方案' : '威海培养方案未完整读取，请刷新重试';
+        }
+      }
       if (this.official && session !== undefined) {
         this.terms = [];
         this.termIndex = -1;
@@ -209,6 +244,27 @@ export struct CreditPage {
     } finally {
       if (generation === this.generation) this.groupLoading = this.groupLoading.filter((id: string) => id !== group.id);
     }
+  }
+
+  private editPlanTarget(): void {
+    const generation = this.generation;
+    const key = this.targetKey;
+    this.goalDialog?.close();
+    this.goalDialog = new CustomDialogController({
+      builder: CreditGoalDialog({
+        categoryName: '毕业',
+        initialValue: this.manualTarget,
+        onSave: async (value: number) => {
+          if (generation !== this.generation) return;
+          await this.goalStore.savePlanTarget(key, value);
+          if (generation === this.generation) this.manualTarget = value;
+        }
+      }),
+      customStyle: true,
+      autoCancel: false,
+      alignment: DialogAlignment.Center
+    });
+    this.goalDialog.open();
   }
 
   private editGoal(category: LocalCreditCategory): void {
@@ -446,8 +502,91 @@ export struct CreditPage {
   }
 
   @Builder
+  private planLines(title: string, lines: string[]) {
+    if (lines.length > 0) {
+      Column({ space: HitaDesign.spaceSm }) {
+        Row() {
+          Text(title).fontSize(HitaDesign.body).fontWeight(FontWeight.Medium).layoutWeight(1)
+            .fontColor($r('app.color.hita_text'))
+          Text(this.expanded.includes(title) ? '收起' : '查看 ' + lines.length + ' 项')
+            .fontSize(HitaDesign.caption).fontColor($r('app.color.hita_primary'))
+        }.width('100%').onClick(() => { this.toggle(title); })
+        if (this.expanded.includes(title)) {
+          ForEach(lines, (line: string) => {
+            Text(line).fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).width('100%')
+          }, (line: string, index: number) => index + ':' + line)
+        }
+      }.width('100%').padding(HitaDesign.inset).backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.cardRadius)
+    }
+  }
+
+  @Builder
+  private planYear(year: PlanYear, plan: WeihaiStudyPlan) {
+    Column({ space: HitaDesign.spaceSm }) {
+      Row() {
+        Text(year.title).fontSize(HitaDesign.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.hita_text')).layoutWeight(1)
+        Text(year.courses.length === 0 ? '暂无课程' : (plan.scoresReady ? '已通过 ' + year.passed + ' / ' : '') +
+          year.courses.length + ' 门  ' + (this.expanded.includes(year.title) ? '收起' : '展开'))
+          .fontSize(HitaDesign.caption).fontColor($r('app.color.hita_primary'))
+      }.width('100%').onClick(() => { this.toggle(year.title); })
+      if (this.expanded.includes(year.title)) {
+        ForEach(year.courses, (course: LegacyCourseAttributes) => {
+          Divider().color($r('app.color.hita_surface_soft'))
+          Row({ space: HitaDesign.spaceSm }) {
+            Text(course.name).fontSize(HitaDesign.body).fontColor($r('app.color.hita_text')).layoutWeight(1)
+            if (plan.passed.has(WeihaiStudyPlan.key(course.code, course.name))) {
+              Text('已通过 · ' + plan.passed.get(WeihaiStudyPlan.key(course.code, course.name))?.displayScore())
+                .fontSize(HitaDesign.caption).fontColor($r('app.color.hita_primary'))
+            }
+          }.width('100%')
+          Text([course.code, course.termText.split('|')[1], course.property, course.category,
+            course.credit >= 0 ? creditNumber(course.credit) + ' 学分' : ''].filter((v: string) => !!v).join(' · '))
+            .fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).width('100%')
+        }, (course: LegacyCourseAttributes, index: number) => index + ':' + course.code)
+      }
+    }.width('100%').padding(HitaDesign.inset).backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.cardRadius)
+  }
+
+  @Builder
+  private weihaiContent(plan: WeihaiStudyPlan) {
+    Column({ space: HitaDesign.spaceMd }) {
+      Text(plan.profile).fontSize(HitaDesign.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.hita_text')).width('100%')
+      Row({ space: HitaDesign.spaceSm }) {
+        this.metric('已获学分', plan.scoresReady ? creditNumber(plan.earned) : '—', 24, true)
+        this.metric('匹配方案', plan.scoresReady ? creditNumber(plan.matched) : '—', 24)
+        this.metric(plan.target ? '毕业要求' : '自定目标', creditNumber(plan.target || this.manualTarget || undefined), 24)
+      }.width('100%')
+      if ((plan.target || this.manualTarget) && plan.scoresReady) {
+        Progress({ value: creditPercent(plan.earned, plan.target || this.manualTarget), total: 100, type: ProgressType.Linear })
+          .width('100%').color($r('app.color.hita_primary')).backgroundColor($r('app.color.hita_surface_soft'))
+      }
+      if (!plan.target && this.targetKey) {
+        Text(this.manualTarget ? '修改毕业学分目标' : '点击设置毕业学分目标')
+          .fontSize(HitaDesign.body).fontColor($r('app.color.hita_primary')).width('100%')
+          .onClick(() => this.editPlanTarget())
+      }
+      Text('按期末通过成绩去重估算。选修课程无需全部修完，实际认定以教务审核为准。')
+        .fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).width('100%')
+      ForEach(plan.notices, (notice: string) => {
+        Text(notice).fontSize(HitaDesign.caption).fontColor($r('app.color.hita_error')).width('100%')
+      })
+    }.width('100%').padding(HitaDesign.inset).backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.cardRadius)
+    this.planLines('分类已获学分', plan.categories)
+    this.planLines('毕业学分要求', plan.requirements)
+    this.planLines('方案备注', plan.notes)
+    this.section('培养方案', plan.years.length + ' 个学年')
+    ForEach(plan.years, (year: PlanYear) => {
+      this.planYear(year, plan)
+    }, (year: PlanYear) => year.title)
+    this.planLines('未匹配方案的已通过课程', plan.outside.map((row: EasCourseScoreItem) =>
+      [row.courseName, row.courseCode, creditNumber(row.credits) + ' 学分', row.termName].join(' · ')))
+  }
+
+  @Builder
   private content() {
-    if (this.official) {
+    if (this.plan) {
+      this.weihaiContent(this.plan)
+    } else if (this.official) {
       Select(this.terms.map((term: EasTermItem): SelectOption => ({ value: term.name })))
         .selected(this.termIndex).value(this.terms[this.termIndex]?.name || this.progress.term || '教务当前学期')
         .width('100%').enabled(this.terms.length > 0).onSelect((index: number) => this.selectTerm(index))
@@ -491,6 +630,10 @@ export struct CreditPage {
       }
       Text('数据来源：深圳教务个人培养方案').fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).width('100%').margin({ top: 8 })
     } else {
+      if (this.termNotice) {
+        Text(this.termNotice + '。下方仅为本地课表统计。').fontSize(HitaDesign.caption)
+          .fontColor($r('app.color.hita_text_secondary')).width('100%')
+      }
       this.localSummary()
       ForEach(this.local.categories, (category: LocalCreditCategory) => {
         this.categoryCard(category)
@@ -501,7 +644,7 @@ export struct CreditPage {
 
   build() {
     Stack({ alignContent: Alignment.Top }) {
-      if (this.ready && (this.official || this.local.count > 0)) {
+      if (this.ready && (this.official || this.plan || this.local.count > 0)) {
         Scroll(this.pageScroller) {
           Column({ space: 12 }) { this.content() }
             .width('100%').padding({ top: HEADER_HEIGHT + 12, left: 16, right: 16, bottom: this.navBarInset + 24 })
@@ -513,7 +656,7 @@ export struct CreditPage {
             LoadingProgress().width(32).height(32)
             Text('正在读取学分…').fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary'))
           } else {
-            Text(this.errorText || '暂无科目数据，请先导入课表').fontSize(HitaDesign.body)
+            Text(this.errorText || this.termNotice || '暂无科目数据，请先导入课表').fontSize(HitaDesign.body)
               .fontColor($r('app.color.hita_text_secondary')).textAlign(TextAlign.Center)
           }
         }.width('100%').justifyContent(FlexAlign.Start)
@@ -527,7 +670,7 @@ export struct CreditPage {
             if (this.presentedAsSheet) this.onClose();
             else this.getUIContext().getRouter().back();
           } })
-          Text(this.official ? '培养方案完成度' : '学分统计').fontSize(HitaDesign.title).fontWeight(FontWeight.Medium)
+          Text(this.plan ? '学分进度' : this.official ? '培养方案完成度' : '学分统计').fontSize(HitaDesign.title).fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.hita_text')).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           HeaderActionButton({ label: '刷新', disabled: this.loading,
             materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(), onTap: () => this.load() })

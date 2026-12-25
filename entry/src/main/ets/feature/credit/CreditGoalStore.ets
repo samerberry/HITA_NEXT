@@ -20,6 +20,19 @@ export class CreditGoalStore {
     return goals;
   }
 
+  async planTarget(key: string): Promise<number> {
+    if (!this.store || !key) return 0;
+    const value = Number(await this.store.get('wh-plan:' + key, 0));
+    return Number.isFinite(value) && value > 0 && value <= 1000 ? value : 0;
+  }
+
+  async savePlanTarget(key: string, value: number): Promise<void> {
+    if (!this.store || !key || !Number.isFinite(value) || value < 0 || value > 1000) throw new Error('学分目标无效');
+    if (value > 0) await this.store.put('wh-plan:' + key, value);
+    else await this.store.delete('wh-plan:' + key);
+    await this.store.flush();
+  }
+
   async save(type: EasSubjectType, credits: number): Promise<void> {
     if (this.store === undefined || CREDIT_TYPES.indexOf(type) < 0 ||
       !Number.isFinite(credits) || credits < 0 || credits > 1000) {
