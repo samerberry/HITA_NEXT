@@ -35,7 +35,7 @@ test('both products require HarmonyOS 7 and target API 26', () => {
   for (const product of profile.app.products) {
     assert.equal(product.compatibleSdkVersion, '26.0.0');
     assert.equal(product.targetSdkVersion, '26.0.0');
-    assert.equal(product.compileSdkVersion, '26.0.0');
+    assert.equal(product.compileSdkVersion, '26.0.1');
   }
 });
 

@@ -71,7 +71,7 @@ HITA NEXT 是基于开源项目 [HITA Android](https://github.com/HIT-A/HITA_And
 - 会话与轻量配置：Preferences。
 - 目标平台：HarmonyOS NEXT，模块声明支持 phone、tablet 和 2in1 设备。
 - 最低系统要求为 HarmonyOS 7（API 26）。HarmonyOS 6.1 设备请继续使用已安装的兼容版本。
-- `default` 和 `store` 的最低、编译和目标 SDK 均为 `26.0.0`。
+- `default` 和 `store` 的编译 SDK 为 `26.0.1`，最低兼容和目标 SDK 均为 `26.0.0`。
 - 使用原生悬浮底栏和沉浸材质，教务登录按网址读取普通与分区 Cookie。
 
 教务数据流：
@@ -125,7 +125,7 @@ HitaNEXT/
 ### 环境要求
 
 - DevEco Studio 5.0 或更新版本。
-- HarmonyOS NEXT SDK 26.0.0 或兼容版本。
+- HarmonyOS NEXT SDK 26.0.1。
 - 用于运行辅助脚本的 Node.js 环境。
 
 ### 使用 DevEco Studio
