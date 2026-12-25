@@ -356,3 +356,400 @@ test('TOTP rejects invalid secrets and times and sanitizes platform failures', a
     return true;
   });
 });
+
+function integrationHarness() {
+  const base = harness();
+  const prefData = new Map();
+  const appState = new Map();
+  const prefHooks = {};
+  const cache = new Map();
+  global.AppStorage = {
+    get: key => appState.get(key),
+    setOrCreate: (key, value) => appState.set(key, value)
+  };
+  const preferences = {
+    getPreferences: async () => ({
+      get: async (key, fallback) => prefData.has(key) ? prefData.get(key) : fallback,
+      put: async (key, value) => {
+        if (prefHooks.put) await prefHooks.put(key, value);
+        prefData.set(key, value);
+      },
+      delete: async key => {
+        if (prefHooks.delete) await prefHooks.delete(key);
+        prefData.delete(key);
+      },
+      flush: async () => {
+        if (prefHooks.flush) await prefHooks.flush();
+      }
+    })
+  };
+  const modules = {
+    '@kit.AssetStoreKit': { asset: base.asset },
+    '@kit.ArkData': { preferences },
+    '@kit.ArkTS': {
+      buffer: Buffer,
+      util: { TextEncoder: class { encodeInto(value) { return Buffer.from(value, 'utf8'); } } },
+      url: { URL: Object.assign(URL, { parseURL: URL.parse }) }
+    },
+    '@kit.BasicServicesKit': {},
+    '@kit.CryptoArchitectureKit': { cryptoFramework: {
+      createSymKeyGenerator: () => ({ convertKey: async blob => ({ data: Uint8Array.from(blob.data) }) }),
+      createMac: () => {
+        let mac;
+        return {
+          init: async key => { mac = crypto.createHmac('sha1', Buffer.from(key.data)); },
+          update: async blob => { mac.update(Buffer.from(blob.data)); },
+          doFinal: async () => ({ data: new Uint8Array(mac.digest()) })
+        };
+      }
+    } }
+  };
+  function load(file) {
+    let absolute = path.isAbsolute(file) ? file : path.join(root, file);
+    if (!absolute.endsWith('.ets')) absolute += '.ets';
+    if (cache.has(absolute)) return cache.get(absolute).exports;
+    const mod = { exports: {} };
+    cache.set(absolute, mod);
+    const compiled = ts.transpileModule(fs.readFileSync(absolute, 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
+    }).outputText;
+    new Function('require', 'module', 'exports', compiled)(name => {
+      if (Object.prototype.hasOwnProperty.call(modules, name)) return modules[name];
+      if (name.startsWith('@kit.')) return {};
+      return load(path.resolve(path.dirname(absolute), name));
+    }, mod, mod.exports);
+    return mod.exports;
+  }
+  const { EasCampus, EasSession } = load('feature/eas/EasSession');
+  const { EasSessionStore } = load('feature/eas/EasSessionStore');
+  const { EasCredentials, EasCredentialStore } = load('feature/eas/auth/EasCredentialStore');
+  const { EasAccess } = load('feature/eas/auth/EasAccess');
+  const { EasCas } = load('feature/eas/auth/EasCas');
+  const store = EasSessionStore.getInstance();
+  EasSessionStore.instance = store;
+  store.bindCredentialRemoval(
+    campus => EasCredentialStore.clear(campus),
+    async (campus, studentId) => {
+      const saved = await EasCredentialStore.load(campus, studentId);
+      return saved !== undefined ? () => EasCredentialStore.save(campus, saved) : undefined;
+    }
+  );
+  const initSession = async (opts = {}) => {
+    await store.init({});
+    const s = new EasSession();
+    s.campus = opts.campus ?? EasCampus.SHENZHEN;
+    s.stuId = opts.stuId ?? 'synthetic-sz-100';
+    s.webBaseUrl = opts.webBaseUrl ?? 'https://jw.hitsz.edu.cn';
+    s.demoMode = opts.demoMode ?? false;
+    s.webCookies.set('JSESSIONID', 'synthetic-session');
+    s.webCookies.set('route', 'synthetic-route');
+    await store.save(s);
+    return store.load(s.campus);
+  };
+  return {
+    state: base.state,
+    prefData,
+    prefHooks,
+    store,
+    EasCampus,
+    EasSession,
+    EasCredentials,
+    EasCredentialStore,
+    EasAccess,
+    EasCas,
+    initSession
+  };
+}
+
+test('first-time credential save rolls back AssetStore and Preferences on add, put, or flush failure', async () => {
+  for (const mode of ['add', 'put', 'flush']) {
+    const h = integrationHarness();
+    const session = await h.initSession();
+    const creds = new h.EasCredentials(session.stuId, 'first-pass', 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+    if (mode === 'add') {
+      h.state.hooks.add = async () => { throw platformError('add failed', 24000008); };
+    } else {
+      h.prefHooks[mode] = async () => { throw new Error(mode + ' failed'); };
+    }
+    await assert.rejects(
+      h.store.configureCredentials(session, () => h.EasCredentialStore.save(session.campus, creds), true),
+      mode === 'add' ? /教务凭据保存失败/ : /本机设置未能保存/
+    );
+    h.state.hooks.add = undefined;
+    h.prefHooks[mode] = undefined;
+    assert.equal(h.state.records.size, 0, mode + ': AssetStore must stay empty');
+    const after = await h.store.load(h.EasCampus.SHENZHEN);
+    assert.equal(after.credentialRevision, 0, mode);
+    assert.equal(after.trustDevice, false, mode);
+  }
+});
+
+test('updating credentials preserves original AssetStore and Preferences on read, add, put, or flush failure', async () => {
+  for (const mode of ['read', 'add', 'put', 'flush']) {
+    const h = integrationHarness();
+    const session = await h.initSession();
+    const original = new h.EasCredentials(session.stuId, 'original-pass', 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+    const updated = new h.EasCredentials(session.stuId, 'updated-pass', 'MZXW6YTBOI');
+    await h.store.configureCredentials(session, () => h.EasCredentialStore.save(session.campus, original), false);
+    const saved = await h.store.load(h.EasCampus.SHENZHEN);
+    assert.ok(saved.credentialRevision > 0);
+
+    if (mode === 'read') {
+      h.state.hooks.query = async () => { throw platformError('query failed', 24000001); };
+    } else if (mode === 'add') {
+      h.state.hooks.add = async () => { throw platformError('add failed', 24000008); };
+    } else if (mode === 'flush') {
+      h.prefHooks.flush = async () => {
+        h.prefHooks.flush = undefined;
+        throw new Error('flush failed');
+      };
+    } else {
+      h.prefHooks.put = async key => {
+        if (key === 'eas_session_SHENZHEN') {
+          h.prefHooks.put = undefined;
+          throw new Error('put failed');
+        }
+      };
+    }
+
+    await assert.rejects(
+      h.store.configureCredentials(saved, () => h.EasCredentialStore.save(saved.campus, updated), true),
+      mode === 'read' ? /教务凭据读取失败/ : mode === 'add' ? /教务凭据保存失败/ : /本机设置未能保存/
+    );
+    h.state.hooks.query = undefined;
+    h.state.hooks.add = undefined;
+    h.prefHooks[mode] = undefined;
+
+    const afterCreds = await h.EasCredentialStore.load(h.EasCampus.SHENZHEN, session.stuId);
+    assert.deepEqual(afterCreds, original, mode + ': original credentials must be preserved');
+    const afterSession = await h.store.load(h.EasCampus.SHENZHEN);
+    assert.equal(afterSession.credentialRevision, saved.credentialRevision, mode);
+    assert.equal(afterSession.trustDevice, false, mode);
+  }
+});
+
+test('deleting credentials preserves original AssetStore and Preferences on remove, put, or flush failure', async () => {
+  for (const mode of ['remove', 'put', 'flush']) {
+    const h = integrationHarness();
+    const session = await h.initSession();
+    const original = new h.EasCredentials(session.stuId, 'original-pass', 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+    await h.store.configureCredentials(session, () => h.EasCredentialStore.save(session.campus, original), true);
+    const saved = await h.store.load(h.EasCampus.SHENZHEN);
+    assert.equal(saved.trustDevice, true);
+
+    if (mode === 'remove') {
+      h.state.hooks.remove = async () => { throw platformError('remove failed', 24000008); };
+    } else if (mode === 'flush') {
+      h.prefHooks.flush = async () => {
+        h.prefHooks.flush = undefined;
+        throw new Error('flush failed');
+      };
+    } else {
+      h.prefHooks.put = async key => {
+        if (key === 'eas_session_SHENZHEN') {
+          h.prefHooks.put = undefined;
+          throw new Error('put failed');
+        }
+      };
+    }
+
+    await assert.rejects(
+      h.store.configureCredentials(saved, undefined),
+      mode === 'remove' ? /教务凭据清除失败/ : /本机设置未能保存/
+    );
+    h.state.hooks.remove = undefined;
+    h.prefHooks[mode] = undefined;
+
+    const afterCreds = await h.EasCredentialStore.load(h.EasCampus.SHENZHEN, session.stuId);
+    assert.deepEqual(afterCreds, original, mode + ': deleted credentials must be restored');
+    const afterSession = await h.store.load(h.EasCampus.SHENZHEN);
+    assert.equal(afterSession.credentialRevision, saved.credentialRevision, mode);
+    assert.equal(afterSession.trustDevice, true, mode);
+  }
+});
+
+test('updateCredentialTrustDevice bumps revision without rewriting AssetStore and rolls back on put/flush failure', async () => {
+  const h = integrationHarness();
+  const session = await h.initSession();
+  const original = new h.EasCredentials(session.stuId, 'original-pass', 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+  await h.store.configureCredentials(session, () => h.EasCredentialStore.save(session.campus, original), false);
+  const saved = await h.store.load(h.EasCampus.SHENZHEN);
+  const addsBefore = h.state.calls.add.length;
+
+  await h.store.updateCredentialTrustDevice(saved, true);
+  assert.equal(h.state.calls.add.length, addsBefore, 'AssetStore must not be rewritten');
+  const enabled = await h.store.load(h.EasCampus.SHENZHEN);
+  assert.equal(enabled.trustDevice, true);
+  assert.ok(enabled.credentialRevision > saved.credentialRevision);
+
+  for (const mode of ['put', 'flush']) {
+    h.prefHooks[mode] = async () => {
+      h.prefHooks[mode] = undefined;
+      throw new Error(mode + ' failed');
+    };
+    await assert.rejects(h.store.updateCredentialTrustDevice(enabled, false), /本机设置未能保存/);
+    const afterFail = await h.store.load(h.EasCampus.SHENZHEN);
+    assert.equal(afterFail.credentialRevision, enabled.credentialRevision, mode);
+    assert.equal(afterFail.trustDevice, true, mode);
+    assert.equal(h.state.calls.add.length, addsBefore, mode);
+  }
+});
+
+test('EasSession trustDevice defaults to false, persists only for configured Shenzhen sessions, and resets on account change', async () => {
+  const h = integrationHarness();
+  const sz = await h.initSession();
+  assert.equal(sz.trustDevice, false);
+  const creds = new h.EasCredentials(sz.stuId, 'pass-1', '');
+  await h.store.configureCredentials(sz, () => h.EasCredentialStore.save(sz.campus, creds), true);
+  const saved = await h.store.load(h.EasCampus.SHENZHEN);
+  assert.equal(saved.trustDevice, true);
+
+  // Silent renewal inherits trustDevice for the same account.
+  const renewed = h.EasSession.decode(saved.encode());
+  renewed.webCookies.set('JSESSIONID', 'renewed');
+  assert.equal(await h.store.save(renewed, saved), true);
+  assert.equal((await h.store.load(h.EasCampus.SHENZHEN)).trustDevice, true);
+
+  // Non-Shenzhen, demo, or unconfigured sessions never serialize or restore trustDevice.
+  const rawBenbu = JSON.parse(saved.encode());
+  rawBenbu.campus = h.EasCampus.BENBU;
+  assert.equal(h.EasSession.decode(JSON.stringify(rawBenbu)).trustDevice, false);
+  const rawDemo = JSON.parse(saved.encode());
+  rawDemo.demoMode = true;
+  assert.equal(h.EasSession.decode(JSON.stringify(rawDemo)).trustDevice, false);
+  const rawNoRev = JSON.parse(saved.encode());
+  delete rawNoRev.credentialRevision;
+  assert.equal(h.EasSession.decode(JSON.stringify(rawNoRev)).trustDevice, false);
+
+  // Switching student id clears binding and resets trustDevice.
+  const other = new h.EasSession();
+  other.campus = h.EasCampus.SHENZHEN;
+  other.stuId = 'other-student';
+  other.webBaseUrl = 'https://jw.hitsz.edu.cn';
+  other.webCookies.set('JSESSIONID', 'other');
+  assert.equal(await h.store.save(other), true);
+  const loadedOther = await h.store.load(h.EasCampus.SHENZHEN);
+  assert.equal(loadedOther.credentialRevision, 0);
+  assert.equal(loadedOther.trustDevice, false);
+});
+
+function runTrustDialogScript(script, address, bodyText, buttons) {
+  const makeEl = (label, form = null) => ({
+    innerText: label,
+    textContent: label,
+    value: '',
+    disabled: false,
+    readOnly: false,
+    form,
+    clicked: 0,
+    getClientRects: () => [{}],
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    matches: () => false,
+    click() { this.clicked++; }
+  });
+  const buttonEls = buttons.map(label => makeEl(label));
+  const dialog = {
+    innerText: bodyText,
+    textContent: bodyText,
+    getClientRects: () => [{}],
+    querySelectorAll: selector => selector.includes('button') ? buttonEls : []
+  };
+  const doc = {
+    baseURI: address,
+    body: { innerText: bodyText },
+    querySelectorAll: selector => {
+      if (selector.includes('trust-device-content')) return buttons.length > 0 ? [dialog] : [];
+      return [];
+    }
+  };
+  const pageUrl = new URL(address);
+  const win = { top: null };
+  win.top = win;
+  const result = new Function('window', 'location', 'document', 'getComputedStyle', 'URL', 'Event',
+    'return ' + script)(
+    win,
+    { href: address, pathname: pageUrl.pathname, origin: pageUrl.origin },
+    doc,
+    () => ({ visibility: 'visible' }),
+    URL,
+    class {}
+  );
+  return { result, clicks: buttonEls.map(b => b.clicked) };
+}
+
+test('EasCas stops on trust dialogs when trustDevice is false and clicks only after OTP when true', async () => {
+  const address = 'https://ids.hit.edu.cn/authserver/reAuthCheck/reAuthLoginView.do';
+  const makeWeb = (onScript) => ({
+    getUrl: () => address,
+    runJavaScript: async script => JSON.stringify(onScript(script))
+  });
+
+  // trustDevice = false: stops immediately on trust dialog and on body text without clicking.
+  {
+    const h = integrationHarness();
+    h.EasAccess.visible(true);
+    const session = await h.initSession();
+    const creds = new h.EasCredentials(session.stuId, 'pass-1', 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+    await h.store.configureCredentials(session, () => h.EasCredentialStore.save(session.campus, creds), false);
+    const saved = await h.store.load(h.EasCampus.SHENZHEN);
+    const active = h.EasAccess.capture(h.EasCampus.SHENZHEN);
+    const cas = new h.EasCas(saved, active);
+    cas.origin = 'https://ids.hit.edu.cn';
+    cas.attempted.add('otp');
+    const clicksSeen = [];
+    const web = makeWeb(script => {
+      const outcome = runTrustDialogScript(script, address, '是否信任此设备？', ['信任此设备', '不信任']);
+      clicksSeen.push(outcome.clicks);
+      return outcome.result;
+    });
+    assert.equal(await cas.advance(web, address, () => true), false);
+    assert.deepEqual(clicksSeen, [[0, 0]]);
+
+    const textOnlyOutcome = [];
+    const textWeb = makeWeb(script => {
+      const outcome = runTrustDialogScript(script, address, '是否信任此设备？', []);
+      textOnlyOutcome.push(outcome.result);
+      return outcome.result;
+    });
+    assert.equal(await cas.advance(textWeb, address, () => true), false);
+    assert.deepEqual(textOnlyOutcome, ['stop']);
+  }
+
+  // trustDevice = true: never clicks before OTP; clicks unique trust button once after OTP.
+  {
+    const h = integrationHarness();
+    h.EasAccess.visible(true);
+    const session = await h.initSession();
+    const creds = new h.EasCredentials(session.stuId, 'pass-1', 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+    await h.store.configureCredentials(session, () => h.EasCredentialStore.save(session.campus, creds), true);
+    const saved = await h.store.load(h.EasCampus.SHENZHEN);
+    const active = h.EasAccess.capture(h.EasCampus.SHENZHEN);
+    const cas = new h.EasCas(saved, active);
+    cas.origin = 'https://ids.hit.edu.cn';
+    const buttonClicks = [0, 0];
+    const web = makeWeb(script => {
+      const outcome = runTrustDialogScript(script, address, '是否信任此设备？', ['信任此设备', '不信任']);
+      outcome.clicks.forEach((c, idx) => { buttonClicks[idx] += c; });
+      return outcome.result;
+    });
+    // Before OTP submission: must refuse.
+    assert.equal(await cas.advance(web, address, () => true), false);
+    assert.deepEqual(buttonClicks, [0, 0]);
+    // After OTP submission: clicks the unique trust button once.
+    cas.attempted.add('otp');
+    assert.equal(await cas.advance(web, address, () => true), true);
+    assert.deepEqual(buttonClicks, [1, 0]);
+    // If store's trustDevice changes mid-flow to false, refuses to click.
+    const cas2 = new h.EasCas(saved, active);
+    cas2.origin = 'https://ids.hit.edu.cn';
+    cas2.attempted.add('otp');
+    await h.store.updateCredentialTrustDevice(saved, false);
+    const active2 = h.EasAccess.capture(h.EasCampus.SHENZHEN);
+    const cas3 = new h.EasCas(saved, active2);
+    cas3.origin = 'https://ids.hit.edu.cn';
+    cas3.attempted.add('otp');
+    assert.equal(await cas3.advance(web, address, () => true), false);
+    assert.deepEqual(buttonClicks, [1, 0]);
+  }
+});

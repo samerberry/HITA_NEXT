@@ -273,6 +273,176 @@ test('missing local cookies never pass session invalid to renewal', async () => 
   assert.equal(calls[0], undefined, 'missing cookies must never authorize credential submission');
 });
 
+test('fast background and foreground while probe is in-flight runs follow-up check and renews after 401', async () => {
+  const h = setup();
+  h.EasAccess.visible(true);
+  await h.saveRaw(h.makeSession());
+  let releaseProbe;
+  let probes = 0;
+  const renews = [];
+  h.EasApiClient.doHttp = async (url, _method, headers) => {
+    if (url.endsWith('/authentication/main') && !headers.has('Cookie')) {
+      return response('<title>教务</title>', 200);
+    }
+    probes++;
+    return new Promise(r => { releaseProbe = r; });
+  };
+  h.EasSessionRenewal.getInstance().attach(async (campus, _type, base, _onInteraction, expected, active) => {
+    renews.push({ isActive: active(), stuId: expected?.stuId, loginExpired: expected?.loginExpired });
+    const fresh = h.makeSession({ jsession: 'fresh-cookie-value', webBaseUrl: base });
+    fresh.campus = campus;
+    fresh.webCookies.set('SESSION', 'fresh-session-value');
+    return fresh;
+  }, true);
+
+  h.EasSessionWatch.enterForeground();
+  await flush();
+  assert.equal(probes, 1);
+
+  h.EasSessionWatch.leaveForeground();
+  h.EasAccess.visible(false);
+  h.EasAccess.visible(true);
+  h.EasSessionWatch.enterForeground();
+
+  releaseProbe(response('', 401));
+  await flush();
+  assert.equal(probes, 1);
+  assert.deepEqual(renews, [{ isActive: true, stuId: 'fixture-student', loginExpired: true }]);
+  const stored = await h.store.load(h.EasCampus.SHENZHEN);
+  assert.equal(stored.loginExpired, false);
+  assert.equal(stored.webCookies.get('JSESSIONID'), 'fresh-cookie-value');
+});
+
+test('fast background and foreground while probe returns 200 or 503 runs exactly one follow-up check', async () => {
+  for (const resp of [response(shenzhenTerms, 200), response('down', 503)]) {
+    const h = setup();
+    h.EasAccess.visible(true);
+    await h.saveRaw(h.makeSession());
+    let releaseFirst;
+    let probes = 0;
+    h.EasApiClient.doHttp = async () => {
+      probes++;
+      if (probes === 1) return new Promise(r => { releaseFirst = r; });
+      return resp;
+    };
+    h.EasSessionWatch.enterForeground();
+    await flush();
+    h.EasSessionWatch.leaveForeground();
+    h.EasAccess.visible(false);
+    h.EasAccess.visible(true);
+    h.EasSessionWatch.enterForeground();
+    releaseFirst(resp);
+    await flush();
+    assert.equal(probes, 2);
+  }
+});
+
+test('rapid enter-leave-enter-leave before probe settles schedules no background work until next foreground', async () => {
+  const h = setup();
+  h.EasAccess.visible(true);
+  await h.saveRaw(h.makeSession());
+  let releaseFirst;
+  let probes = 0;
+  let renews = 0;
+  h.EasApiClient.doHttp = async () => {
+    probes++;
+    if (probes === 1) return new Promise(r => { releaseFirst = r; });
+    return response(shenzhenTerms, 200);
+  };
+  h.EasSessionRenewal.getInstance().renew = async () => { renews++; return true; };
+
+  h.EasSessionWatch.enterForeground();
+  await flush();
+  h.EasSessionWatch.leaveForeground();
+  h.EasAccess.visible(false);
+  h.EasAccess.visible(true);
+  h.EasSessionWatch.enterForeground();
+  h.EasSessionWatch.leaveForeground();
+  h.EasAccess.visible(false);
+
+  releaseFirst(response('', 401));
+  await flush();
+  assert.equal(probes, 1);
+  assert.equal(renews, 0);
+
+  h.EasAccess.visible(true);
+  h.EasSessionWatch.enterForeground();
+  await flush();
+  assert.equal(probes, 1);
+  assert.equal(renews, 1);
+});
+
+test('duplicate enterForeground in the new foreground cycle triggers only one follow-up check', async () => {
+  const h = setup();
+  h.EasAccess.visible(true);
+  await h.saveRaw(h.makeSession());
+  let releaseFirst;
+  let probes = 0;
+  h.EasApiClient.doHttp = async () => {
+    probes++;
+    if (probes === 1) return new Promise(r => { releaseFirst = r; });
+    return response(shenzhenTerms, 200);
+  };
+  h.EasSessionWatch.enterForeground();
+  await flush();
+  h.EasSessionWatch.leaveForeground();
+  h.EasAccess.visible(false);
+  h.EasAccess.visible(true);
+  h.EasSessionWatch.enterForeground();
+  h.EasSessionWatch.enterForeground();
+  releaseFirst(response(shenzhenTerms, 200));
+  await flush();
+  assert.equal(probes, 2);
+});
+
+test('fast leave and enter during Stage 2 renewal retries fresh renewal with active foreground scope', async () => {
+  const h = setup();
+  h.EasAccess.visible(true);
+  await h.saveRaw(h.makeSession({ loginExpired: true }));
+  let releaseFirst;
+  let attempts = 0;
+  const results = [];
+  h.EasApiClient.doHttp = async (url, _method, headers) => {
+    if (url.endsWith('/authentication/main') && !headers.has('Cookie')) {
+      return response('<title>教务</title>', 200);
+    }
+    return response('', 0);
+  };
+  h.EasSessionRenewal.getInstance().attach(async (campus, _type, base, _onInteraction, expected, active) => {
+    const attempt = ++attempts;
+    if (attempt === 1) {
+      await new Promise(r => { releaseFirst = r; });
+      results.push({ attempt, active: active() });
+      return undefined;
+    }
+    results.push({ attempt, active: active(), stuId: expected?.stuId });
+    const fresh = h.makeSession({ jsession: 'renewed-after-flap', webBaseUrl: base });
+    fresh.campus = campus;
+    fresh.webCookies.set('SESSION', 'renewed-after-flap-session');
+    return fresh;
+  }, true);
+
+  h.EasSessionWatch.enterForeground();
+  await flush();
+  assert.equal(attempts, 1);
+
+  h.EasSessionWatch.leaveForeground();
+  h.EasAccess.visible(false);
+  h.EasAccess.visible(true);
+  h.EasSessionWatch.enterForeground();
+
+  releaseFirst();
+  await flush();
+  assert.equal(attempts, 2);
+  assert.deepEqual(results, [
+    { attempt: 1, active: false },
+    { attempt: 2, active: true, stuId: 'fixture-student' }
+  ]);
+  const stored = await h.store.load(h.EasCampus.SHENZHEN);
+  assert.equal(stored.loginExpired, false);
+  assert.equal(stored.webCookies.get('JSESSIONID'), 'renewed-after-flap');
+});
+
 test('a fast foreground return queues exactly one fresh check after an obsolete 401',async()=>{
   const h=setup();
   await h.saveRaw(h.makeSession());
@@ -297,37 +467,4 @@ test('browsing another campus affects the sheet only, not timetable or business 
   assert.equal(await h.store.loadSheetCampus(),h.EasCampus.WEIHAI);
   assert.equal(await h.store.loadLastCampus(),h.EasCampus.SHENZHEN);
   assert.equal((await h.store.loadPreferred()).stuId,s.stuId);
-});
-
-test('preference failures preserve the prior binding on create, update and deletion',async()=>{
-  for(const action of ['create','update','delete']) {
-    for(const op of ['put','flush']) {
-      const h=setup();
-      const s=h.makeSession({credentialRevision:action==='create'?0:7});
-      await h.saveRaw(s);
-      let changes=0;
-      h.store.bindCredentialRemoval(async()=>{changes++;});
-      const original=h.store.store[op];
-      let fail=true;
-      h.store.store[op]=async(...args)=>{if(fail){fail=false;throw Error('storage');}return original(...args);};
-      await assert.rejects(h.store.configureCredentials(s,action==='delete'?undefined:async()=>{changes++;}));
-      assert.equal(changes,0);
-      assert.equal((await h.store.load(s.campus)).credentialRevision,s.credentialRevision);
-    }
-  }
-});
-
-test('asset failure rolls settings back; trust is disabled by default and clears on deletion',async()=>{
-  const h=setup();
-  const s=h.makeSession({credentialRevision:0});
-  await h.saveRaw(s);
-  h.store.bindCredentialRemoval(async()=>{});
-  await assert.rejects(h.store.configureCredentials(s,async()=>{throw Error('asset');},true));
-  assert.equal((await h.store.load(s.campus)).credentialRevision,0);
-  assert.equal((await h.store.load(s.campus)).trustDevice,false);
-  await h.store.configureCredentials(s,async()=>{},true);
-  const enabled=await h.store.load(s.campus);
-  assert.equal(enabled.trustDevice,true);
-  await h.store.configureCredentials(enabled);
-  assert.equal((await h.store.load(s.campus)).trustDevice,false);
 });

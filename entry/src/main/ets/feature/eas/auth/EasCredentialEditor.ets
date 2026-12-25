@@ -32,18 +32,23 @@ export struct EasCredentialEditor {
   @Prop @Watch('resetState') studentId: string = '';
   @Prop @Watch('resetState') sessionGeneration: number = 0;
   @Prop @Watch('resetState') credentialRevision: number = 0;
-  @Prop savedTrust: boolean = false;
-  @State private trustDevice: boolean = false;
-  @Require onChange: (studentId: string, generation: number, revision: number,
-    credentials?: EasCredentials, trustDevice?: boolean) => Promise<void> = async () => {};
+  @Prop @Watch('resetState') trustDevice: boolean = false;
+  @Require onSave: (studentId: string, generation: number, revision: number, trustDevice: boolean,
+    credentials?: EasCredentials) => Promise<void> = async () => {};
+  @Require onDelete: (studentId: string, generation: number, revision: number) => Promise<void> = async () => {};
   onEditing: (editing: boolean) => void = () => {};
 
   @State private expanded: boolean = false;
   @State private password: string = '';
   @State private totpSecret: string = '';
+  @State private trustDeviceDraft: boolean = false;
   @State private busyAction: number = ACTION_NONE;
   @State private errorText: string = '';
   private revision: number = 0;
+
+  aboutToAppear(): void {
+    this.trustDeviceDraft = this.trustDevice;
+  }
 
   aboutToDisappear(): void {
     this.resetState();
@@ -54,6 +59,7 @@ export struct EasCredentialEditor {
     this.expanded = false;
     this.password = '';
     this.totpSecret = '';
+    this.trustDeviceDraft = this.trustDevice;
     this.busyAction = ACTION_NONE;
     this.errorText = '';
     this.onEditing(false);
@@ -64,7 +70,7 @@ export struct EasCredentialEditor {
     if (this.expanded) {
       this.resetState();
     } else {
-      this.trustDevice = this.savedTrust;
+      this.trustDeviceDraft = this.trustDevice;
       this.expanded = true;
       this.onEditing(true);
     }
@@ -73,13 +79,14 @@ export struct EasCredentialEditor {
   private async update(action: number): Promise<void> {
     if (!this.expanded || this.busyAction !== ACTION_NONE || !this.studentId.trim()) return;
     const secret: string = this.totpSecret.trim();
+    const trustChanged: boolean = this.trustDeviceDraft !== this.trustDevice;
     if (action === ACTION_SAVE) {
       if (secret && !isValidTotpSecret(secret)) {
         this.errorText = '请输入有效的 Base32 密钥，或留空';
         return;
       }
-      if (this.credentialRevision > 0 && !this.password && !secret && this.trustDevice === this.savedTrust) {
-        this.errorText = '请输入要更新的密码或 TOTP 密钥';
+      if (this.credentialRevision > 0 && !this.password && !secret && !trustChanged) {
+        this.errorText = '请输入要更新的密码或 TOTP 密钥，或调整设备信任设置';
         return;
       }
     }
@@ -88,29 +95,28 @@ export struct EasCredentialEditor {
     this.errorText = '';
     try {
       if (action === ACTION_SAVE) {
-        let passwordToSave: string = this.password;
-        let secretToSave: string = secret;
-        if (this.credentialRevision > 0 && (!passwordToSave || !secretToSave)) {
-          const existing: EasCredentials | undefined = await EasCredentialStore.load(EasCampus.SHENZHEN, this.studentId);
-          if (revision !== this.revision || !this.expanded) return;
-          if (!existing) throw new Error('未读取到原有凭据，请解锁后重试');
-          if (!passwordToSave) passwordToSave = existing.password;
-          if (!secretToSave) secretToSave = existing.totpSecret;
+        if (this.credentialRevision > 0 && !this.password && !secret) {
+          await this.onSave(this.studentId, this.sessionGeneration, this.credentialRevision,
+            this.trustDeviceDraft, undefined);
+        } else {
+          let passwordToSave: string = this.password;
+          let secretToSave: string = secret;
+          if (this.credentialRevision > 0 && (!passwordToSave || !secretToSave)) {
+            const existing: EasCredentials | undefined = await EasCredentialStore.load(EasCampus.SHENZHEN, this.studentId);
+            if (!passwordToSave) passwordToSave = existing?.password ?? '';
+            if (!secretToSave) secretToSave = existing?.totpSecret ?? '';
+          }
+          if (!passwordToSave) {
+            this.errorText = '请输入统一认证密码';
+            this.busyAction = ACTION_NONE;
+            return;
+          }
+          const credentials = new EasCredentials(this.studentId, passwordToSave, secretToSave);
+          await this.onSave(this.studentId, this.sessionGeneration, this.credentialRevision,
+            this.trustDeviceDraft, credentials);
         }
-        if (!passwordToSave) {
-          this.errorText = '请输入统一认证密码';
-          this.busyAction = ACTION_NONE;
-          return;
-        }
-        if (this.trustDevice && !secretToSave) {
-          this.errorText = '自动信任本设备需要先设置 TOTP 密钥';
-          this.busyAction = ACTION_NONE;
-          return;
-        }
-        const credentials = new EasCredentials(this.studentId, passwordToSave, secretToSave);
-        await this.onChange(this.studentId, this.sessionGeneration, this.credentialRevision, credentials, this.trustDevice && !!secretToSave);
       } else {
-        await this.onChange(this.studentId, this.sessionGeneration, this.credentialRevision, undefined);
+        await this.onDelete(this.studentId, this.sessionGeneration, this.credentialRevision);
       }
       if (this.revision === revision) this.resetState();
     } catch (_) {
@@ -125,7 +131,9 @@ export struct EasCredentialEditor {
       HitaListRow({
         symbol: $r('sys.symbol.lock_shield'),
         title: '本机自动重登录',
-        subtitle: this.credentialRevision > 0 ? '已保存，展开可更新或删除' : '未配置，展开可手动设置',
+        subtitle: this.credentialRevision > 0 ?
+          (this.trustDevice ? '已保存 · 自动信任本设备' : '已保存，展开可更新或删除') :
+          '未配置，展开可手动设置',
         accessory: HitaRowAccessory.DISCLOSURE,
         expanded: this.expanded,
         disabled: this.busyAction !== ACTION_NONE,
@@ -202,14 +210,38 @@ export struct EasCredentialEditor {
           .width('100%')
           .alignItems(VerticalAlign.Top);
 
-          Row({ space: HitaDesign.gap }) {
-            Text('动态码验证后自动信任本设备').fontSize(HitaDesign.body).fontColor(HitaColors.onSurface).layoutWeight(1)
-            Toggle({ type: ToggleType.Switch, isOn: this.trustDevice })
-              .enabled(this.busyAction === ACTION_NONE)
-              .onChange((value: boolean) => { this.trustDevice = value; })
-          }.width('100%')
+          Row({ space: HitaDesign.spaceXs }) {
+            Column({ space: HitaDesign.space2xs }) {
+              Text('自动信任本设备')
+                .fontSize(HitaDesign.caption)
+                .fontColor(HitaColors.onSurface)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis });
+              Text('提交动态码后如校方询问，自动选择信任本设备')
+                .fontSize(HitaDesign.label)
+                .fontColor(HitaColors.onSurfaceVariant);
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start);
 
-          Text('仅在前台打开应用或查询深圳教务且认证失效时使用。开启信任后，校方可能减少后续验证。密码与密钥保存在本机，不参与备份。更新时留空一项会保留已保存的原值；如需清除请使用删除。')
+            Toggle({ type: ToggleType.Switch, isOn: this.trustDeviceDraft })
+              .selectedColor(HitaColors.primary)
+              .enabled(this.busyAction === ACTION_NONE)
+              .accessibilityText('自动信任本设备')
+              .onChange((enabled: boolean) => {
+                this.trustDeviceDraft = enabled;
+                this.errorText = '';
+              });
+          }
+          .width('100%')
+          .constraintSize({ minHeight: HitaDesign.minTouchTarget })
+          .padding({ left: HitaDesign.spaceSm, right: HitaDesign.spaceSm,
+            top: HitaDesign.spaceXs, bottom: HitaDesign.spaceXs })
+          .borderRadius(HitaDesign.fieldRadius)
+          .backgroundColor($r('app.color.hita_control'))
+          .alignItems(VerticalAlign.Center);
+
+          Text('仅在前台打开应用或查询深圳教务且认证失效时使用。默认不自动信任本设备，仅在开启上方开关后才会确认校方的设备信任提示。密码与密钥保存在本机，不参与备份。更新时留空一项会保留已保存的原值；如需清除请使用删除。')
             .fontSize(HitaDesign.caption)
             .fontColor(HitaColors.onSurfaceVariant)
             .width('100%');

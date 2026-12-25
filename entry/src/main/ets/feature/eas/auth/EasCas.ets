@@ -34,11 +34,13 @@ export function trustedEasCas(campus: EasCampus, address: string, previousOrigin
 
 // 先无凭据识别 DOM。提交脚本在同一个 JS 任务内重新检查地址、表单、校验提示与提交目标。
 // 只把当前步骤需要的值交给学校页面，永远不把 TOTP 种子放到网页里。
-function casScript(address: string, step: string = '', account: string = '', value: string = ''): string {
+function casScript(address: string, step: string = '', account: string = '', value: string = '',
+  allowTrust: boolean = false): string {
   return `(function() {
     'use strict';
     if (window !== window.top || location.href !== ${JSON.stringify(address)}) return 'stop';
     const step = ${JSON.stringify(step)};
+    const allowTrust = ${allowTrust ? 'true' : 'false'};
     const visible = e => !!e && e.getClientRects().length && getComputedStyle(e).visibility === 'visible';
     const enabled = e => visible(e) && !e.disabled && !e.readOnly && e.getAttribute('aria-disabled') !== 'true';
     const find = (selector, root = document) => Array.from(root.querySelectorAll(selector)).find(visible);
@@ -74,7 +76,7 @@ function casScript(address: string, step: string = '', account: string = '', val
       'dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"],.layui-layer-dialog,.layui-layer-page,.modal,.el-message-box,.trust-device-content'
     )).filter(e => visible(e) && devicePrompt.test(normalize(e.innerText || e.textContent)));
     if (dialogs.length) {
-      if (!location.pathname.startsWith('/authserver/reAuthCheck/') || (step && step !== 'trust') ||
+      if (!allowTrust || !location.pathname.startsWith('/authserver/reAuthCheck/') || (step && step !== 'trust') ||
         find('input[name="smsCode"],input[name="mobileCode"],input[name="captcha"],#sliderCaptchaDiv > *') ||
         find('#showErrorTip,.auth-error,.error-tip,[role="alert"]')?.textContent.trim()) return 'stop';
       const trustLabel = /^(信任|信任设备|信任(?:此|本|当前|该|这台)设备|设为可信设备|记住(?:此|本|当前|该|这台)?设备|trustthisdevice|rememberthisdevice)$/i;
@@ -89,7 +91,7 @@ function casScript(address: string, step: string = '', account: string = '', val
       choice.click();
       return 'sent';
     }
-    if (!step && devicePrompt.test(normalize(document.body.innerText))) return 'wait';
+    if (!step && allowTrust && devicePrompt.test(normalize(document.body.innerText))) return 'wait';
     if (blocked()) return 'stop';
     const code = find('input#otpCode,input[name="otpCode"]');
     // 校方可将唯一的令牌选项折叠在“更多”菜单里，不向通用 dynamicCode 输入框写入数据。
@@ -179,6 +181,7 @@ export class EasCas {
     return this.active() && !!saved && !saved.demoMode &&
       saved.sessionGeneration === this.expected.sessionGeneration &&
       saved.credentialRevision === this.expected.credentialRevision &&
+      saved.trustDevice === this.expected.trustDevice &&
       saved.stuId === this.expected.stuId && saved.getStudentType() === this.expected.getStudentType();
   }
 
@@ -190,14 +193,15 @@ export class EasCas {
       const page = url.URL.parseURL(address);
       if (this.origin && this.origin !== page.origin) return false;
       this.origin = page.origin;
-      const step = resultOf(await web.runJavaScript(casScript(address)));
+      const step = resultOf(await web.runJavaScript(casScript(address, '', '', '', this.expected.trustDevice)));
       if (!ready()) return false;
       if (step === 'wait' || this.attempted.has(step)) return ++this.unchanged < 20;
       if (step === 'trust') {
-        if (!this.expected.trustDevice || !this.attempted.has('otp') || !await this.current() || !ready() || this.attempted.has(step)) return false;
+        if (!this.expected.trustDevice || !this.attempted.has('otp') || !await this.current() || !ready() ||
+          this.attempted.has(step)) return false;
         this.attempted.add(step);
         this.unchanged = 0;
-        return resultOf(await web.runJavaScript(casScript(address, step))) === 'sent';
+        return resultOf(await web.runJavaScript(casScript(address, step, '', '', true))) === 'sent';
       }
       if (!['password', 'select', 'otp'].includes(step) || this.attempted.has('otp') ||
         (step === 'password' && this.attempted.has('select')) || !await this.current()) return false;
@@ -214,7 +218,8 @@ export class EasCas {
       if (step === 'otp' && Math.floor(Date.now() / 30000) !== Math.floor(now / 30000)) return true;
       this.unchanged = 0;
       this.attempted.add(step);
-      const script = casScript(address, step, step === 'password' ? data.studentId : '', value);
+      const script = casScript(address, step, step === 'password' ? data.studentId : '', value,
+        this.expected.trustDevice);
       return resultOf(await web.runJavaScript(script)) === 'sent';
     } catch (_) {
       return false;

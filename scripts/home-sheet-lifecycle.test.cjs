@@ -35,8 +35,10 @@ function harness() {
     verify: async () => Status.CONNECTED
   };
   const store = {
+    async loadLastCampus() { assert.fail('Home sheet must not read eas_last_campus'); },
+    async setLastCampus() { assert.fail('Home sheet must not mutate eas_last_campus'); },
     async loadSheetCampus() { state.lastReads++; return state.loadLast(); },
-    async setSheetCampus(campus) { state.lastSet = campus; },
+    async setSheetCampus(campus) { state.sheetSet = campus; },
     async load(campus) { state.reads++; return state.load(campus); },
     async clear(campus) { return state.clear(campus); }
   };
@@ -711,4 +713,27 @@ test('successful demo login closes the account sheet and imports its local timet
   assert.equal(imports, 1);
   page.onSessionLoggedIn('WEIHAI', { campus: 'WEIHAI', demoMode: true });
   assert.equal(imports, 1);
+});
+
+test('switching campus in the account sheet uses sheet preference without touching last logged-in campus', async () => {
+  const { page, state } = harness();
+  state.load = async campus => campus === 'SHENZHEN' ? { campus, name: 'Shenzhen' } : undefined;
+  page.sessionInfo = { campus: 'SHENZHEN', name: 'Shenzhen' };
+  await page.openSessionSheet();
+  assert.equal(page.sessionSheetCampus, 'SHENZHEN');
+  await page.selectSessionCampus('WEIHAI');
+  assert.equal(state.sheetSet, 'WEIHAI');
+  await page.selectSessionCampus('BENBU');
+  assert.equal(state.sheetSet, 'BENBU');
+  page.willDisappear();
+  page.didDisappear();
+  await page.openSessionSheet();
+  assert.equal(page.sessionSheetCampus, 'SHENZHEN');
+  assert.equal(page.sessionSheetInfo.campus, 'SHENZHEN');
+  page.willDisappear();
+  page.didDisappear();
+  page.sessionInfo = undefined;
+  state.loadLast = async () => 'WEIHAI';
+  await page.openSessionSheet();
+  assert.equal(page.sessionSheetCampus, 'WEIHAI');
 });
