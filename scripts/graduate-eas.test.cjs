@@ -27,11 +27,13 @@ function load(file) {
   new Function('require', 'module', 'exports', js)(req, mod, mod.exports);
   return mod.exports;
 }
-const { BenbuGraduateData: Benbu } = load('feature/eas/data/BenbuGraduateData.ets');
+const { BenbuGraduateData: Benbu, BenbuGcourseBridgeNeededError } = load('feature/eas/data/BenbuGraduateData.ets');
+const { isBenbuGcourseNoAuthPage } = load('feature/eas/EasSessionStatus.ets');
 const { WeihaiGraduateRecords: Weihai } = load('feature/eas/data/WeihaiGraduateRecords.ets');
 const { EasApiClient: Client } = load('feature/eas/EasApiClient.ets');
 const { EasSession, EasCampus } = load('feature/eas/EasSession.ets');
 const { EasCampusUrls } = load('feature/eas/webLogin/EasWebLoginConfig.ets');
+const { localScoreStatistics } = load('feature/eas/data/ScoreData.ets');
 const { EasTermItem } = load('feature/eas/model/EasModels.ets');
 const { ExamSchedule } = load('feature/eas/ExamSchedule.ets');
 
@@ -152,10 +154,181 @@ test('Benbu grad bridges through school course host and keeps its session separa
     assert.equal((await client.courses(value, currentTerm())).length, 3);
     assert.equal(requests.length, 5);
     assert.equal(value.webCookies.get('JSESSIONID'), 'portal-session');
+    assert.equal(value.gcourseCookies.get('JSESSIONID'), 'course-session');
     const unexpected = new Benbu({ request: async (_session, _config, endpoint) =>
       endpoint.includes('getXsJbxx') ? reply(profile) : reply('', 302, 'https://example.invalid/') });
-    await assert.rejects(unexpected.courses(value, currentTerm()), /课程系统连接失败/);
+    await assert.rejects(unexpected.courses(session(EasCampus.BENBU), currentTerm()), /课程系统连接失败/);
     assert.equal(requests.length, 5);
+  } finally {
+    Client.doHttp = original;
+  }
+});
+
+test('Benbu graduate requests use rcp first-hop for 302 redirects and carry gateway cookies across hosts', async () => {
+  const base = EasCampusUrls.GRADUATE_BASE;
+  const loginHop = origin + '/course-sso?ticket=fixture';
+  const resultsPage = origin + '/xscjb/queryXscjbByXh?xh=SYNTH101';
+  const gradeTable = '<table><tr><th>课程名称</th><th>成绩</th></tr><tr><td>甲</td><td>85</td></tr></table>';
+  const responses = new Map([
+    [base + '/yjsgl/common/getXsJbxx?sf_request_type=ajax', [200, {}, JSON.stringify(profile)]],
+    [base + '/yjsgl/outInterface/grkb', [302, { Location: loginHop }, '']],
+    [base + '/yjsgl/outInterface/cjcx?xh=SYNTH101', [302, { Location: loginHop }, '']],
+    [loginHop, [302, { Location: '/course-home', 'Set-Cookie': ['JSESSIONID=course-session; Path=/'] }, '']],
+    [origin + '/course-home', [200, {}, '<html>课程系统</html>']],
+    [origin + '/kbgl/queryXsckcb?xh=SYNTH101&xnxq=2026-20271&ys=1', [200, {}, JSON.stringify({ data: [monday] })]],
+    [resultsPage, [200, {}, gradeTable]]
+  ]);
+  const calls = [];
+  http.RequestMethod = { GET: 'GET', POST: 'POST' };
+  http.HttpDataType = { STRING: 'STRING' };
+  http.createHttp = () => ({
+    async request(url, options) {
+      const [responseCode, header, result] = responses.get(url);
+      if (responseCode === 302 && options.maxRedirects === 0) throw Object.assign(new Error(), { code: 2300047 });
+      return { responseCode, header, result };
+    },
+    destroy() {}
+  });
+  rcp.Request = class {
+    constructor(url, method, headers) { Object.assign(this, { url, method, headers }); }
+  };
+  rcp.createSession = ({ requestConfiguration: { transfer } }) => ({
+    async fetch({ url, headers }) {
+      calls.push({ url, cookie: headers.Cookie, autoRedirect: transfer.autoRedirect });
+      const [statusCode, responseHeaders, body] = responses.get(url);
+      return { statusCode, headers: responseHeaders, toString: () => body };
+    },
+    close() {}
+  });
+  const account = session(EasCampus.BENBU);
+  account.webCookies.set('sdp_user_token', 'gw-token');
+  account.webCookies.set('TWFID', 'twf-extra');
+  const client = new Benbu(new Client());
+  const [courses, grades] = await Promise.all([client.courses(account, currentTerm()), client.grades(account, currentTerm())]);
+  assert.equal(courses.length, 3);
+  assert.equal(grades.items[0].courseName, '甲');
+  assert.ok(calls.every(call => call.autoRedirect === false));
+  const loginCalls = calls.filter(call => call.url === loginHop);
+  assert.ok(loginCalls.length >= 1);
+  for (const call of loginCalls) {
+    assert.ok(call.cookie.includes('sdp_user_token=gw-token'));
+    assert.ok(call.cookie.includes('TWFID=twf-extra'));
+    assert.equal(call.cookie.includes('portal-session'), false);
+  }
+  assert.equal(account.webCookies.get('JSESSIONID'), 'portal-session');
+  assert.equal(account.gcourseCookies.get('JSESSIONID'), 'course-session');
+  const requestCount = calls.length;
+  const blocked = await Client.requestFirstHop('http://other.example.invalid/', 'GET', new Map(), '', 20000);
+  assert.equal(blocked.statusCode, 0);
+  assert.equal(calls.length, requestCount);
+});
+
+test('Benbu graduate uses warm gcourseCookies directly and recovers from VPN verify bounce via silent renewal', async () => {
+  const original = Client.doHttp;
+  try {
+    const warm = session(EasCampus.BENBU);
+    warm.webCookies.set('sdp_user_token', 'gw-1');
+    warm.gcourseCookies.set('JSESSIONID', 'warm-gcourse');
+    const seen = [];
+    const client = new Benbu({
+      request: async (_s, _cfg, endpoint) => {
+        seen.push(endpoint);
+        return reply(profile);
+      }
+    });
+    Client.doHttp = async (url, _m, headers) => {
+      seen.push(url);
+      assert.ok(headers.get('Cookie').includes('JSESSIONID=warm-gcourse'));
+      assert.ok(headers.get('Cookie').includes('sdp_user_token=gw-1'));
+      return reply({ rows: [monday] });
+    };
+    const items = await client.courses(warm, currentTerm());
+    assert.equal(items.length, 3);
+    assert.equal(seen.length, 2);
+
+    // Cold session hits VPN verify redirect on gcourse -> silent renewal populates gcourseCookies -> succeeds!
+    const cold = session(EasCampus.BENBU);
+    cold.webCookies.set('sdp_user_token', 'gw-1');
+    let renewed = 0;
+    const renewingClient = new Benbu({
+      request: async (_s, _cfg, endpoint) =>
+        endpoint.includes('getXsJbxx') ? reply(profile) : reply('', 302, origin + '/sso?t=1'),
+      tryRelogin: async (s) => {
+        renewed++;
+        s.gcourseCookies.set('JSESSIONID', 'renewed-gcourse');
+        return true;
+      }
+    });
+    Client.doHttp = async (url, _m, headers) => {
+      if (url.includes('/sso')) {
+        return reply('', 302, 'https://ivpn.hit.edu.cn:443/controller/v1/public/verify?t=1');
+      }
+      assert.ok(headers.get('Cookie').includes('JSESSIONID=renewed-gcourse'));
+      return reply([monday]);
+    };
+    const recovered = await renewingClient.courses(cold, currentTerm());
+    assert.equal(renewed, 1);
+    assert.equal(recovered.length, 3);
+  } finally {
+    Client.doHttp = original;
+  }
+});
+
+test('Benbu graduate terms fall back to portal current term when gcourse bridge is unavailable', async () => {
+  const client = new Benbu({
+    request: async (_s, _cfg, endpoint) => {
+      if (endpoint.includes('getSemester')) {
+        return reply({ isSuccess: true, data: [{ xnxq: '2026-20271', current: true }] });
+      }
+      return reply('', 0);
+    }
+  });
+  const terms = await client.terms(session(EasCampus.BENBU));
+  assert.equal(terms.length, 1);
+  assert.equal(terms[0].getCode(), '2026-20271');
+  assert.equal(terms[0].isCurrent, true);
+});
+
+test('Benbu graduate grades parse 成绩学期, match spring calendar year, tolerate ungraded/short rows, and pass 免修', async () => {
+  const springTerm = Object.assign(new EasTermItem(), {
+    yearCode: '2025-2026', termCode: '2', yearName: '2025-2026学年', termName: '春季', isCurrent: false
+  });
+  const autumnTerm = currentTerm();
+  const realGradTable = `
+    <table>
+      <style>.hide{display:none}</style>
+      <tr><th colspan="6">研究生个人成绩单</th></tr>
+      <tr><th>课程代码</th><th>课程名称</th><th>学分</th><th>成绩学期</th><th>成绩</th><th>课程性质</th><th>备注</th></tr>
+      <tr><td>G001</td><td>研究生实用英语</td><td>2</td><td>2026秋季</td><td>免修</td><td>公共必修</td></tr>
+      <tr><td>G002</td><td>数理方程</td><td>3</td><td>2026秋季</td><td>91</td><td>学位必修</td><td></td></tr>
+      <tr><td>G003</td><td>高等结构动力学</td><td>3</td><td>2026春季</td><td>93</td><td>学位必修</td><td></td></tr>
+      <tr><td>G004</td><td>非线性振动</td><td>2</td><td></td><td></td><td>专业选修</td></tr>
+    </table>`;
+  const account = session(EasCampus.BENBU);
+  account.gcourseCookies.set('JSESSIONID', 'warm-grade-session');
+  const client = new Benbu({ request: async () => reply(profile) });
+  const original = Client.doHttp;
+  try {
+    Client.doHttp = async () => reply(realGradTable);
+    const autumn = await client.grades(account, autumnTerm);
+    assert.equal(autumn.includesAllTerms, false);
+    assert.deepEqual(autumn.items.map(i => [i.courseName, i.finalScoresText, i.termName]), [
+      ['研究生实用英语', '免修', '2026秋季'],
+      ['数理方程', '91', '2026秋季']
+    ]);
+    const stats = localScoreStatistics(autumn.items, true);
+    assert.equal(stats.passed, 2);
+    assert.equal(stats.passedCredits, 5);
+    assert.equal(stats.weightedAverage, 91);
+
+    // 2026春季 MUST match 2025-2026 学年春季学期 (2025-20262)!
+    const spring = await client.grades(account, springTerm);
+    assert.equal(spring.includesAllTerms, false);
+    assert.deepEqual(spring.items.map(i => [i.courseName, i.finalScoresText]), [
+      ['高等结构动力学', '93']
+    ]);
+    assert.equal(Benbu.gradeTerm('2026-01-15'), '2025-20261');
+    assert.equal(Benbu.gradeTerm('2026.06'), '2025-20262');
   } finally {
     Client.doHttp = original;
   }
@@ -266,4 +439,103 @@ test('Weihai grad classroom requests the selected week and refuses uncertain occ
   assert.equal(classroom.occupied.length, 2);
   broken = true;
   await assert.rejects(client.classrooms(value, currentTerm(), building, 7));
+});
+
+test('Benbu grad raises BenbuGcourseBridgeNeededError on VPN verify bounce and detects /to-welcome no-auth & stale yjsgl terms', async () => {
+  assert.equal(isBenbuGcourseNoAuthPage(reply('<html>SORRY 您当前没有参与研究生教学工作</html>', 200)), true);
+  assert.equal(isBenbuGcourseNoAuthPage(reply('', 302, origin + '/to-welcome?credential=ok')), false);
+  assert.ok(Benbu.fallbackTerms().length === 3);
+
+  const original = Client.doHttp;
+  try {
+    // 1. VPN verify bounce after failed silent renewal raises BenbuGcourseBridgeNeededError (triggers WebBridge)
+    const bounceClient = new Benbu({
+      request: async (_s, _cfg, endpoint) =>
+        endpoint.includes('getXsJbxx') ? reply(profile) : reply('', 302, origin + '/sso?t=1'),
+      tryRelogin: async () => false
+    });
+    Client.doHttp = async () => reply('', 302, 'https://ivpn.hit.edu.cn:443/controller/v1/public/verify?t=1');
+    await assert.rejects(
+      bounceClient.courses(session(EasCampus.BENBU), currentTerm()),
+      err => err instanceof BenbuGcourseBridgeNeededError
+    );
+
+    // 2. Empty getSemester with dead yjsgl profile raises session expired instead of missing terms
+    const expiredTermsClient = new Benbu({
+      request: async (_s, _cfg, endpoint) => {
+        if (endpoint.includes('getSemester')) return reply({ isSuccess: false, module: null });
+        if (endpoint.includes('getXsJbxx')) return reply({ isSuccess: false, module: null });
+        return reply('', 0);
+      }
+    });
+    await assert.rejects(expiredTermsClient.terms(session(EasCampus.BENBU)), /教务会话已失效，请重新登录/);
+
+    // 3. Non-VPN gcourse auth bounce (e.g. /to-welcome or gcourse login redirect) while yjsgl profile is still valid
+    //    MUST raise BenbuGcourseBridgeNeededError instead of falsely expiring the valid yjsgl session!
+    const validYjsglBounce = new Benbu({
+      request: async (_s, _cfg, endpoint) =>
+        endpoint.includes('getXsJbxx') ? reply(profile) : reply('', 302, origin + '/to-welcome?credential=ok'),
+      tryRelogin: async () => false
+    });
+    Client.doHttp = async () => reply('<html>SORRY 您当前没有参与研究生教学工作</html>', 200);
+    await assert.rejects(
+      validYjsglBounce.courses(session(EasCampus.BENBU), currentTerm()),
+      err => err instanceof BenbuGcourseBridgeNeededError
+    );
+  } finally {
+    Client.doHttp = original;
+  }
+});
+
+test('Benbu grad timetable parser handles real-world HIT graduate cells without false invalidTimetable errors', () => {
+  const realRows = [
+    {
+      JCMC: '第1-2节<br>08:00-09:45',
+      MON: '【学位】高等结构动力学◇张老师◇[第1-12周]正心楼[一区]212◇[1-2节]<br>备注：第一周在格物楼',
+      TUES: '非线性振动[双语]◇陈老师[1-4]节<br>非线性振动[双语]◇陈老师[1-8周(单)]格物504[1-4节]',
+      WED: '数理方程◇王老师<br>[1-16]周正心301',
+      THUR: '工程伦理◇李老师[1-5周(单),6-10周(双)]正心212；赵老师[11-12周]正心305'
+    },
+    {
+      JCMC: '3,4',
+      TUES: '非线性振动[双语]◇陈老师[1-8周(单)]格物504[1-4节]'
+    },
+    {
+      JCMC: '备注',
+      MON: '体育健身课、学术与技术交流不占固定节次'
+    }
+  ];
+  const parsed = Benbu.parseTimetable(JSON.stringify(realRows));
+  assert.equal(parsed.length, 5);
+  assert.deepEqual(parsed.map(c => [c.name, c.dayOfWeek, c.beginSection, c.sectionCount, c.weekNumbers, c.teacher, c.classroom]), [
+    ['高等结构动力学', 1, 1, 2, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], '张老师', '正心楼[一区]212'],
+    ['非线性振动[双语]', 2, 1, 4, [1, 3, 5, 7], '陈老师', '格物504'],
+    ['数理方程', 3, 1, 2, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], '王老师', '正心301'],
+    ['工程伦理', 4, 1, 2, [1, 3, 5, 6, 8, 10], '李老师', '正心212'],
+    ['工程伦理', 4, 1, 2, [11, 12], '赵老师', '正心305']
+  ]);
+  // Array with zero recognizable period rows must still be rejected
+  assert.throws(() => Benbu.parseTimetable(JSON.stringify([{ foo: 'bar' }])), /无法识别/);
+});
+
+test('Benbu grad allTermsOption shows all published grades across terms and ScoreData tolerates unit suffixes', async () => {
+  const { parseLegacyScores } = load('feature/eas/data/ScoreData.ets');
+  const html = `
+    <table>
+      <tr><th>课程名称</th><th>学分(分)</th><th>成绩学期</th><th>课程成绩(分)</th></tr>
+      <tr><td>研究生实用英语</td><td>2</td><td>2026秋季</td><td>免修</td></tr>
+      <tr><td>高等结构动力学</td><td>3</td><td>2026春季</td><td>93</td></tr>
+      <tr><td>体育健身课</td><td>1</td><td></td><td></td></tr>
+    </table>`;
+  const allTerm = Benbu.allTermsOption();
+  assert.equal(allTerm.name, '全部学期');
+  assert.equal(Benbu.isAllTermsOption(allTerm), true);
+  const rawItems = parseLegacyScores(html, allTerm, false);
+  assert.equal(rawItems.length, 3);
+  const filtered = Benbu.filterScoresForTerm(rawItems, allTerm);
+  assert.equal(filtered.includesAllTerms, true);
+  assert.deepEqual(filtered.items.map(i => [i.courseName, i.finalScoresText]), [
+    ['研究生实用英语', '免修'],
+    ['高等结构动力学', '93']
+  ]);
 });

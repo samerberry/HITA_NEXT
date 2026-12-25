@@ -71,6 +71,46 @@ export function isShenzhenTeachingLoginRedirect(response: EasSessionResponse, ba
   return /^\/(?:authentication\/require|session\/invalid|cas)(?:[/?#;]|$)/i.test(path);
 }
 
+/**
+ * 本部研究生门户（yjsgl）和课程系统（gcourse）均通过不跟随重定向的首跳请求访问，
+ * 3xx 跳转到 VPN 校验页或 CAS/门户登录页时必须直接识别为认证失效证据。
+ */
+export function benbuGraduateRedirectEvidence(response: EasSessionResponse): string {
+  if (response.statusCode < 300 || response.statusCode >= 400) return '';
+  const location: string = response.location?.trim() ?? '';
+  if (location.length === 0) return '';
+  if (/^https?:\/\/(?:ivpn|vpn)\.hit\.edu\.cn(?::\d+)?\/(?:controller\/v1\/public\/verify|portal\/shortcut)(?:[/?#]|$)/i.test(location)) {
+    return 'vpn-verify-redirect';
+  }
+  if (/^https?:\/\/(?:ids\.hit\.edu\.cn|ids-hit-edu-cn\.vpn\.hit\.edu\.cn(?::\d+)?)\/authserver\/login(?:[/?#;]|$)/i.test(location)) {
+    return 'login-redirect';
+  }
+  if (/^https?:\/\/(?:ivpn|vpn)\.hit\.edu\.cn(?::\d+)?\/.*(?:login|auth)/i.test(location)) {
+    return 'login-redirect';
+  }
+  let path: string = location;
+  const benbuGradHost: RegExpExecArray | null =
+    /^http:\/\/(?:yjsgl|gcourse)-hit-edu-cn\.vpn\.hit\.edu\.cn:1080(\/[\s\S]*)$/i.exec(location);
+  if (benbuGradHost !== null) {
+    path = benbuGradHost[1];
+  }
+  if (/^\/(?:yjsgl\/)?(?:common\/(?:login|casLogin)|xs\/login|authserver\/login)(?:[/?#;]|$)/i.test(path)) {
+    return 'login-redirect';
+  }
+  return '';
+}
+
+/**
+ * gcourse 在会话失效或缺少有效教学身份票据时会返回 HTTP 200 的 /to-welcome 错误页
+ * （文案含“SORRY 您当前没有参与研究生教学工作”）。注意 302 跳转到 /to-welcome?credential=... 是正常 SSO 票据交接。
+ */
+export function isBenbuGcourseNoAuthPage(response: EasSessionResponse): boolean {
+  if (response.statusCode !== 200) {
+    return false;
+  }
+  return response.body.includes('没有参与研究生教学工作');
+}
+
 /** A saved cookie is not proof of a live session; require an authentication failure from the server. */
 export function isExpiredEasResponse(response: EasSessionResponse): boolean {
   return expiredEvidence(response).length > 0;
@@ -100,6 +140,7 @@ export function describeExpiredEvidence(evidence: string): string {
   if (rule === 'vpn-shortcut-bootstrap') return 'VPN 返回登录引导页';
   if (rule === 'login-form') return '返回了登录表单';
   if (rule === 'login-redirect') return '页面跳转到登录页';
+  if (rule === 'gcourse-no-auth') return '课程系统返回未登录页';
   if (rule === 'expired-message') return '页面提示登录失效';
   return rule.length > 0 ? rule : '登录失效';
 }
@@ -130,13 +171,13 @@ export function expiredEvidence(response: EasSessionResponse): string {
     return '';
   }
   const expiredMessage: RegExp =
-    /未登[录陆]|请(?:先|重新)登[录陆]|(?:登[录陆]|会话|身份认证)(?:状态)?(?:已)?(?:失效|过期|超时)|(?:session|token)\s+(?:has\s+)?(?:expired|invalid)|not\s+(?:logged|signed)\s+in/i;
+    /未登[录陆]|请(?:先|重新)登[录陆]|(?:登[录陆]|会话|身份(?:认证)?)(?:状态)?(?:已)?(?:失效|过期|超时)|(?:session|token)\s+(?:has\s+)?(?:expired|invalid)|not\s+(?:logged|signed)\s+in/i;
   const body: string = response.body.trim();
   if (body.startsWith('{')) {
     try {
       const record: Record<string, Object> = JSON.parse(body) as Record<string, Object>;
       const code: string = String(record['code'] ?? record['status'] ?? record['statusCode'] ?? '');
-      const message: string = String(record['msg'] ?? record['message'] ?? record['error'] ?? '');
+      const message: string = String(record['msg'] ?? record['message'] ?? record['error'] ?? record['errorMsg'] ?? '');
       if (code === '401' || /^(?:UNAUTHORIZED|LOGIN_EXPIRED|NOT_LOGIN)$/i.test(code)) {
         return 'json-code: ' + code;
       }
@@ -144,6 +185,9 @@ export function expiredEvidence(response: EasSessionResponse): string {
     } catch (_) {
       return '';
     }
+  }
+  if (isBenbuGcourseNoAuthPage(response)) {
+    return 'gcourse-no-auth';
   }
   const html: string = body.replace(/<!--[\s\S]*?-->/g, '');
   const markup: string = html.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '');

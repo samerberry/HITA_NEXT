@@ -961,16 +961,107 @@ test('Benbu completed verification cannot finish after navigation back to CAS', 
   h.ctrl.stop();
 });
 
-test('Benbu graduate final page retries late cookies without entering undergraduate token flow', async () => {
+test('Benbu graduate final page retries late cookies, verifies profile, and pre-bridges gcourse without undergrad flow', async () => {
   const h = setup();
+  h.state.onHttp = url => {
+    if (url.includes('/yjsgl/common/getXsJbxx')) {
+      return {
+        responseCode: 200,
+        result: JSON.stringify({ isSuccess: true, module: { data: { XH: '25S001002', XM: '示例研究生' } } })
+      };
+    }
+    return undefined;
+  };
   h.ctrl.start('BENBU', '2');
   await h.page(h.urls.GRADUATE_BASE + '/xs/index');
-  h.state.cookie = 'JSESSIONID=graduate; sdp_user_token=graduate-token';
+  // Simulate RFC 6265 longest-path-first cookies: Path=/yjsgl JSESSIONID first, Path=/ stale JSESSIONID second
+  h.state.fetchCookie = async url => {
+    if (url.includes('gcourse-hit-edu-cn')) {
+      return 'JSESSIONID=gcourse-live; sdp_user_token=graduate-token';
+    }
+    return 'JSESSIONID=yjsgl-live; JSESSIONID=root-stale; sdp_user_token=graduate-token; TWFID=vpn-twf';
+  };
   await h.tick(600);
+  assert.equal(h.state.benbuRequests ?? 0, 0);
+  assert.equal(h.state.navigations.at(-1), h.urls.GRADUATE_BASE + '/yjsgl/outInterface/grkb');
+  // VPN verify redirect during gcourse pre-bridge must NOT abort the bridge
+  await h.page('https://ivpn.hit.edu.cn/controller/v1/public/verify?t=1');
+  assert.equal(h.state.finished.length, 0);
+  await h.page(h.urls.GRADUATE_COURSE_BASE + '/kbgl/queryxskbxsy');
+  await h.tick(400);
   assert.equal(h.state.finished.length, 1);
   assert.equal(h.state.finished[0].getStudentType(), '2');
-  assert.equal(h.state.benbuRequests ?? 0, 0);
-  assert.equal(h.state.navigations.length, 0);
+  assert.equal(h.state.finished[0].stuId, '25S001002');
+  assert.equal(h.state.finished[0].name, '示例研究生');
+  assert.equal(h.state.finished[0].webCookies.get('JSESSIONID'), 'yjsgl-live');
+  assert.equal(h.state.finished[0].gcourseCookies.get('JSESSIONID'), 'gcourse-live');
+  assert.equal(h.state.finished[0].gcourseCookies.get('TWFID'), 'vpn-twf');
+});
+
+test('Benbu graduate finishes gcourse pre-bridge immediately on onPageBegin even if slow subresources delay onPageEnd', async () => {
+  const h = setup();
+  h.state.onHttp = url => url.includes('/yjsgl/common/getXsJbxx') ? {
+    responseCode: 200,
+    result: JSON.stringify({ isSuccess: true, module: { data: { XH: '25S001003', XM: '测试同学' } } })
+  } : undefined;
+  h.state.fetchCookie = async url => {
+    if (url.includes('gcourse-hit-edu-cn')) {
+      return 'JSESSIONID=gcourse-fast; sdp_user_token=grad-tok';
+    }
+    return 'JSESSIONID=yjsgl-fast; sdp_user_token=grad-tok';
+  };
+  h.ctrl.start('BENBU', '2');
+  await h.page(h.urls.GRADUATE_BASE + '/xs/index');
+  assert.equal(h.ctrl.inOptionalSteps(), true);
+  // Only onPageBegin fires on gcourse (heavy timetable subresources still loading, no onPageEnd yet)
+  h.ctrl.notifyPageBegin(h.urls.GRADUATE_COURSE_BASE + '/kbgl/queryxskbxsy');
+  await h.tick(350);
+  assert.equal(h.state.finished.length, 1);
+  assert.equal(h.state.finished[0].stuId, '25S001003');
+  assert.equal(h.state.finished[0].gcourseCookies.get('JSESSIONID'), 'gcourse-fast');
+});
+
+test('Benbu graduate gcourse pre-bridge timeout or CAS redirect still finishes verified yjsgl session', async () => {
+  for (const mode of ['timeout', 'cas', 'error']) {
+    const h = setup();
+    h.state.cookie = 'JSESSIONID=yjsgl-ok; sdp_user_token=grad-tok';
+    h.state.onHttp = url => url.includes('/yjsgl/common/getXsJbxx') ? {
+      responseCode: 200,
+      result: JSON.stringify({ isSuccess: true, module: { data: { XH: '25S009999', XM: '测试同学' } } })
+    } : undefined;
+    h.ctrl.start('BENBU', '2');
+    await h.page(h.urls.GRADUATE_BASE + '/xs/index');
+    assert.equal(h.state.navigations.at(-1), h.urls.GRADUATE_BASE + '/yjsgl/outInterface/grkb');
+    assert.equal(h.ctrl.inOptionalSteps(), true);
+    if (mode === 'timeout') {
+      await h.tick(10000);
+    } else if (mode === 'cas') {
+      await h.page('https://ids.hit.edu.cn/authserver/login');
+    } else {
+      assert.equal(h.ctrl.notifyLoadError('ERR_CONNECTION_RESET', true), true);
+    }
+    assert.equal(h.state.finished.length, 1);
+    assert.equal(h.state.finished[0].stuId, '25S009999');
+    assert.equal(h.state.finished[0].webCookies.get('JSESSIONID'), 'yjsgl-ok');
+  }
+});
+
+test('Benbu graduate auto-navigates from modern Campus Portal paths (/portal/index, /new/index.html, mobile, i.hit.edu.cn) to yjsgl', async () => {
+  const sample = setup();
+  const base = sample.urls.BENBU_BASE;
+  for (const portalUrl of [
+    base + '/portal/home/',
+    base + '/portal/index',
+    base + '/portal/m/home',
+    base + '/new/index.html',
+    'http://i.hit.edu.cn/new/index.html'
+  ]) {
+    const t = setup();
+    t.ctrl.start('BENBU', '2');
+    await t.page(portalUrl);
+    assert.equal(t.state.navigations.at(-1), t.urls.BENBU_GRADUATE_JWTS, portalUrl);
+    t.ctrl.stop();
+  }
 });
 
 test('Benbu successful EAS login survives optional laboratory navigation errors', async () => {

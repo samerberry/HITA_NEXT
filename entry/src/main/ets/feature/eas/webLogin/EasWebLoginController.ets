@@ -44,6 +44,7 @@ import {
 } from './EasWebLoginProbe';
 import { EasApiClient, EasApiResponse, EasHttpMethod } from '../EasApiClient';
 import { verifyShenzhenWebSession } from './ShenzhenWebSession';
+import { BenbuGraduateData } from '../data/BenbuGraduateData';
 import { EasLegacyTimetableParser } from '../data/EasLegacyTimetableParser';
 
 const TAG: string = 'HitaLogin';
@@ -62,6 +63,8 @@ const COOKIE_RETRY_COUNT_MAX: number = 30;
 const COOKIE_RETRY_DELAY_MS: number = 500;
 const EELAB_NAV_TIMEOUT_MS: number = 10000;
 const SJJX_NAV_TIMEOUT_MS: number = 4000;
+const GCOURSE_NAV_TIMEOUT_MS: number = 4500;
+const GCOURSE_POLL_INTERVAL_MS: number = 400;
 const EXPERIMENT_TOTAL_TIMEOUT_MS: number = 8000;
 const EELAB_USER_AGENT: string =
   'Mozilla/5.0 (Linux; Android 16; sdk_gphone64_arm64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.135 Mobile Safari/537.36';
@@ -113,6 +116,15 @@ export class EasWebLoginController {
   private pendingSjjxCookies: Map<string, string> = new Map<string, string>();
   private experimentTimeoutTimer: number = -1;
 
+  // —— BENBU 研究生 gcourse（课程与成绩系统）预桥接流程 ——
+  private navigatingToGcourse: boolean = false;
+  private gcourseFetching: boolean = false;
+  private gcourseFetchTimer: number = -1;
+  private gcoursePollTimer: number = -1;
+  private gcourseTimeoutTimer: number = -1;
+  private pendingGcourseCookies: Map<string, string> = new Map<string, string>();
+  private verifiedLandingUrl: string = '';
+
   // —— BENBU 本科 EELAB token 流程 ——
   private navigatingToEelab: boolean = false;
   private eelabTokenFetching: boolean = false;
@@ -143,6 +155,8 @@ export class EasWebLoginController {
     this.autoOpeningJwts = false;
     this.portalOpenAttempts = 0;
     this.pendingSjjxCookies = new Map<string, string>();
+    this.pendingGcourseCookies = new Map<string, string>();
+    this.verifiedLandingUrl = '';
     this.navigatingToEelab = false;
     this.eelabTokenFetching = false;
     this.eelabFetchTimer = -1;
@@ -199,6 +213,7 @@ export class EasWebLoginController {
     this.cookiePollingGeneration++;
     this.cookiePollingActive = false;
     this.stopSjjxBridge();
+    this.stopGcourseBridge();
     this.navigatingToEelab = false;
     if (this.experimentTimeoutTimer >= 0) {
       clearTimeout(this.experimentTimeoutTimer);
@@ -231,6 +246,17 @@ export class EasWebLoginController {
       this.finish(this.collectedEasCookies, url, '');
       return;
     }
+    // 本部研究生预桥接 gcourse 时允许 VPN 网关中转（ivpn verify/shortcut），仅在被打回 CAS/MFA 时结束预桥接；
+    // 一旦进入 gcourse 业务页（非 /to-welcome），无需苦等所有慢速子资源触发 onPageEnd，立即准备采集 Cookie 收尾！
+    if (this.navigatingToGcourse) {
+      if (isAuthenticationPage(url) || isMfaPage(url)) {
+        this.stopGcourseBridge();
+        this.finish(this.collectedEasCookies, this.verifiedLandingUrl || url, '');
+        return;
+      }
+      this.advanceGcourseIfReady(url);
+      return;
+    }
     this.navigationGeneration++;
     this.completing = false;
     this.stopCookiePolling();
@@ -239,7 +265,8 @@ export class EasWebLoginController {
     }
     this.shenzhenAutoAdvanceGeneration++;
 
-    if (isAuthenticationPage(url) || isMfaPage(url)) {
+    if (isAuthenticationPage(url) || isMfaPage(url) ||
+      (this.cfg !== undefined && (isIvpnRedirectPage(url, this.cfg.campus) || isPortalHomePage(url, this.cfg.campus)))) {
       this.autoOpeningJwts = false;
     }
 
@@ -267,6 +294,17 @@ export class EasWebLoginController {
     // 1. 本部本科 sjjx 桥接中转处理
     if (this.navigatingToSjjx) {
       this.advanceSjjxIfReady();
+      return;
+    }
+
+    // 1.5 本部研究生 gcourse 预桥接中转处理
+    if (this.navigatingToGcourse) {
+      if (isAuthenticationPage(url) || isMfaPage(url)) {
+        this.stopGcourseBridge();
+        this.finish(this.collectedEasCookies, this.verifiedLandingUrl || url, '');
+        return;
+      }
+      this.advanceGcourseIfReady(url);
       return;
     }
 
@@ -350,7 +388,8 @@ export class EasWebLoginController {
 
     // 3. 通用页面判定（门户首页、认证成功、目标系统打开）
     if (isPortalHomePage(url, this.cfg.campus)) {
-      hilog.info(DOMAIN, TAG, 'Portal home detected, auto opening JWTS...');
+      hilog.info(DOMAIN, TAG, 'Portal home detected, auto opening JWTS: %{public}s', logUrl(url));
+      this.setPhase(EasLoginPhase.LOADING, '已登录校园门户，正在进入研究生系统…');
       this.autoOpenJwts(wc);
       return;
     }
@@ -359,6 +398,10 @@ export class EasWebLoginController {
     if (this.finished || generation !== this.navigationGeneration || loginGeneration !== this.loginGeneration) {
       return;
     }
+    if (this.cfg.campus === EasCampus.BENBU && this.cfg.studentType === '2') {
+      hilog.info(DOMAIN, TAG, 'Benbu grad notifyPageEnd url=%{public}s keys=%{public}s isEas=%{public}s',
+        logUrl(url), EasWebLoginController.cookieKeys(cookies), String(isBenbuEasPage(url, '2')));
+    }
     if (this.cfg.campus === EasCampus.BENBU && this.cfg.studentType !== '2' &&
       isBenbuEasPage(url, this.cfg.studentType)) {
       if (!isBlank(cookies.get('JSESSIONID'))) {
@@ -366,6 +409,19 @@ export class EasWebLoginController {
       } else {
         this.startCookiePolling();
       }
+      return;
+    }
+    if (this.cfg.campus === EasCampus.BENBU && this.cfg.studentType === '2' &&
+      isBenbuEasPage(url, '2')) {
+      const path: string = pathOf(url);
+      const gradReady: boolean = path.indexOf('/xs/index') >= 0 ||
+        (path.length > 1 && path.indexOf('login') < 0 && path.indexOf('logout') < 0);
+      if (gradReady && (!isBlank(cookies.get('JSESSIONID')) || hasRequiredCookiesFor(cookies, url, this.cfg.campus, '2'))) {
+        this.stopCookiePolling();
+        this.handleSuccessPage(url, cookies);
+        return;
+      }
+      this.startCookiePolling();
       return;
     }
     if (this.cfg.campus === EasCampus.WEIHAI && this.isWeihaiTeachingPage(url)) {
@@ -398,6 +454,7 @@ export class EasWebLoginController {
 
     if (this.autoOpeningJwts) {
       const isTargetHost: boolean = hostOf(url).indexOf('jwts') >= 0 ||
+        (this.cfg.campus === EasCampus.BENBU && this.cfg.studentType === '2' && hostOf(url).indexOf('yjsgl') >= 0) ||
         (this.cfg.campus === EasCampus.WEIHAI && (url.indexOf('/http/') >= 0 || hostOf(url) === 'webvpn.hitwh.edu.cn'));
       if (isTargetHost) {
         this.autoOpeningJwts = false;
@@ -420,15 +477,22 @@ export class EasWebLoginController {
     this.setProgress(percent);
   }
 
-  /** 主教务已验证，正在补取可选的实验系统会话；这时遇到登录页或加载失败只结束补取，不算登录失败。 */
+  /** 主教务已验证，正在补取可选的实验/课程系统会话；这时遇到登录页或加载失败只结束补取，不算登录失败。 */
   inOptionalSteps(): boolean {
-    return !this.finished && (this.navigatingToSjjx || this.navigatingToEelab);
+    return !this.finished && (this.navigatingToSjjx || this.navigatingToEelab || this.navigatingToGcourse);
+  }
+
+  /** 是否正处于教务会话校验或可选桥接推进中（用于登录页展示状态条）。 */
+  isVerifying(): boolean {
+    return !this.finished && (this.phase === EasLoginPhase.SUCCESS_PROBE || this.inOptionalSteps());
   }
 
   notifyLoadError(message: string, isMainFrame: boolean = false): boolean {
     hilog.warn(DOMAIN, TAG, 'notifyLoadError: %{public}s', message);
-    if (!this.finished && isMainFrame && (this.navigatingToSjjx || this.navigatingToEelab)) {
-      this.finish(this.collectedEasCookies, this.lastUrl, '');
+    if (!this.finished && isMainFrame && (this.navigatingToSjjx || this.navigatingToEelab || this.navigatingToGcourse)) {
+      const targetUrl: string = this.navigatingToGcourse ? (this.verifiedLandingUrl || this.lastUrl) : this.lastUrl;
+      this.stopGcourseBridge();
+      this.finish(this.collectedEasCookies, targetUrl, '');
       return true;
     }
     return false;
@@ -725,7 +789,16 @@ export class EasWebLoginController {
       return;
     }
 
-    if (this.cfg.campus === EasCampus.SHENZHEN) {
+    if (this.cfg.campus === EasCampus.BENBU && this.cfg.studentType === '2' &&
+      isBenbuEasPage(url, '2')) {
+      const path: string = pathOf(url);
+      const gradReady: boolean = path.indexOf('/xs/index') >= 0 ||
+        (path.length > 1 && path.indexOf('login') < 0 && path.indexOf('logout') < 0);
+      if (gradReady && (!isBlank(cookies.get('JSESSIONID')) || hasRequiredCookiesFor(cookies, url, this.cfg.campus, '2'))) {
+        this.handleSuccessPage(url, cookies);
+        return;
+      }
+    } else if (this.cfg.campus === EasCampus.SHENZHEN) {
       if (!isBlank(cookies.get('SESSION')) && isShenzhenTeachingPage(url)) {
         this.handleSuccessPage(url, cookies);
         return;
@@ -791,8 +864,49 @@ export class EasWebLoginController {
       return;
     }
 
-    this.setPhase(EasLoginPhase.SUCCESS_PROBE, '登录成功，正在采集会话…');
-    this.finish(cookies, url, '');
+    this.setPhase(EasLoginPhase.SUCCESS_PROBE, '正在验证本部研究生教务会话…');
+    this.verifyBenbuGraduateCookies(cookies, url, this.loginGeneration, this.navigationGeneration);
+  }
+
+  private async verifyBenbuGraduateCookies(cookies: Map<string, string>, url: string,
+    generation: number, navigation: number): Promise<void> {
+    const attempt: number = ++this.benbuVerificationAttempts;
+    let timer: number = -1;
+    let response: EasApiResponse = new EasApiResponse();
+    try {
+      const timeout: Promise<EasApiResponse> = new Promise<EasApiResponse>((resolve) => {
+        timer = setTimeout(() => resolve(new EasApiResponse()), 10000);
+      });
+      response = await Promise.race([
+        BenbuGraduateData.verifyLogin(cookies, 10000),
+        timeout
+      ]);
+    } catch (_) {
+      // A failed verification must leave the login page recoverable.
+    } finally {
+      if (timer >= 0) clearTimeout(timer);
+    }
+    if (this.finished || generation !== this.loginGeneration || navigation !== this.navigationGeneration) return;
+    const studentId: string = BenbuGraduateData.studentId(response);
+    hilog.info(DOMAIN, TAG, 'Benbu graduate verification attempt=%{public}d status=%{public}d valid=%{public}s',
+      attempt, response.statusCode, String(studentId.length > 0));
+    if (studentId.length > 0) {
+      this.session.stuId = studentId;
+      this.session.username = studentId;
+      const studentName: string = BenbuGraduateData.studentName(response);
+      if (studentName.length > 0) this.session.name = studentName;
+      this.setError('');
+      // 紧接在同一个已登录的 ArkWeb 中预桥接 gcourse，完成深信服 VPN 主机级握手并保存双会话 Cookie
+      this.enterGcourseBridgeFlow(cookies, url);
+      return;
+    }
+    this.completing = false;
+    if (attempt < 3) {
+      this.startCookiePolling();
+      return;
+    }
+    this.setPhase(EasLoginPhase.ERROR, '本部研究生教务会话验证未完成');
+    this.setError('本部研究生教务会话尚未就绪，请确认网页已进入教务后刷新重试');
   }
 
   private async verifyShenzhenCookies(cookies: Map<string, string>, url: string,
@@ -1060,6 +1174,10 @@ export class EasWebLoginController {
     // Prefer the current page over old cookies from another EAS host or path.
     const urls: string[] = url.startsWith('http') && (this.cfg.campus !== EasCampus.WEIHAI ||
       this.isWeihaiTeachingPage(url)) ? [url] : [];
+    if (this.cfg.campus === EasCampus.BENBU && this.cfg.studentType === '2') {
+      // Prefer the scoped cookies for the native business request over the browser landing page.
+      urls.unshift(EasCampusUrls.GRADUATE_BASE + BenbuGraduateData.PROFILE_PATH);
+    }
     for (let i: number = 0; i < this.cfg.cookieProbeUrls.length; i++) {
       if (urls.indexOf(this.cfg.cookieProbeUrls[i]) < 0) {
         urls.push(this.cfg.cookieProbeUrls[i]);
@@ -1097,6 +1215,9 @@ export class EasWebLoginController {
     }
     if (this.pendingSjjxCookies.size > 0) {
       s.sjjxCookies = this.pendingSjjxCookies;
+    }
+    if (this.pendingGcourseCookies.size > 0) {
+      s.gcourseCookies = this.pendingGcourseCookies;
     }
     this.setPhase(EasLoginPhase.DONE, '登录成功');
     this.setProgress(100);
@@ -1189,6 +1310,168 @@ export class EasWebLoginController {
     }
     this.stopSjjxBridge();
     this.enterEelabTokenFlow(this.collectedEasCookies);
+  }
+
+  // ------------------------------------------------------------------
+  // 本部研究生 gcourse（课程与成绩系统）预桥接：yjsgl /yjsgl/outInterface/grkb → gcourse 会话
+  // ------------------------------------------------------------------
+
+  private stopGcourseBridge(): void {
+    this.navigatingToGcourse = false;
+    this.gcourseFetching = false;
+    if (this.gcourseFetchTimer >= 0) {
+      clearTimeout(this.gcourseFetchTimer);
+      this.gcourseFetchTimer = -1;
+    }
+    if (this.gcoursePollTimer >= 0) {
+      clearTimeout(this.gcoursePollTimer);
+      this.gcoursePollTimer = -1;
+    }
+    if (this.gcourseTimeoutTimer >= 0) {
+      clearTimeout(this.gcourseTimeoutTimer);
+      this.gcourseTimeoutTimer = -1;
+    }
+  }
+
+  private enterGcourseBridgeFlow(cookies: Map<string, string>, landingUrl: string): void {
+    this.collectedEasCookies = cookies;
+    this.verifiedLandingUrl = landingUrl;
+    const wc: webview.WebviewController | undefined = this.webController;
+    if (wc === undefined || this.navigatingToGcourse) {
+      this.finish(cookies, landingUrl, '');
+      return;
+    }
+    this.navigatingToGcourse = true;
+    this.setPhase(EasLoginPhase.SUCCESS_PROBE, '登录成功，正在同步研究生课程系统…');
+    const generation: number = this.loginGeneration;
+    this.gcourseTimeoutTimer = setTimeout(() => {
+      this.gcourseTimeoutTimer = -1;
+      if (this.navigatingToGcourse && !this.finished && generation === this.loginGeneration) {
+        this.stopGcourseBridge();
+        hilog.warn(DOMAIN, TAG, 'gcourse bridge timeout; finishing with verified yjsgl session');
+        this.finish(this.collectedEasCookies, this.verifiedLandingUrl, '');
+      }
+    }, GCOURSE_NAV_TIMEOUT_MS);
+    this.scheduleGcourseUrlPoll(generation);
+    try {
+      wc.loadUrl(EasCampusUrls.GRADUATE_BASE + BenbuGraduateData.TIMETABLE_ENTRY);
+      hilog.info(DOMAIN, TAG, 'gcourse bridge navigation started');
+    } catch (e) {
+      this.stopGcourseBridge();
+      this.finish(cookies, landingUrl, '');
+    }
+  }
+
+  private scheduleGcourseUrlPoll(generation: number): void {
+    if (this.finished || !this.navigatingToGcourse || generation !== this.loginGeneration) {
+      return;
+    }
+    if (this.gcoursePollTimer >= 0) {
+      clearTimeout(this.gcoursePollTimer);
+    }
+    this.gcoursePollTimer = setTimeout(() => {
+      this.gcoursePollTimer = -1;
+      if (this.finished || !this.navigatingToGcourse || generation !== this.loginGeneration) {
+        return;
+      }
+      let liveUrl: string = '';
+      try {
+        liveUrl = this.webController?.getUrl() ?? '';
+      } catch (_) {
+      }
+      if (liveUrl.length > 0) {
+        if (isAuthenticationPage(liveUrl) || isMfaPage(liveUrl)) {
+          this.stopGcourseBridge();
+          this.finish(this.collectedEasCookies, this.verifiedLandingUrl, '');
+          return;
+        }
+        this.advanceGcourseIfReady(liveUrl);
+      }
+      if (!this.finished && this.navigatingToGcourse && generation === this.loginGeneration) {
+        this.scheduleGcourseUrlPoll(generation);
+      }
+    }, GCOURSE_POLL_INTERVAL_MS);
+  }
+
+  private isGcourseHost(url: string): boolean {
+    const h: string = hostOf(url);
+    return h === hostOf(EasCampusUrls.GRADUATE_COURSE_BASE) || h === 'gcourse.hit.edu.cn';
+  }
+
+  private advanceGcourseIfReady(url: string): void {
+    if (!this.isGcourseHost(url)) {
+      return;
+    }
+    if (pathOf(url).includes('/to-welcome')) {
+      // /to-welcome 若停在错误页表示未拿到有效课程系统身份，不把无效 cookie 保存为 gcourse 会话
+      return;
+    }
+    if (this.gcourseFetching || this.gcourseFetchTimer >= 0) {
+      return;
+    }
+    const generation: number = this.loginGeneration;
+    this.gcourseFetchTimer = setTimeout(() => {
+      this.gcourseFetchTimer = -1;
+      if (!this.finished && this.navigatingToGcourse && generation === this.loginGeneration) {
+        void this.fetchGcourseCookies(url, false);
+      }
+    }, 250);
+  }
+
+  private async fetchGcourseCookies(currentUrl: string, retried: boolean): Promise<void> {
+    if (this.finished || !this.navigatingToGcourse || this.gcourseFetching) {
+      return;
+    }
+    const generation: number = this.loginGeneration;
+    this.gcourseFetching = true;
+    try {
+      const probes: string[] = [
+        EasCampusUrls.GRADUATE_COURSE_BASE + BenbuGraduateData.COURSE_TIMETABLE_CURRENT,
+        currentUrl,
+        EasCampusUrls.GRADUATE_COURSE_BASE + '/'
+      ];
+      const headers: string[] = await Promise.all(probes.map((probe: string): Promise<string> =>
+        EasWebLoginController.tryFetchCookieWithPartitioned(probe)));
+      if (this.finished || !this.navigatingToGcourse || generation !== this.loginGeneration) {
+        return;
+      }
+      const merged: Map<string, string> = new Map<string, string>();
+      for (let i: number = 0; i < headers.length; i++) {
+        EasWebLoginController.mergePutIfAbsent(merged, parseCookiesHeader(headers[i]));
+      }
+      // 补齐 yjsgl 中的 VPN 网关凭据，同时把 gcourse 握手后刷新出的最新 VPN 网关凭据同步回 yjsgl，绝不互盖 JSESSIONID
+      BenbuGraduateData.extractGatewayCookies(merged).forEach((value: string, key: string) => {
+        this.collectedEasCookies.set(key, value);
+      });
+      BenbuGraduateData.extractGatewayCookies(this.collectedEasCookies).forEach((value: string, key: string) => {
+        if (!merged.has(key) || isBlank(merged.get(key))) {
+          merged.set(key, value);
+        }
+      });
+      hilog.info(DOMAIN, TAG, 'gcourse cookie probe keys=%{public}s', EasWebLoginController.cookieKeys(merged));
+      if (EasSession.isNotBlank(EasSession.cookieValue(merged, 'JSESSIONID'))) {
+        this.pendingGcourseCookies = merged;
+        hilog.info(DOMAIN, TAG, 'gcourse session captured, finishing login');
+      } else if (!retried) {
+        this.gcourseFetching = false;
+        this.gcourseFetchTimer = setTimeout(() => {
+          this.gcourseFetchTimer = -1;
+          if (!this.finished && this.navigatingToGcourse && generation === this.loginGeneration) {
+            void this.fetchGcourseCookies(currentUrl, true);
+          }
+        }, 350);
+        return;
+      } else {
+        hilog.warn(DOMAIN, TAG, 'gcourse session missing JSESSIONID, finishing with yjsgl');
+      }
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'gcourse cookie probe failed');
+    }
+    if (this.finished || !this.navigatingToGcourse || generation !== this.loginGeneration) {
+      return;
+    }
+    this.stopGcourseBridge();
+    this.finish(this.collectedEasCookies, this.verifiedLandingUrl, '');
   }
 
   // ------------------------------------------------------------------
@@ -1372,10 +1655,13 @@ export class EasWebLoginController {
         'authserver.hitsz.edu.cn',
         'ids.hit.edu.cn',
         'hit.edu.cn',
+        'vpn.hit.edu.cn',
+        'ivpn.hit.edu.cn',
         'i-hit-edu-cn.vpn.hit.edu.cn',
         'jwts-hit-edu-cn.vpn.hit.edu.cn',
         'sjjx-hit-edu-cn.vpn.hit.edu.cn',
         'yjsgl-hit-edu-cn.vpn.hit.edu.cn',
+        'gcourse-hit-edu-cn.vpn.hit.edu.cn',
         'eelabinfo-hit-edu-cn.vpn.hit.edu.cn',
         'webvpn.hitwh.edu.cn'
       ]);

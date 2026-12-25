@@ -32,7 +32,8 @@ function load(file) {
 }
 const { EasDataProvider: Provider } = load('feature/eas/EasDataProvider.ets');
 const { EasSession, EasCampus: Campus } = load('feature/eas/EasSession.ets');
-const { EasSessionStatus: Status, isExpiredEasResponse, expiredEvidence, describeExpiredEvidence } = load('feature/eas/EasSessionStatus.ets');
+const { EasSessionStatus: Status, isExpiredEasResponse, expiredEvidence, describeExpiredEvidence,
+  benbuGraduateRedirectEvidence } = load('feature/eas/EasSessionStatus.ets');
 const { EasApiClient, EasApiClientOptions } = load('feature/eas/EasApiClient.ets');
 const { easWebLoginConfigFor, EasCampusUrls } = load('feature/eas/webLogin/EasWebLoginConfig.ets');
 const response = (body = '', statusCode = 200) => ({ body, statusCode });
@@ -566,4 +567,16 @@ test('a marked session keeps a readable reason until the next successful login c
   const home = fs.readFileSync(path.join(root, 'pages/Home.ets'), 'utf8');
   const sheet = home.slice(home.indexOf('  sessionSheet()'), home.indexOf('  sessionCampusSelector('));
   assert.match(sheet, /if \(this\.sessionSheetStatus === EasSessionStatus\.EXPIRED && this\.sessionSheetInfo\.expiredReason\.length > 0\) \{\s*Text\('失效原因：' \+ this\.sessionSheetInfo\.expiredReason\b/);
+});
+
+test('Benbu graduate redirect evidence flags VPN verify and CAS login while allowing gcourse SSO hops', () => {
+  assert.equal(benbuGraduateRedirectEvidence({ statusCode: 302, body: '',
+    location: 'https://ivpn.hit.edu.cn:443/controller/v1/public/verify?t=1' }), 'vpn-verify-redirect');
+  assert.equal(benbuGraduateRedirectEvidence({ statusCode: 302, body: '',
+    location: 'https://ids.hit.edu.cn/authserver/login?service=x' }), 'login-redirect');
+  assert.equal(benbuGraduateRedirectEvidence({ statusCode: 302, body: '',
+    location: 'http://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080/common/casLogin' }), 'login-redirect');
+  assert.equal(benbuGraduateRedirectEvidence({ statusCode: 302, body: '',
+    location: 'http://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080/to-welcome?ticket=ok' }), '');
+  assert.equal(benbuGraduateRedirectEvidence({ statusCode: 200, body: '', location: '' }), '');
 });

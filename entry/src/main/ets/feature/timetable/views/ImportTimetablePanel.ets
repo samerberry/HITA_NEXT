@@ -1,9 +1,11 @@
 import { HitaDesign } from '../../../common/theme/HitaDesign';
 /** Android-style timetable import configuration page. */
 import { common } from '@kit.AbilityKit';
+import { webview } from '@kit.ArkWeb';
 import { RdbHelper } from '../../../common/db/RdbHelper';
 import { HeaderBackButton } from '../../../common/components/HeaderBackButton';
 import { HeaderActionButton } from '../../../common/components/HeaderActionButton';
+import { HitaButton } from '../../../common/components/HitaButton';
 import { ImmersiveHeader } from '../../../common/components/ImmersiveHeader';
 import { CompatibleMaterialModifier } from '../../../common/theme/CompatibleMaterialModifier';
 import { HeaderFadeMask } from '../../../common/components/HeaderFadeMask';
@@ -16,12 +18,15 @@ import { EasCampus, EasSession } from '../../eas/EasSession';
 import { EasSessionStore } from '../../eas/EasSessionStore';
 import { EasDataProvider } from '../../eas/EasDataProvider';
 import { isWeihaiGraduate } from '../../eas/data/WeihaiGraduateTimetable';
-import { BenbuGraduateData, isBenbuGraduate } from '../../eas/data/BenbuGraduateData';
+import { BenbuGcourseBridgeNeededError, BenbuGraduateData, isBenbuGraduate } from '../../eas/data/BenbuGraduateData';
+import { EasCampusUrls, EasUserAgent } from '../../eas/webLogin/EasWebLoginConfig';
+import { EasWebLoginController } from '../../eas/webLogin/EasWebLoginController';
+import { hostOf, parseCookiesHeader, pathOf } from '../../eas/webLogin/EasWebLoginProbe';
 import { EasUserMessages } from '../../eas/EasUserMessages';
 import { EasImportResult, EasReimportConfirm, EasTermStartResult, EasTimetableImporter } from '../../eas/EasTimetableImporter';
 import { TimetableChangeGroup } from '../data/TimetableUpdateDiff';
 import { TimetableUpdateDialog } from './TimetableUpdateDialog';
-import { EasTermItem } from '../../eas/model/EasModels';
+import { EasCourseItem, EasTermItem } from '../../eas/model/EasModels';
 import { EasTimeInDay, EasTimePeriodInDay, EasTimetable } from '../../../common/model/timetable/TimetableModels';
 import { TimetableSelectionStore } from '../data/TimetableSelectionStore';
 import { HitaColors } from '../../../common/theme/HitaColors';
@@ -53,11 +58,21 @@ export struct ImportTimetablePanel {
   /** 当前课表是手建或 ICS 导入时，可把教务课表合并进去并让它随教务更新。 */
   @State mergeTarget: EasTimetable | undefined = undefined;
   @State mergeIntoCurrent: boolean = false;
+  @State isBenbuGradSession: boolean = false;
+  @State webBridgeActive: boolean = false;
+  @State webBridgeHint: string = '正在通过校内 VPN 网页通道连接研究生课程系统…';
   @StorageProp('hita_status_bar_vp') statusBarInset: number = STATUS_BAR_INSET_FALLBACK;
   @StorageProp('hita_nav_bar_vp') navBarInset: number = NAV_BAR_INSET_FALLBACK;
   private session: EasSession | undefined = undefined;
   private pageScroller: Scroller = new Scroller();
   private detailsGeneration: number = 0;
+  private webCtrl: webview.WebviewController | undefined = undefined;
+  private webFetchDone: boolean = false;
+  private webGeneration: number = 0;
+  private webAttempt: number = 0;
+  private webProbeTimer: number = -1;
+  private webTimeoutTimer: number = -1;
+  private webCurrentUrl: string = '';
 
   async aboutToAppear(): Promise<void> {
     await this.load();
@@ -69,17 +84,18 @@ export struct ImportTimetablePanel {
     const ctx: common.Context = this.getUIContext().getHostContext() as common.Context;
     await EasSessionStore.getInstance().init(ctx);
     const campus: EasCampus | undefined = await EasSessionStore.getInstance().loadLastCampus();
-    if (campus === undefined) {
-      this.loading = false;
-      this.error = '请先登录教务系统';
-      return;
+    this.session = campus !== undefined ? await EasSessionStore.getInstance().load(campus) :
+      await EasSessionStore.getInstance().loadPreferred();
+    if (this.session === undefined || !this.session.isLogin()) {
+      this.session = await EasSessionStore.getInstance().loadPreferred();
     }
-    this.session = await EasSessionStore.getInstance().load(campus);
     if (this.session === undefined || !this.session.isLogin()) {
       this.loading = false;
+      this.isBenbuGradSession = false;
       this.error = '请先登录教务系统';
       return;
     }
+    this.isBenbuGradSession = isBenbuGraduate(this.session);
     try {
       await this.loadMergeTarget(ctx);
       const provider: EasDataProvider = new EasDataProvider(new EasApiClient());
@@ -93,8 +109,15 @@ export struct ImportTimetablePanel {
       }
       await this.loadTermDetails();
     } catch (e) {
-      this.error = EasUserMessages.fromError(e instanceof Error ? e.message : String(e),
-        '无法加载课表信息，请稍后重试');
+      if (this.isBenbuGradSession && e instanceof BenbuGcourseBridgeNeededError) {
+        this.terms = BenbuGraduateData.fallbackTerms();
+        this.selectedTermIndex = 0;
+        await this.loadTermDetails();
+        this.message = '已就绪：若直连受 VPN 校验限制，将自动启用网页通道同步课表';
+      } else {
+        this.error = EasUserMessages.fromError(e instanceof Error ? e.message : String(e),
+          '无法加载课表信息，请稍后重试');
+      }
     } finally {
       this.loading = false;
     }
@@ -123,9 +146,26 @@ export struct ImportTimetablePanel {
 
   aboutToDisappear(): void {
     this.detailsGeneration++;
+    this.closeBenbuWebBridge();
     if (this.closeTimer >= 0) {
       clearTimeout(this.closeTimer);
       this.closeTimer = -1;
+    }
+  }
+
+  private closeBenbuWebBridge(errorMessage: string = ''): void {
+    this.webGeneration++;
+    this.webBridgeActive = false;
+    if (this.webProbeTimer >= 0) {
+      clearTimeout(this.webProbeTimer);
+      this.webProbeTimer = -1;
+    }
+    if (this.webTimeoutTimer >= 0) {
+      clearTimeout(this.webTimeoutTimer);
+      this.webTimeoutTimer = -1;
+    }
+    if (errorMessage.length > 0) {
+      this.error = errorMessage;
     }
   }
 
@@ -308,14 +348,303 @@ export struct ImportTimetablePanel {
           this.closeTimer = -1;
           this.close();
         }, 500);
+      } else if (result.needsWebBridge && this.isBenbuGradSession) {
+        this.importing = false;
+        await this.openBenbuWebBridge();
+        return;
       } else if (!result.cancelled) {
         this.error = result.message.length > 0 ? result.message : '导入课表失败';
       }
     } catch (e) {
+      if (e instanceof BenbuGcourseBridgeNeededError && this.isBenbuGradSession) {
+        this.importing = false;
+        await this.openBenbuWebBridge();
+        return;
+      }
       this.error = EasUserMessages.fromError(e instanceof Error ? e.message : String(e),
         '导入课表失败，请稍后重试');
     } finally {
       this.importing = false;
+    }
+  }
+
+  private async openBenbuWebBridge(): Promise<void> {
+    const session: EasSession | undefined = this.session;
+    if (session === undefined || !isBenbuGraduate(session)) {
+      return;
+    }
+    if (this.terms.length === 0) {
+      this.terms = BenbuGraduateData.fallbackTerms();
+      this.selectedTermIndex = 0;
+    }
+    if (this.startTime <= 0) {
+      const sel: EasTermItem | undefined = this.selectedTerm();
+      this.startTime = ImportTimetablePanel.defaultBenbuGradTermStart(sel);
+    }
+    EasWebLoginController.applyItpBypass();
+    await this.seedBenbuWebCookiesIfEmpty(session);
+    this.webFetchDone = false;
+    this.error = '';
+    this.webGeneration++;
+    this.webAttempt = 0;
+    this.webCurrentUrl = EasCampusUrls.GRADUATE_BASE + BenbuGraduateData.TIMETABLE_ENTRY;
+    this.webCtrl = new webview.WebviewController();
+    this.webBridgeHint = '正在通过校内 VPN 网页通道打通研究生课程系统…';
+    this.webBridgeActive = true;
+    if (this.webTimeoutTimer >= 0) {
+      clearTimeout(this.webTimeoutTimer);
+    }
+    this.webTimeoutTimer = setTimeout(() => {
+      this.webTimeoutTimer = -1;
+      this.closeBenbuWebBridge('网页通道等待超时，请重试或重新登录教务');
+    }, 120000);
+  }
+
+  private static defaultBenbuGradTermStart(term: EasTermItem | undefined): number {
+    if (term !== undefined && /^\d{4}-\d{4}$/.test(term.yearCode)) {
+      const startYear: number = Number(term.yearCode.substring(0, 4));
+      if (term.termCode === '1') {
+        return EasTimetable.mondayMsOf(new Date(startYear, 8, 1).getTime());
+      }
+      if (term.termCode === '2') {
+        return EasTimetable.mondayMsOf(new Date(startYear + 1, 2, 1).getTime());
+      }
+      if (term.termCode === '3') {
+        return EasTimetable.mondayMsOf(new Date(startYear + 1, 6, 1).getTime());
+      }
+    }
+    return EasTimetable.mondayMsOf(Date.now());
+  }
+
+  private async seedBenbuWebCookiesIfEmpty(session: EasSession): Promise<void> {
+    try {
+      webview.WebCookieManager.putAcceptCookieEnabled(true);
+      webview.WebCookieManager.putAcceptThirdPartyCookieEnabled(true);
+      const existingYjsglScoped: string = await webview.WebCookieManager.fetchCookie(
+        EasCampusUrls.GRADUATE_BASE + BenbuGraduateData.PROFILE_PATH
+      );
+      if (!existingYjsglScoped || existingYjsglScoped.trim().length === 0) {
+        session.webCookies.forEach((value: string, key: string) => {
+          try {
+            const cookiePath: string = key.toLowerCase() === 'jsessionid' ? '/yjsgl' : '/';
+            webview.WebCookieManager.configCookieSync(
+              EasCampusUrls.GRADUATE_BASE + '/', key + '=' + value + '; Path=' + cookiePath
+            );
+          } catch (_) {
+          }
+        });
+      }
+      const existingGcourse: string = await webview.WebCookieManager.fetchCookie(
+        EasCampusUrls.GRADUATE_COURSE_BASE + BenbuGraduateData.COURSE_TIMETABLE_CURRENT
+      );
+      if ((!existingGcourse || existingGcourse.trim().length === 0) && session.gcourseCookies.size > 0) {
+        session.gcourseCookies.forEach((value: string, key: string) => {
+          try {
+            webview.WebCookieManager.configCookieSync(
+              EasCampusUrls.GRADUATE_COURSE_BASE + '/', key + '=' + value + '; Path=/'
+            );
+          } catch (_) {
+          }
+        });
+      }
+      await webview.WebCookieManager.saveCookieAsync();
+    } catch (_) {
+    }
+  }
+
+  private async handleBenbuWebPageEnd(url: string): Promise<void> {
+    if (!this.webBridgeActive || this.webFetchDone || url.length === 0) {
+      return;
+    }
+    this.webCurrentUrl = url;
+    if (this.webProbeTimer >= 0) {
+      clearTimeout(this.webProbeTimer);
+      this.webProbeTimer = -1;
+    }
+    const generation: number = this.webGeneration;
+    const attempt: number = ++this.webAttempt;
+    const host: string = hostOf(url);
+    const path: string = pathOf(url);
+    if (path.includes('/authserver/login') || path.includes('/authserver/reauthcheck/')) {
+      this.webBridgeHint = 'VPN / 统一认证需要验证，请在下方网页完成登录后自动继续';
+      return;
+    }
+    if (host === hostOf(EasCampusUrls.GRADUATE_COURSE_BASE)) {
+      if (path.includes('/to-welcome')) {
+        this.webBridgeHint = '正在完成课程系统身份交接；若长期停留此页请返回重新登录教务';
+        return;
+      }
+      this.webBridgeHint = '已进入研究生课程系统，正在直接读取个人课表…';
+      await this.extractBenbuTimetableFromWebView(generation, attempt, 0, false);
+    } else if (host === hostOf(EasCampusUrls.GRADUATE_BASE)) {
+      this.webBridgeHint = '正在从研究生管理系统跳转至课程系统…';
+    } else {
+      this.webBridgeHint = '正在完成校内 VPN 跳转，若出现登录页请完成认证…';
+    }
+  }
+
+  private triggerManualTimetableRead(): void {
+    if (!this.webBridgeActive || this.webFetchDone) {
+      return;
+    }
+    if (this.webProbeTimer >= 0) {
+      clearTimeout(this.webProbeTimer);
+      this.webProbeTimer = -1;
+    }
+    const generation: number = this.webGeneration;
+    const attempt: number = ++this.webAttempt;
+    let liveUrl: string = this.webCurrentUrl;
+    try {
+      const u: string = this.webCtrl?.getUrl() ?? '';
+      if (u.length > 0) liveUrl = u;
+    } catch (_) {
+    }
+    if (hostOf(liveUrl) !== hostOf(EasCampusUrls.GRADUATE_COURSE_BASE)) {
+      this.webBridgeHint = '尚未进入课程系统，正在重新打开课表入口…';
+      try {
+        this.webCtrl?.loadUrl(EasCampusUrls.GRADUATE_BASE + BenbuGraduateData.TIMETABLE_ENTRY);
+      } catch (_) {
+      }
+      return;
+    }
+    this.webBridgeHint = '正在读取当前网页中的研究生课表…';
+    void this.extractBenbuTimetableFromWebView(generation, attempt, 8, true);
+  }
+
+  private async extractBenbuTimetableFromWebView(generation: number, attempt: number,
+    retry: number, manual: boolean): Promise<void> {
+    const term: EasTermItem | undefined = this.selectedTerm();
+    const session: EasSession | undefined = this.session;
+    const wc: webview.WebviewController | undefined = this.webCtrl;
+    if (term === undefined || session === undefined || wc === undefined || this.webFetchDone ||
+      generation !== this.webGeneration || attempt !== this.webAttempt) {
+      return;
+    }
+    try {
+      const ckRaw: string = await EasWebLoginController.tryFetchCookieWithPartitioned(
+        EasCampusUrls.GRADUATE_COURSE_BASE + BenbuGraduateData.COURSE_TIMETABLE_CURRENT
+      );
+      const parsedCk: Map<string, string> = parseCookiesHeader(ckRaw ?? '');
+      BenbuGraduateData.extractGatewayCookies(session.webCookies).forEach((v: string, k: string) => {
+        if (!parsedCk.has(k)) {
+          parsedCk.set(k, v);
+        }
+      });
+      if (EasSession.isNotBlank(EasSession.cookieValue(parsedCk, 'JSESSIONID'))) {
+        session.gcourseCookies = parsedCk;
+        await EasSessionStore.getInstance().updateGcourseCookies(session);
+      }
+    } catch (_) {
+    }
+    if (generation !== this.webGeneration || attempt !== this.webAttempt || this.webFetchDone) {
+      return;
+    }
+
+    let xh: string = (session.stuId || session.username || '').trim();
+    if (xh.length < 4) {
+      try {
+        const resp = await BenbuGraduateData.verifyLogin(session.webCookies, 10000);
+        xh = BenbuGraduateData.studentId(resp);
+        if (xh.length >= 4) {
+          session.stuId = xh;
+        }
+      } catch (_) {
+      }
+    }
+    if (xh.length < 4) {
+      this.webBridgeHint = '未读取到研究生学号，请返回重新登录教务后再试';
+      return;
+    }
+
+    const primaryEndpoint: string = (term.isCurrent ? BenbuGraduateData.COURSE_TIMETABLE_CURRENT :
+      BenbuGraduateData.COURSE_TIMETABLE_HISTORY) + '?xh=' + encodeURIComponent(xh) +
+      '&xnxq=' + encodeURIComponent(term.getCode()) + (term.isCurrent ? '&ys=1' : '');
+    const secondaryEndpoint: string = (term.isCurrent ? BenbuGraduateData.COURSE_TIMETABLE_HISTORY :
+      BenbuGraduateData.COURSE_TIMETABLE_CURRENT) + '?xh=' + encodeURIComponent(xh) +
+      '&xnxq=' + encodeURIComponent(term.getCode()) + (term.isCurrent ? '' : '&ys=1');
+    const gcourseHost: string = JSON.stringify(hostOf(EasCampusUrls.GRADUATE_COURSE_BASE));
+    const script: string =
+      '(function(){' +
+      '  if(location.hostname.toLowerCase() !== ' + gcourseHost + '){' +
+      '    return JSON.stringify({ status: 0, hostMismatch: true, body: "" });' +
+      '  }' +
+      '  function fetchSync(ep){' +
+      '    try {' +
+      '      var xhr = new XMLHttpRequest();' +
+      '      xhr.open("GET", ep, false);' +
+      '      xhr.setRequestHeader("X-Requested-With", "XMLHttpRequest");' +
+      '      xhr.setRequestHeader("Accept", "application/json, text/plain, */*");' +
+      '      xhr.send(null);' +
+      '      return { status: xhr.status, body: xhr.responseText || "" };' +
+      '    } catch(e){ return { status: 0, body: "" }; }' +
+      '  }' +
+      '  var r1 = fetchSync(' + JSON.stringify(primaryEndpoint) + ');' +
+      '  if(r1.status === 200 && r1.body.trim().length > 2) return JSON.stringify(r1);' +
+      '  var r2 = fetchSync(' + JSON.stringify(secondaryEndpoint) + ');' +
+      '  return JSON.stringify(r2.status === 200 && r2.body.trim().length > 2 ? r2 : r1);' +
+      '})()';
+
+    let parseError: string = '';
+    try {
+      const rawResult: string = await wc.runJavaScript(script);
+      if (generation !== this.webGeneration || attempt !== this.webAttempt || this.webFetchDone) {
+        return;
+      }
+      let decoded: Object = JSON.parse(rawResult) as Object;
+      if (typeof decoded === 'string') {
+        decoded = JSON.parse(decoded as string) as Object;
+      }
+      const obj: Record<string, Object> = decoded as Record<string, Object>;
+      const status: number = Number(obj['status'] ?? 0);
+      const body: string = String(obj['body'] ?? '');
+      if (status === 200 && body.trim().length > 2) {
+        try {
+          const courses: EasCourseItem[] = BenbuGraduateData.parseTimetable(body);
+          this.webFetchDone = true;
+          this.closeBenbuWebBridge();
+          const ctx: common.Context = this.getUIContext().getHostContext() as common.Context;
+          const confirm: EasReimportConfirm = {
+            updateEdited: (changes: TimetableChangeGroup[]): Promise<boolean> => this.askUpdateEdited(changes),
+            replaceAll: (reason: string): Promise<boolean> => this.askReplaceAll(reason)
+          };
+          const result: EasImportResult = await EasTimetableImporter.importBenbuGraduateWebCourses(
+            ctx, session, term, courses, this.startTime, this.schedule, confirm,
+            this.mergeIntoCurrent && this.mergeTarget !== undefined ? this.mergeTarget.id : undefined
+          );
+          if (result.success && result.timetable !== undefined) {
+            await TimetableSelectionStore.getInstance().init(ctx);
+            await TimetableSelectionStore.getInstance().save(result.timetable.id);
+            this.message = result.message;
+            this.getUIContext().getPromptAction().showToast({ message: result.message });
+            this.onImported();
+            this.closeTimer = setTimeout(() => {
+              this.closeTimer = -1;
+              this.close();
+            }, 500);
+          } else if (!result.cancelled) {
+            this.error = result.message.length > 0 ? result.message : '导入课表失败';
+          }
+          return;
+        } catch (err) {
+          parseError = err instanceof Error ? err.message : '';
+        }
+      }
+    } catch (_) {
+    }
+
+    if (generation !== this.webGeneration || attempt !== this.webAttempt || this.webFetchDone) {
+      return;
+    }
+    if (!manual && retry < 8) {
+      this.webBridgeHint = '正在等待课程系统会话就绪（第 ' + (retry + 1).toString() + ' 次探测）…';
+      this.webProbeTimer = setTimeout(() => {
+        this.webProbeTimer = -1;
+        void this.extractBenbuTimetableFromWebView(generation, attempt, retry + 1, false);
+      }, 1000);
+    } else if (parseError.length > 0) {
+      this.webBridgeHint = parseError + '（可切换学期或点击右上角“立即读取”重试）';
+    } else {
+      this.webBridgeHint = '暂未读取到课表数据：请确认页面已登录课表页后点击右上角“立即读取”';
     }
   }
 
@@ -376,20 +705,79 @@ export struct ImportTimetablePanel {
 
   build() {
     Stack({ alignContent: Alignment.Top }) {
-      if (this.loading) {
+      if (this.webBridgeActive && this.webCtrl !== undefined) {
+        Column() {
+          Blank().height(HEADER_HEIGHT);
+          Text(this.webBridgeHint)
+            .fontSize(HitaDesign.caption)
+            .fontColor(HitaColors.primary)
+            .width('100%')
+            .padding({ left: HitaDesign.inset, right: HitaDesign.inset, top: HitaDesign.spaceXs, bottom: HitaDesign.spaceXs })
+            .backgroundColor($r('app.color.hita_selected_e8f3fd'));
+          Web({ src: EasCampusUrls.GRADUATE_BASE + BenbuGraduateData.TIMETABLE_ENTRY, controller: this.webCtrl })
+            .javaScriptAccess(true)
+            .domStorageAccess(true)
+            .databaseAccess(true)
+            .mixedMode(MixedMode.All)
+            .multiWindowAccess(true)
+            .allowWindowOpenMethod(true)
+            .onControllerAttached(() => {
+              try {
+                this.webCtrl?.setCustomUserAgent(EasUserAgent.SHENZHEN_DESKTOP);
+              } catch (_) {
+              }
+            })
+            .onWindowNew((event) => {
+              if (event && event.targetUrl && event.targetUrl.length > 0) {
+                try {
+                  this.webCtrl?.loadUrl(event.targetUrl);
+                } catch (_) {
+                }
+              }
+            })
+            .onPageEnd((event) => {
+              void this.handleBenbuWebPageEnd(event?.url ?? '');
+            })
+            .onLoadFinished((event) => {
+              if (event && event.url && event.url !== this.webCurrentUrl) {
+                void this.handleBenbuWebPageEnd(event.url);
+              }
+            })
+            .width('100%')
+            .layoutWeight(1);
+        }
+        .width('100%')
+        .height('100%');
+      } else if (this.loading) {
         LoadingProgress()
           .width(32)
           .height(32)
           .color(HitaColors.primary)
           .margin({ top: HEADER_HEIGHT + 80 });
       } else if (this.error.length > 0 && this.terms.length === 0) {
-        Column() {
+        Column({ space: HitaDesign.spaceMd }) {
           Text(this.error)
             .fontSize(HitaDesign.body)
-            .fontColor(TEXT_PRIMARY);
+            .fontColor(TEXT_PRIMARY)
+            .textAlign(TextAlign.Center);
+          HitaButton({
+            label: '重试',
+            buttonHeight: HitaDesign.controlHeight,
+            fitContent: true,
+            onTap: () => { void this.load(); }
+          });
+          if (this.isBenbuGradSession) {
+            HitaButton({
+              label: '使用网页通道直接同步',
+              buttonHeight: HitaDesign.controlHeight,
+              fitContent: true,
+              onTap: () => { void this.openBenbuWebBridge(); }
+            });
+          }
         }
         .width('100%')
         .height('100%')
+        .padding(28)
         .justifyContent(FlexAlign.Center);
       } else {
         Scroll(this.pageScroller) {
@@ -400,6 +788,14 @@ export struct ImportTimetablePanel {
               this.mergeCard();
             }
             this.dateCard();
+            if (this.isBenbuGradSession) {
+              HitaButton({
+                label: '使用网页通道直接同步（VPN 校验兜底）',
+                buttonHeight: HitaDesign.controlHeight,
+                disabled: this.importing || this.detailsLoading || this.selectedTerm() === undefined,
+                onTap: () => { void this.openBenbuWebBridge(); }
+              });
+            }
             this.scheduleCard();
             if (this.error.length > 0) {
               Text(this.error)
@@ -436,21 +832,37 @@ export struct ImportTimetablePanel {
         CompatibleSheetMaterial.isEnabled() }) {
         Row() {
           HeaderBackButton({
-            onBack: () => { if (!this.importing) this.close(); }
+            onBack: () => {
+              if (this.webBridgeActive) {
+                this.closeBenbuWebBridge();
+              } else if (!this.importing) {
+                this.close();
+              }
+            }
           })
             .margin({ right: 12 });
-          Text('导入课表')
+          Text(this.webBridgeActive ? '网页通道同步课表' : '导入课表')
             .fontSize(HitaDesign.title)
             .fontWeight(FontWeight.Medium)
             .fontColor(TEXT_PRIMARY)
             .layoutWeight(1)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis });
-          HeaderActionButton({ label: this.importing ? '导入中' : '导入',
-            disabled: this.importing || this.loading || this.detailsLoading || this.startTime <= 0 ||
-              this.selectedTerm() === undefined,
-            materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(), onTap: () => this.import() })
-            .margin({ left: HitaDesign.spaceXs });
+          if (this.webBridgeActive) {
+            HeaderActionButton({
+              label: '立即读取',
+              disabled: false,
+              materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(),
+              onTap: () => { this.triggerManualTimetableRead(); }
+            })
+              .margin({ left: HitaDesign.spaceXs });
+          } else {
+            HeaderActionButton({ label: this.importing ? '导入中' : '导入',
+              disabled: this.importing || this.loading || this.detailsLoading || this.startTime <= 0 ||
+                this.selectedTerm() === undefined,
+              materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(), onTap: () => this.import() })
+              .margin({ left: HitaDesign.spaceXs });
+          }
         }
         .width('100%')
         .height(HEADER_HEIGHT)

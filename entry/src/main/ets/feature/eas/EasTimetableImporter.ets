@@ -13,7 +13,7 @@ import {
   newId
 } from '../../common/model/timetable/TimetableModels';
 import { EasCampus, EasSession } from './EasSession';
-import { BenbuGraduateData, isBenbuGraduate } from './data/BenbuGraduateData';
+import { BenbuGcourseBridgeNeededError, BenbuGraduateData, isBenbuGraduate } from './data/BenbuGraduateData';
 import { DemoAccount } from './demo/DemoAccount';
 import { DemoTimetableData } from './demo/DemoTimetableData';
 import { EasSessionStore } from './EasSessionStore';
@@ -71,6 +71,8 @@ export class EasImportResult {
   success: boolean = false;
   /** 用户在确认框里取消了整体重建，不算失败。 */
   cancelled: boolean = false;
+  /** 本部研究生 gcourse 遇到 VPN 浏览器校验时置为 true，由导入页自动展开网页直采通道。 */
+  needsWebBridge: boolean = false;
   message: string = '';
   timetable: EasTimetable | undefined = undefined;
   term: EasTermItem | undefined = undefined;
@@ -241,8 +243,105 @@ export class EasTimetableImporter {
       }
       return result;
     } catch (e) {
+      if (e instanceof BenbuGcourseBridgeNeededError) {
+        result.needsWebBridge = true;
+        result.message = e.message;
+        return result;
+      }
       const text: string = e instanceof Error ? e.message : String(e);
       hilog.error(DOMAIN, TAG, 'import failed %{public}s', text);
+      result.message = EasUserMessages.fromError(text, '导入课表失败，请稍后重试');
+      return result;
+    }
+  }
+
+  /**
+   * 本部研究生网页直采通道：将 ArkWeb 在已认证 gcourse 上下文中解析出的课程复用统一入库管线写入 RDB。
+   */
+  static async importBenbuGraduateWebCourses(context: common.Context, session: EasSession, term: EasTermItem,
+    courses: EasCourseItem[], startTimeMs: number, scheduleOverride?: EasTimePeriodInDay[],
+    confirm?: EasReimportConfirm, targetTimetableId?: string): Promise<EasImportResult> {
+    const result: EasImportResult = new EasImportResult();
+    result.term = term;
+    try {
+      await EasSessionStore.getInstance().init(context);
+      const rdb: RdbHelper = RdbHelper.getInstance();
+      await rdb.init(context);
+      result.courseCount = courses.length;
+      if (courses.length === 0) {
+        result.message = '课表为空，未导入';
+        return result;
+      }
+      let target: EasTimetable | undefined = undefined;
+      if (targetTimetableId !== undefined && targetTimetableId.length > 0) {
+        target = await rdb.getTimetableById(targetTimetableId, true);
+        const code: string = EasTimetableImporter.timetableCode(session, term);
+        if (target === undefined) {
+          result.message = '要合并的课表已不存在';
+          return result;
+        }
+        if (target.code === code) {
+          target = undefined;
+        } else if (EasTimetableImporter.isEasTimetable(target)) {
+          result.message = '当前课表已关联其他教务学期，不能合并';
+          return result;
+        } else {
+          const owner: EasTimetable | undefined = await rdb.getTimetableByEasCode(code);
+          if (owner !== undefined) {
+            result.message = '这个学期已有教务课表“' + owner.name + '”，请直接重新导入';
+            return result;
+          }
+        }
+      }
+      const startTime: number = Number.isFinite(startTimeMs) && startTimeMs > 0 ?
+        EasTimetable.mondayMsOf(startTimeMs) : EasTimetable.mondayMsOf(Date.now());
+      const schedule: EasTimePeriodInDay[] = scheduleOverride !== undefined && scheduleOverride.length > 0 ?
+        scheduleOverride : BenbuGraduateData.schedule();
+      const plan: EasImportPlan = await EasTimetableImporter.buildImport(rdb, session, term, courses, schedule,
+        startTime, target);
+      let outcome: EasReimportOutcome | undefined = undefined;
+      let overlay: TimetableMergePlan | undefined = undefined;
+      if (target !== undefined) {
+        overlay = await EasTimetableImporter.overlay(rdb, plan);
+      } else if (plan.replaceCourses) {
+        outcome = await EasTimetableImporter.reimport(rdb, plan, confirm);
+        if (outcome === EasReimportOutcome.CANCELLED) {
+          result.cancelled = true;
+          result.message = '已取消导入';
+          return result;
+        }
+        if (outcome === EasReimportOutcome.NEEDS_CONFIRM) {
+          result.message = '这个学期已经导入过，请在“导入课表”里重新导入';
+          return result;
+        }
+      } else {
+        await EasTimetableImporter.savePlan(rdb, plan);
+      }
+      const timetable: EasTimetable = plan.timetable;
+      result.timetable = timetable;
+      const readback: EasEventItem[] = await rdb.getEventsOfTimetable(timetable.id);
+      result.eventCount = readback.length;
+      if (readback.length === 0) {
+        result.message = '课表保存失败，请重试';
+        return result;
+      }
+      await EasTimetableImporter.rememberRemote(context, timetable.id, plan.events);
+      result.success = true;
+      result.message = '已通过网页通道导入 ' + readback.length.toString() + ' 个课次';
+      if (overlay !== undefined) {
+        result.message = '已合并到“' + timetable.name + '”：更新 ' + overlay.updates.length.toString() + ' 个、新增 ' +
+          overlay.inserts.length.toString() + ' 个课次';
+      } else if (outcome === EasReimportOutcome.MERGED) {
+        result.message = '已重新导入，保留了你添加、修改和翘掉的课';
+      } else if (outcome === EasReimportOutcome.EDITS_UPDATED) {
+        result.message = '已重新导入，你改过的课已换成教务版本';
+      } else if (outcome === EasReimportOutcome.REPLACED) {
+        result.message = '已重新导入 ' + readback.length.toString() + ' 个课次';
+      }
+      return result;
+    } catch (e) {
+      const text: string = e instanceof Error ? e.message : String(e);
+      hilog.error(DOMAIN, TAG, 'web import failed %{public}s', text);
       result.message = EasUserMessages.fromError(text, '导入课表失败，请稍后重试');
       return result;
     }

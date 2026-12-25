@@ -16,8 +16,8 @@ import { loginAssetResponse } from './LoginAssets';
 import { EasSession } from '../EasSession';
 import { EasSessionStore } from '../EasSessionStore';
 import { EasWebLoginController } from './EasWebLoginController';
-import { easWebLoginConfigFor, EasCampusConfig, isDirectEasBase, secureShenzhenDirectUrl } from './EasWebLoginConfig';
-import { isAuthenticationPage, isMfaPage } from './EasWebLoginProbe';
+import { easWebLoginConfigFor, EasCampusConfig, EasCampusUrls, isDirectEasBase, secureShenzhenDirectUrl } from './EasWebLoginConfig';
+import { isAuthenticationPage, isBenbuEasPage, isMfaPage, isPortalHomePage } from './EasWebLoginProbe';
 import { resolveEasLoginRoute } from './EasLoginRoute';
 import { HitaColors } from '../../../common/theme/HitaColors';
 import { HeaderBackButton } from '../../../common/components/HeaderBackButton';
@@ -57,6 +57,8 @@ export struct EasLoginPage {
   @State webReady: boolean = false;
   @State canGoBack: boolean = false;
   @State recoveryBusy: boolean = false;
+  @State onBenbuPortal: boolean = false;
+  @State phaseDetail: string = '';
 
   aboutToAppear(): void {
     this.pageActive = this.active;
@@ -88,6 +90,9 @@ export struct EasLoginPage {
       this.campusCode, this.initialUrl);
 
     const ctrl: EasWebLoginController = this.loginController;
+    ctrl.onPhaseChanged = (_phase: string, detail: string) => {
+      if (this.pageActive && !this.loginCompleted) this.phaseDetail = detail;
+    };
     ctrl.onProgress = (p: number) => {
       if (this.pageActive && !this.loginCompleted) this.progressValue = p;
     };
@@ -100,12 +105,15 @@ export struct EasLoginPage {
       const generation: number = this.callbackGeneration;
       this.clearPageLoadTimer();
       const ctx: common.Context = this.getUIContext().getHostContext() as common.Context;
+      hilog.info(DOMAIN, TAG, 'EasLoginPage onFinished campus=%{public}s type=%{public}s hasStuId=%{public}s gcourse=%{public}d',
+        this.campusCode, this.studentType, String((session?.stuId ?? '').length > 0), session?.gcourseCookies?.size ?? 0);
       EasSessionStore.getInstance().init(ctx).then(() => {
         if (!this.pageActive || generation !== this.callbackGeneration) {
           return Promise.resolve(false);
         }
         return EasSessionStore.getInstance().save(session);
       }).then((saved: boolean) => {
+        hilog.info(DOMAIN, TAG, 'EasLoginPage session saved=%{public}s', String(saved));
         if (this.pageActive && generation === this.callbackGeneration && saved) {
           this.onLoggedIn(session);
         } else if (this.pageActive && generation === this.callbackGeneration) {
@@ -184,6 +192,10 @@ export struct EasLoginPage {
     }
   }
 
+  private static baseUrlOf(url: string): string {
+    return url.split('#')[0].split('?')[0].replace(/\/+$/, '').toLowerCase();
+  }
+
   private pageEnded(url: string): void {
     if (!this.pageActive || this.loginCompleted) {
       return;
@@ -192,8 +204,30 @@ export struct EasLoginPage {
       this.completeRecovery();
       return;
     }
-    if (this.recoveryBusy || url !== this.currentPageUrl) {
+    if (this.recoveryBusy) {
       return;
+    }
+    let effectiveUrl: string = url;
+    if (url !== this.currentPageUrl) {
+      let liveUrl: string = '';
+      try {
+        liveUrl = this.webController.getUrl();
+      } catch (_) {
+      }
+      // 在可选的课程/实验桥接阶段不因重定向 URL 差异丢弃 onPageEnd，确保及时捕获会话收尾。
+      if (this.loginController.inOptionalSteps()) {
+        effectiveUrl = liveUrl.length > 0 ? liveUrl : url;
+        this.currentPageUrl = effectiveUrl;
+      } else {
+        // 校园门户 Vue SPA 常通过 replaceState 去掉 ?ticket=... 或追加 #/ 路由而不再次触发 onPageBegin
+        if (liveUrl.length === 0 ||
+          (liveUrl !== url && EasLoginPage.baseUrlOf(liveUrl) !== EasLoginPage.baseUrlOf(url))) {
+          return;
+        }
+        effectiveUrl = liveUrl;
+        this.currentPageUrl = liveUrl;
+        this.loginController.notifyPageBegin(liveUrl);
+      }
     }
     this.clearPageLoadTimer();
     // 门户错误页也触发加载完成，不能据此认定校园网教务可用。
@@ -220,8 +254,15 @@ export struct EasLoginPage {
     }
     this.firstPageLoaded = true;
     this.webReady = true;
+    this.onBenbuPortal = this.campusCode === 'BENBU' && this.studentType === '2' &&
+      !isAuthenticationPage(effectiveUrl) && !isMfaPage(effectiveUrl) &&
+      effectiveUrl.indexOf('yjsgl-hit-edu-cn') < 0 && effectiveUrl.indexOf('gcourse-hit-edu-cn') < 0;
+    if (this.campusCode === 'BENBU' && this.studentType === '2') {
+      hilog.info(DOMAIN, TAG, 'Benbu grad pageEnded url=%{public}s portal=%{public}s',
+        effectiveUrl.replace(/[?#][\s\S]*$/, ''), String(this.onBenbuPortal));
+    }
     this.updateWebNavigation();
-    this.loginController.notifyPageEnd(url);
+    this.loginController.notifyPageEnd(effectiveUrl);
   }
 
   private pageLoadFinished(url: string): void {
@@ -229,22 +270,25 @@ export struct EasLoginPage {
       return;
     }
     // ArkWeb's final main-frame callback also covers redirects and fragment navigation.
-    // Compare against the live URL so a late callback cannot finish an earlier page.
+    // Compare against the live URL (allowing SPA hash/query rewrites on the same path).
+    let liveUrl: string = '';
     try {
-      if (this.webController.getUrl() !== url) {
-        return;
-      }
+      liveUrl = this.webController.getUrl();
     } catch (e) {
       return;
     }
-    if (url === this.currentPageUrl && this.webReady) {
+    if (liveUrl !== url && EasLoginPage.baseUrlOf(liveUrl) !== EasLoginPage.baseUrlOf(url)) {
       return;
     }
-    if (url !== this.currentPageUrl) {
-      this.currentPageUrl = url;
-      this.loginController.notifyPageBegin(url);
+    const targetUrl: string = liveUrl.length > 0 ? liveUrl : url;
+    if (targetUrl === this.currentPageUrl && this.webReady) {
+      return;
     }
-    this.pageEnded(url);
+    if (targetUrl !== this.currentPageUrl) {
+      this.currentPageUrl = targetUrl;
+      this.loginController.notifyPageBegin(targetUrl);
+    }
+    this.pageEnded(targetUrl);
   }
 
   private confirmRecovery(): void {
@@ -437,6 +481,46 @@ export struct EasLoginPage {
         .backgroundColor($r('app.color.hita_selected_e8f1fb'))
         .visibility(this.webReady ? Visibility.None : Visibility.Visible)
 
+      // 认证推进/课程系统同步提示条（用户可见，避免误以为页面卡死）
+      if (this.phaseDetail.length > 0 && this.loginController.isVerifying() && !this.recoveryBusy && this.errorText.length === 0) {
+        Row({ space: HitaDesign.spaceXs }) {
+          LoadingProgress()
+            .width(HitaDesign.iconSm)
+            .height(HitaDesign.iconSm)
+            .color(HitaColors.primary);
+          Text(this.phaseDetail)
+            .fontSize(HitaDesign.caption)
+            .fontColor(HitaColors.primary)
+            .layoutWeight(1);
+        }
+        .width('100%')
+        .padding({ left: HitaDesign.inset, right: HitaDesign.inset, top: HitaDesign.spaceXs, bottom: HitaDesign.spaceXs })
+        .backgroundColor($r('app.color.hita_selected_e8f3fd'));
+      } else if (this.onBenbuPortal && !this.recoveryBusy && this.errorText.length === 0) {
+        Row({ space: 8 }) {
+          Text('已登录校园门户，正在自动进入研究生系统…')
+            .fontSize(HitaDesign.caption)
+            .fontColor(HitaColors.primary)
+            .layoutWeight(1);
+          Button('立即进入')
+            .fontSize(HitaDesign.caption)
+            .fontColor(HitaColors.onPrimary)
+            .backgroundColor(HitaColors.primaryFill)
+            .height(28)
+            .onClick(() => {
+              try {
+                const target: string = EasCampusUrls.BENBU_GRADUATE_JWTS;
+                this.watchPageLoad(target);
+                this.webController.loadUrl(target);
+              } catch (_) {
+              }
+            });
+        }
+        .width('100%')
+        .padding({ left: HitaDesign.inset, right: HitaDesign.inset, top: HitaDesign.spaceXs, bottom: HitaDesign.spaceXs })
+        .backgroundColor($r('app.color.hita_selected_e8f3fd'));
+      }
+
       // 错误提示条
       if (this.errorText.length > 0 || this.recoveryBusy) {
         Row() {
@@ -504,7 +588,8 @@ export struct EasLoginPage {
                 return;
               }
               this.attachStarted = true;
-              hilog.info(DOMAIN, TAG, 'Web controller attached, starting EAS login: %{public}s', this.initialUrl);
+              hilog.info(DOMAIN, TAG, 'Web controller attached, campus=%{public}s type=%{public}s initialUrl=%{public}s',
+                this.campusCode, this.studentType, this.initialUrl);
               this.loginController.attachWeb(this.webController);
               this.loginController.start(this.campusCode, this.studentType, this.config);
               this.watchPageLoad(this.initialUrl);
@@ -536,6 +621,20 @@ export struct EasLoginPage {
               const p: number = event !== undefined && event !== null ? event.newProgress : 0;
               this.progressValue = p;
               this.loginController.notifyProgress(p);
+              if (p === 100 && this.campusCode === 'BENBU' && this.studentType === '2' && !this.recoveryBusy) {
+                try {
+                  const liveUrl: string = this.webController.getUrl();
+                  if (liveUrl.length > 0) {
+                    if (isPortalHomePage(liveUrl, EasWebLoginController.campusOfCode(this.campusCode))) {
+                      this.onBenbuPortal = true;
+                      this.pageLoadFinished(liveUrl);
+                    } else if (isBenbuEasPage(liveUrl, '2') || liveUrl.indexOf('gcourse') >= 0) {
+                      this.pageLoadFinished(liveUrl);
+                    }
+                  }
+                } catch (_) {
+                }
+              }
             })
             .onInterceptRequest((event) => {
               if (this.campusCode !== 'WEIHAI' || !this.pageActive || this.loginCompleted ||

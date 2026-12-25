@@ -40,6 +40,8 @@ export class EasSession {
   electronicExpToken: string = '';
   /** 本部实验教学系统(sjjx)会话 Cookie（经 jwts 的 /loginsysj/loginSygl 桥接取得） */
   sjjxCookies: Map<string, string> = new Map<string, string>();
+  /** 本部研究生课程与成绩系统(gcourse)会话 Cookie（经 yjsgl 的 /yjsgl/outInterface/grkb 桥接取得） */
+  gcourseCookies: Map<string, string> = new Map<string, string>();
   /** 会话代数：用于失效/刷新判定，每次重登 +1 */
   sessionGeneration: number = 0;
   /** 仅在实际教务请求确认认证失效后置为 true；重新登录成功时清除。 */
@@ -107,6 +109,7 @@ export class EasSession {
     // A renewal whose optional laboratory steps timed out brings no lab credentials; keep the ones still held.
     if (source.electronicExpToken.length > 0) this.electronicExpToken = source.electronicExpToken;
     if (source.sjjxCookies.size > 0) this.sjjxCookies = EasSession.copyMap(source.sjjxCookies);
+    if (source.gcourseCookies.size > 0) this.gcourseCookies = EasSession.copyMap(source.gcourseCookies);
     this.sessionGeneration = source.sessionGeneration;
     this.loginExpired = source.loginExpired;
     this.expiredReason = source.expiredReason;
@@ -165,6 +168,7 @@ export class EasSession {
       'webBaseUrl': this.webBaseUrl,
       'electronicExpToken': this.electronicExpToken,
       'sjjxCookies': EasSession.encodeMap(this.sjjxCookies),
+      'gcourseCookies': EasSession.encodeMap(this.gcourseCookies),
       'sessionGeneration': this.sessionGeneration,
       'loginExpired': this.loginExpired,
       'expiredReason': this.expiredReason,
@@ -215,6 +219,7 @@ export class EasSession {
       }
       s.electronicExpToken = str('electronicExpToken');
       s.sjjxCookies = EasSession.decodeMap(o['sjjxCookies']);
+      s.gcourseCookies = EasSession.decodeMap(o['gcourseCookies']);
       s.sessionGeneration = Number(o['sessionGeneration'] ?? 0);
       s.loginExpired = o['loginExpired'] === true;
       s.expiredReason = str('expiredReason');

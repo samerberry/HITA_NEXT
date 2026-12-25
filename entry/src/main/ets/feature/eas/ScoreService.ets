@@ -43,7 +43,8 @@ export class ScoreService {
     if (isBenbuGraduate(session)) {
       const grades = await new BenbuGraduateData(this.api).grades(session, term);
       result.items = grades.items;
-      result.summaryMessage = grades.includesAllTerms ? '教务成绩表未区分学期，已显示全部成绩' : '教务未提供官方统计';
+      result.summaryMessage = BenbuGraduateData.isAllTermsOption(term) ? '已显示全部已公布研究生成绩' :
+        (grades.includesAllTerms ? '教务成绩表未区分学期，已显示全部成绩' : '教务未提供官方统计');
       return result;
     }
     if (session.campus === EasCampus.SHENZHEN) {

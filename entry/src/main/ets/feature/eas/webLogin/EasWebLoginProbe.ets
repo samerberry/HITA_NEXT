@@ -130,7 +130,8 @@ export function shenzhenWebBaseUrl(host: string, proxyBaseUrl: string, directBas
 
 /**
  * parseCookies（L3483-3592）：";" 切分 → 每段 trim → 首个 "=" 拆 k/v；空段/无 "=" /空 key 跳过。
- * 注意：不识别 Cookie 属性（Expires/Path 等会并入 value）。
+ * 遵循 RFC 6265 最长路径优先语义：Chromium / ArkWeb 返回同名 Cookie 时更精确路径（如 Path=/yjsgl）
+ * 排在前面，保留首个非空值，避免后续浅路径（如 Path=/）旧 JSESSIONID 覆盖有效会话。
  */
 export function parseCookiesHeader(header: string): Map<string, string> {
   const out: Map<string, string> = new Map<string, string>();
@@ -149,7 +150,7 @@ export function parseCookiesHeader(header: string): Map<string, string> {
     }
     const k: string = seg.substring(0, eq).trim();
     const v: string = seg.substring(eq + 1).trim();
-    if (k.length > 0) {
+    if (k.length > 0 && (!out.has(k) || (isBlank(out.get(k)) && !isBlank(v)))) {
       out.set(k, v);
     }
   }
@@ -294,7 +295,8 @@ export function isCredentialPromptPage(url: string): boolean {
 export function ignoresLoginFormDuringRenewal(url: string): boolean {
   const host: string = hostOf(url);
   return host === hostOf(EasCampusUrls.SHENZHEN_DIRECT_BASE) || isShenzhenProxyJwPage(url) ||
-    host === hostOf(EasCampusUrls.SJJX_BASE) || host === hostOf(EasCampusUrls.EELABINFO_URL);
+    host === hostOf(EasCampusUrls.SJJX_BASE) || host === hostOf(EasCampusUrls.EELABINFO_URL) ||
+    host === hostOf(EasCampusUrls.GRADUATE_COURSE_BASE);
 }
 
 /** Only the configured EAS host may supply a Benbu session, not CAS or a portal. */
@@ -354,8 +356,12 @@ export function isPortalHomePage(url: string, campus: EasCampus): boolean {
     const isRoot: boolean = path.length === 0 || path === '/';
     return isWeihaiHost && !isLoginPath && (isRoot || hasPortalIndicator);
   }
-  // BENBU
-  return host === hostOf(EasCampusUrls.BENBU_BASE) && (path === '/portal/home' || path === '/portal');
+  // BENBU：兼容新版校园门户认证后的多种路径（/portal/home、/portal/index、/portal/m/...、/new/index.html、/ 及校内直连 i.hit.edu.cn）
+  const isBenbuPortalHost: boolean = host === hostOf(EasCampusUrls.BENBU_BASE) || host === 'i.hit.edu.cn';
+  return isBenbuPortalHost &&
+    path.indexOf('login') < 0 && path.indexOf('authserver') < 0 &&
+    path.indexOf('reauth') < 0 && path.indexOf('logout') < 0 &&
+    path.indexOf('shortcut') < 0;
 }
 
 /** isTrustPortalPage L3015-3033：host==trust.hitsz.edu.cn 且 path startsWith /portal。 */
@@ -447,7 +453,9 @@ export function isSuccessPageFor(url: string, cookies: Map<string, string>, camp
   }
   const path: string = pathOf(url);
   if (studentType === '2') {
-    return path.indexOf('/xs/index') >= 0 &&
+    const gradReadyPath: boolean = path.indexOf('/xs/index') >= 0 ||
+      (path.length > 1 && path.indexOf('login') < 0 && path.indexOf('logout') < 0);
+    return gradReadyPath &&
       hasRequiredCookiesFor(cookies, url, campus, studentType);
   }
   return path.indexOf('login') < 0 && hasRequiredCookiesFor(cookies, url, campus, studentType);
