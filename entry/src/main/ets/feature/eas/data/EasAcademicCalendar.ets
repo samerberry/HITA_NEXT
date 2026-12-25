@@ -220,7 +220,7 @@ export class EasAcademicCalendar {
       date.getMonth() === month - 1 && date.getDate() === day ? date.getTime() : undefined;
   }
 
-  private static matchesTerm(date: number, term: EasTermItem): boolean {
+  static matchesTerm(date: number, term: EasTermItem): boolean {
     const years: RegExpExecArray | null = /^(\d{4})(?:-(\d{4}))?$/.exec(term.yearCode);
     if (years === null) {
       return false;

@@ -1,5 +1,6 @@
 import { EasEventItem, EasEventType, EasTimetable } from '../../common/model/timetable/TimetableModels';
 import { NextClassModel } from './NextClassModel';
+import { TimetableTimeline } from '../timetable/data/TimetableTimeline';
 
 export class WeekItem {
   id: string = '';
@@ -65,7 +66,7 @@ export class WidgetWeek {
     return [item.place, item.teacher].filter((text: string) => !!text).join(' · ');
   }
 
-  static pack(events: EasEventItem[], now: number, timetable?: EasTimetable): string {
+  static pack(events: EasEventItem[], now: number, timetable?: EasTimetable, timeline?: TimetableTimeline): string {
     const packet = new WeekPacket();
     packet.monday = WidgetWeek.monday(now);
     // Include both Sunday-first and Monday-first weeks, including the next strip after Saturday midnight.
@@ -74,7 +75,7 @@ export class WidgetWeek {
     if (timetable && timetable.startTime > 0 && timetable.endTime >= timetable.startTime) {
       for (let offset = -7; offset <= 7; offset += 7) {
         const monday = WidgetWeek.dayOffset(packet.monday, offset);
-        const number = timetable.getWeekNumber(monday);
+        const number = timeline ? timeline.weekAt(monday) : timetable.getWeekNumber(monday);
         if (number > 0) packet.teachingWeeks[monday.toString()] = number;
       }
     }

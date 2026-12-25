@@ -25,10 +25,14 @@ import { ExamSchedule } from './ExamSchedule';
 import { LegacyWebExams } from './data/LegacyWebExams';
 import { isWeihaiGraduate, WeihaiGraduateTimetable } from './data/WeihaiGraduateTimetable';
 import {
+  parseShenzhenSelection,
+  ShenzhenSelectedCourse,
   parseShenzhenWebSelectedSubjects,
   parseShenzhenWebTerms,
   parseShenzhenWebTimetable,
+  shenzhenTimetableRows,
   ShenzhenSubjectMeta,
+  ShenzhenWebTerm,
   parseShenzhenWebScheduleStructure
 } from './data/ShenzhenWebTimetableParser';
 
@@ -437,8 +441,9 @@ export class EasDataProvider {
     return await this.api.request(session, cfg, path, opts);
   }
 
-  /** 深圳新版 Web 端点：学期列表 + 课程选择学期校准。 */
-  private async getShenzhenTerms(session: EasSession): Promise<EasTermItem[]> {
+  /** 预览需要当前教学学期，不能用选课系统已提前切换的“当前选课学期”覆盖它。 */
+  async getShenzhenTeachingTerms(session: EasSession, useCache: boolean = false): Promise<EasTermItem[]> {
+    if (session.campus !== EasCampus.SHENZHEN || session.demoMode) throw new Error('请先登录深圳教务');
     if (!session.hasShenzhenWebSession() && !session.stuId.trim()) {
       throw new Error('深圳教务会话已失效，请重新登录');
     }
@@ -449,6 +454,7 @@ export class EasDataProvider {
       const refererPath: string = paths[i] === EasShenzhenEndpoints.termsPath ? '/Xsxk/query/1' : '/authentication/main';
       const opts: EasApiClientOptions = EasDataProvider.shenzhenFormOptions(
         session, EasDataProvider.shenzhenTermBody(session), 20000, refererPath);
+      opts.useCache = useCache;
       const resp: EasApiResponse = await this.api.request(session, cfg, paths[i], opts);
       hilog.info(DOMAIN, TAG, 'shenzhen terms path=%{public}s status=%{public}d len=%{public}d',
         paths[i], resp.statusCode, resp.body.length);
@@ -463,7 +469,12 @@ export class EasDataProvider {
     if (terms.length === 0) {
       throw new Error('未获取到深圳学期列表');
     }
+    return terms;
+  }
 
+  private async getShenzhenTerms(session: EasSession): Promise<EasTermItem[]> {
+    const terms = await this.getShenzhenTeachingTerms(session, true);
+    const cfg = easWebLoginConfigFor(session.campus, session.getStudentType());
     // Android 端还会调用 queryXkdqXnxq 校准“选课当前学期”；失败时不阻断课表导入。
     try {
       const selectOpts: EasApiClientOptions = EasDataProvider.shenzhenFormOptions(
@@ -489,26 +500,27 @@ export class EasDataProvider {
     return terms;
   }
 
-  /** 深圳新版 Web 端点：读取已选课程元数据，再读取个人总课表。 */
+  /** 选课期间个人总课表可能还未发布，预览只读取已选教学班。 */
+  async getShenzhenSelection(session: EasSession, term: EasTermItem): Promise<ShenzhenSelectedCourse[]> {
+    if (session.campus !== EasCampus.SHENZHEN || session.demoMode || !session.isLogin()) {
+      throw new Error('请先登录深圳教务');
+    }
+    const cfg = easWebLoginConfigFor(session.campus, session.getStudentType());
+    const options = EasDataProvider.shenzhenFormOptions(session,
+      EasDataProvider.shenzhenSelectionBody(session, term, true), 20000, '/Xsxk/query/1');
+    options.useCache = false;
+    const response = await this.api.request(session, cfg, EasShenzhenEndpoints.selectedSubjectsPath, options);
+    EasDataProvider.assertSignedIn(response, '深圳教务会话已失效，请重新登录');
+    if (!EasDataProvider.isHttpOk(response)) throw new Error('选课查询失败');
+    return parseShenzhenSelection(response.body);
+  }
+
+  /** 正式课表是唯一课次来源。只有课表非空时才补查课程属性。 */
   private async getShenzhenTimetable(session: EasSession, term: EasTermItem): Promise<EasCourseItem[]> {
     if (!session.hasShenzhenWebSession() && !session.stuId.trim()) {
       throw new Error('深圳教务会话已失效，请重新登录');
     }
     const cfg = easWebLoginConfigFor(session.campus, session.getStudentType());
-    let subjects: ShenzhenSubjectMeta[] = [];
-    try {
-      const subjectOpts: EasApiClientOptions = EasDataProvider.shenzhenFormOptions(
-        session, EasDataProvider.shenzhenSelectionBody(session, term), 30000);
-      const subjectResp: EasApiResponse = await this.api.request(session, cfg,
-        EasShenzhenEndpoints.selectedSubjectsPath, subjectOpts);
-      EasDataProvider.assertSignedIn(subjectResp, '深圳教务会话已失效，请重新登录');
-      if (EasDataProvider.isHttpOk(subjectResp)) {
-        subjects = parseShenzhenWebSelectedSubjects(subjectResp.body);
-      }
-    } catch (e) {
-      hilog.warn(DOMAIN, TAG, 'shenzhen selected subject probe failed %{public}s', String(e));
-    }
-
     const timetableOpts: EasApiClientOptions = EasDataProvider.shenzhenFormOptions(
       session, 'xn=' + encodeURIComponent(term.yearCode) + '&xq=' + encodeURIComponent(term.termCode),
       60000, '/xszykb/queryxszykb');
@@ -519,13 +531,35 @@ export class EasDataProvider {
     hilog.info(DOMAIN, TAG, 'shenzhen timetable term=%{public}s status=%{public}d len=%{public}d',
       term.getCode(), timetableResp.statusCode, timetableResp.body.length);
     EasDataProvider.assertSignedIn(timetableResp, '深圳教务会话已失效，请重新登录');
+    if (timetableResp.statusCode === 0) throw new Error('课表请求网络失败');
     if (!EasDataProvider.isHttpOk(timetableResp)) {
       throw new Error('深圳课表请求失败 HTTP ' + timetableResp.statusCode.toString());
     }
-    const courses: EasCourseItem[] | undefined = parseShenzhenWebTimetable(timetableResp.body, subjects);
-    if (courses === undefined || courses.length === 0) {
-      throw new Error('深圳课表解析为空，请检查该学期是否已有课表');
+    const rows = shenzhenTimetableRows(timetableResp.body);
+    if (!rows) throw new Error('课表页返回异常，未找到课表表格');
+    if (!rows.length) {
+      hilog.info(DOMAIN, TAG, 'shenzhen timetable courses=0');
+      return [];
     }
+    let subjects: ShenzhenSubjectMeta[] = [];
+    try {
+      const subjectOpts: EasApiClientOptions = EasDataProvider.shenzhenFormOptions(
+        session, EasDataProvider.shenzhenSelectionBody(session, term), 30000);
+      const subjectResp: EasApiResponse = await this.api.request(session, cfg,
+        EasShenzhenEndpoints.selectedSubjectsPath, subjectOpts);
+      EasDataProvider.assertSignedIn(subjectResp, '深圳教务会话已失效，请重新登录');
+      if (EasDataProvider.isHttpOk(subjectResp)) {
+        subjects = parseShenzhenWebSelectedSubjects(subjectResp.body);
+      }
+    } catch (_) {
+      hilog.warn(DOMAIN, TAG, 'shenzhen selected subject probe failed');
+    }
+    const courses = parseShenzhenWebTimetable(rows, subjects);
+    if (courses === undefined) {
+      hilog.warn(DOMAIN, TAG, 'shenzhen timetable unrecognized');
+      throw new Error('课表页返回异常，未找到课表表格');
+    }
+    hilog.info(DOMAIN, TAG, 'shenzhen timetable courses=%{public}d', courses.length);
     return courses;
   }
 
@@ -571,20 +605,21 @@ export class EasDataProvider {
     return '';
   }
 
-  private static shenzhenSelectionBody(session: EasSession, term: EasTermItem): string {
+  private static shenzhenSelectionBody(session: EasSession, term: EasTermItem, preview: boolean = false): string {
     const pylx: string = encodeURIComponent(session.getStudentType());
+    const termCode = preview && term instanceof ShenzhenWebTerm && term.selectionCode ? term.selectionCode : term.getCode();
     const value = (key: string, raw: string): string => key + '=' + encodeURIComponent(raw);
     const fields: string[] = [
       value('cxsfmt', '0'), value('p_pylx', session.getStudentType()), value('mxpylx', session.getStudentType()),
       value('p_sfgldjr', '0'), value('p_sfredis', '0'), value('p_sfsyxkgwc', '0'), value('p_xktjz', ''),
       value('p_chaxunxh', ''), value('p_gjz', ''), value('p_skjs', ''), value('p_xn', term.yearCode),
-      value('p_xq', term.termCode), value('p_xnxq', term.getCode()), value('p_xkfsdm', 'yixuan'),
+      value('p_xq', term.termCode), value('p_xnxq', termCode), value('p_xkfsdm', preview ? '' : 'yixuan'),
       value('p_xiaoqu', ''), value('p_kkyx', ''), value('p_kclb', ''), value('p_xkxs', ''), value('p_dyc', ''),
       value('p_kkxnxq', ''), value('p_id', ''), value('p_sfhlctkc', '0'), value('p_sfhllrlkc', '0'),
       value('p_kxsj_xqj', ''), value('p_kxsj_ksjc', ''), value('p_kxsj_jsjc', ''), value('p_kcdm_js', ''),
       value('p_kcdm_cxrw', ''), value('p_kcdm_cxrw_zckc', ''), value('p_kc_gjz', ''), value('p_xzcxtjz_nj', ''),
       value('p_xzcxtjz_yx', ''), value('p_xzcxtjz_zy', ''), value('p_xzcxtjz_zyfx', ''), value('p_xzcxtjz_bj', ''),
-      value('p_sfxsgwckb', '1'), value('p_skyy', ''), value('p_sfmxzj', ''), value('p_chaxunxkfsdm', ''),
+      value('p_sfxsgwckb', '1'), value('p_skyy', ''), value('p_sfmxzj', preview ? '0' : ''), value('p_chaxunxkfsdm', ''),
       value('pageNum', '1'), value('pageSize', '200')
     ];
     return fields.join('&') + '&studentType=' + pylx;

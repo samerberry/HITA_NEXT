@@ -262,6 +262,110 @@ const baseRows = sql => sql.prepare('SELECT timetableId, name, fromTime, toTime,
   'ORDER BY timetableId, fromTime, name').all().map(row => ({ ...row }));
 const entry = (item, signature = 'sig') => new EasImportBaseEntry(item.name, item.from, item.to, signature);
 
+test('Shenzhen future import never falls back to preview or modifies a previously synced term until published', async t => {
+  const f = database();
+  t.mock.method(Date, 'now', () => new Date(2026, 11, 25).getTime());
+  const spring = new Date(2027, 1, 22).getTime();
+  const term = Object.assign(new EasTermItem(), { yearCode: '2026-2027', termCode: '2', termName: '春季', isCurrent: true });
+  const session = Object.assign(new EasSession(), { campus: EasCampus.SHENZHEN, stuId: 'student' });
+  session.webCookies.set('SESSION', 'fixture');
+  let selections = 0;
+  let official = [];
+  class Provider {
+    importWarnings = [];
+    async getAllTerms() { return [term]; }
+    async getTimetableOfTerm() { return official; }
+    async getShenzhenSelection() { selections++; throw Error('unexpected preview lookup'); }
+  }
+  const { EasTimetableImporter: importer } = load('feature/eas/EasTimetableImporter.ets', {
+    '../../common/db/RdbHelper': { RdbHelper: { getInstance: () => f.db } },
+    './EasSessionStore': { EasSessionStore: { getInstance: () => ({
+      init: async () => {}, loadPreferred: async () => session, load: async () => session
+    }) } },
+    './EasDataProvider': { EasDataProvider: Provider }
+  });
+  const schedule = [EasTimePeriodInDay.ofHour(8, 15, 9, 0)];
+  const run = (item = term, date = spring, interactive = true) =>
+    importer.importCurrent({}, item, date, schedule, undefined, undefined, undefined, interactive);
+  try {
+    assert.equal((await run(term, spring, false)).success, false);
+    assert.equal((await run(term, start)).message, '课表为空，未导入');
+    assert.equal((await importer.importCurrent({}, undefined, spring, schedule)).success, false);
+    assert.equal(selections, 0);
+    const unavailable = await run();
+    assert.equal(unavailable.success, false);
+    assert.equal(unavailable.message, '课表为空，未导入。可通过选课预览查看下学期课表');
+    assert.equal(selections, 0);
+    assert.equal((await f.db.getTimetables()).length, 0);
+    const { ShenzhenSelectionPreview } = load('feature/eas/data/ShenzhenSelectionPreview.ets');
+    const { ShenzhenSelectionSync } = load('feature/eas/data/ShenzhenSelectionSync.ets');
+    await f.db.saveTimetable(Object.assign(table(), { code: 'SHENZHEN:2026-20271' }));
+    const preview = ShenzhenSelectionPreview.build([{ key: 'math', name: 'Math', code: 'M', teacher: 'Teacher',
+      credits: 3, lines: ['1-3周,星期一第1节 A101'] }], spring, schedule);
+    const sync = () => ShenzhenSelectionSync.append(f.db, 'a', term, preview, () => true);
+    await sync();
+    const synced = await f.db.getTimetableByEasCode('SHENZHEN:2026-20272');
+    const id = synced.id;
+    assert.equal(synced.startTime, spring);
+    const rows = (await f.db.getEventsOfTimetable(id)).sort((a, b) => a.from - b.from);
+    assert.equal(rows[0].from, spring + (8 * 60 + 15) * 60000);
+    await f.db.deleteEvent(rows[0].id);
+    rows[1].place = 'manual';
+    await f.db.saveEvent(rows[1]);
+    const before = f.snapshot();
+    assert.equal((await run()).message, unavailable.message);
+    assert.deepEqual(f.snapshot(), before);
+    await sync();
+    assert.equal(await importer.checkForUpdate({}, synced, 0), undefined);
+    assert.deepEqual(f.snapshot(), before);
+    assert.equal(selections, 0);
+    official = [Object.assign(new EasCourseItem(), { name: 'Math', code: 'M', teacher: 'Teacher', classroom: 'A102',
+      weekNumbers: [1, 2, 3, 4], dayOfWeek: 1, beginSection: 1, sectionCount: 1 })];
+    const published = await run();
+    assert.equal(published.success, true, published.message);
+    assert.equal(published.timetable.id, id);
+    assert.equal(selections, 0);
+    assert.deepEqual((await f.db.getEventsOfTimetable(id)).sort((a, b) => a.from - b.from).map(e => e.place),
+      ['manual', 'A102', 'A102']);
+  } finally { f.sql.close(); }
+});
+
+test('moving a legacy preview to its own term is atomic, preserves linked tasks and can be repeated', async () => {
+  const f = database();
+  const { ShenzhenSelectionPreview } = load('feature/eas/data/ShenzhenSelectionPreview.ets');
+  const { ShenzhenSelectionSync } = load('feature/eas/data/ShenzhenSelectionSync.ets');
+  const term = Object.assign(new EasTermItem(), { yearCode: '2026-2027', termCode: '2', termName: '春季' });
+  const spring = new Date(2027, 1, 22).getTime();
+  const preview = ShenzhenSelectionPreview.build([{ key: 'old', name: 'Math', teacher: '', code: 'M', credits: 3,
+    lines: ['1-2周,星期一第1节 A101'] }], spring, []);
+  const sync = () => ShenzhenSelectionSync.append(f.db, 'a', term, preview, () => true);
+  try {
+    await f.db.saveTimetable(Object.assign(table(), { code: 'SHENZHEN:2026-20271', endTime: spring + 7 * day - 1 }));
+    await f.db.saveSubject(Object.assign(subject(), { key: 'SZ-SELECT:2026-20272:old' }));
+    await f.db.saveSubject(subject('autumn'));
+    await f.db.saveEvent(Object.assign(event('keep'), { subjectId: 'autumn' }));
+    await f.db.saveEvent(Object.assign(new EasEventItem(), preview.events[0], { id: 'legacy', timetableId: 'a', subjectId: 'math',
+      place: 'manual' }));
+    await f.db.saveLearningTask(learningTask({ id: 'task' }), true);
+    const before = f.snapshot();
+    f.sql.exec("CREATE TRIGGER fail_sync BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    await assert.rejects(sync(), /disk full/);
+    assert.deepEqual(f.snapshot(), before);
+    assert.equal((await f.db.getLearningTasks())[0].timetableId, 'a');
+    f.sql.exec('DROP TRIGGER fail_sync');
+    await sync();
+    const springTable = await f.db.getTimetableByEasCode('SHENZHEN:2026-20272');
+    assert.equal((await f.db.getTimetableById('a')).endTime, start + 7 * day - 1);
+    assert.equal((await f.db.getLearningTasks())[0].timetableId, springTable.id);
+    assert.equal((await f.db.getSubjectsOfTimetable(springTable.id))[0].color, subject().color);
+    assert.equal((await f.db.getEventById('legacy')).place, 'manual');
+    assert.equal((await f.db.getEventsOfTimetable(springTable.id)).length, 2);
+    const after = f.snapshot();
+    await sync();
+    assert.deepEqual(f.snapshot(), after);
+  } finally { f.sql.close(); }
+});
+
 test('merge updates write only the listed classes and roll back as a whole', async () => {
   const f = database();
   try {

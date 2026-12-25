@@ -158,14 +158,14 @@ test('more opens the reusable timetable importer as an expanded sheet while pres
   const more = home.slice(home.indexOf('  tabMine()'), home.indexOf('  userCard()'));
   assert.match(more, /'导入课表',[\s\S]*?this\.openImportTimetableSheet\(\)/);
   assert.match(home, /private openImportTimetableSheet\(\): void \{\s*if \(!this\.canOpenSheet\(\)\) \{\s*return;\s*\}\s*this\.importTimetableSheetOpen = true;\s*this\.activeSheetVisible = true;/);
-  assert.match(home, /ImportTimetablePanel\(\{\s*presentedAsSheet: true,[\s\S]*?onClose: \(\) => this\.closeActiveSheet\(\),[\s\S]*?onImported: \(\) => \{ void this\.refreshSummaries\(\); \}/);
+  assert.match(home, /ImportTimetablePanel\(\{\s*presentedAsSheet: true,[\s\S]*?onClose: \(\) => this\.closeActiveSheet\(\),[\s\S]*?onImported: \(\) => \{ void this\.refreshSummaries\(false, true\); \}/);
   const panel = read('ets/feature/timetable/views/ImportTimetablePanel.ets');
   assert.match(panel, /\.padding\(\{ top: this\.presentedAsSheet \? 0 : this\.statusBarInset \}\)/);
   assert.match(panel, /CompatibleSheetMaterial\.bodyColor\(PAGE_BG\)/);
   assert.match(panel, /new CompatibleLightModifier\(24, this\.presentedAsSheet &&\s*CompatibleSheetMaterial\.isEnabled\(\), true\)/);
   assert.match(panel, /ImmersiveHeader\(\{ barHeight: HEADER_HEIGHT, materialEnabled: !this\.presentedAsSheet \|\|\s*CompatibleSheetMaterial\.isEnabled\(\) \}\)/);
   // The import action is the shared header action, with material only where its header hosts one.
-  assert.match(panel, /HeaderActionButton\(\{ label: this\.importing \? '导入中' : '导入',[\s\S]*?materialEnabled: !this\.presentedAsSheet \|\| CompatibleSheetMaterial\.isEnabled\(\), onTap: \(\) => this\.import\(\) \}\)/);
+  assert.match(panel, /HeaderActionButton\(\{ label: this\.importing \? '导入中' : this\.detailsLoading \? '读取中' : '导入',[\s\S]*?materialEnabled: !this\.presentedAsSheet \|\| CompatibleSheetMaterial\.isEnabled\(\), onTap: \(\) => this\.import\(\) \}\)/);
   assert.match(read('ets/pages/ImportTimetablePage.ets'), /ImportTimetablePanel\(\{ presentedAsSheet: false \}\)/);
 });
 

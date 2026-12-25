@@ -171,7 +171,8 @@ export class EasTimetableImporter {
       const courses: EasCourseItem[] = await EasTimetableImporter.fetchCourses(provider, session, term);
       result.courseCount = courses.length;
       if (courses.length === 0) {
-        result.message = '课表为空，未导入';
+        result.message = session.campus === EasCampus.SHENZHEN && !session.demoMode && start.startTime > Date.now() ?
+          '课表为空，未导入。可通过选课预览查看下学期课表' : '课表为空，未导入';
         return result;
       }
       let schedule: EasTimePeriodInDay[] = scheduleOverride !== undefined && scheduleOverride.length > 0 ?

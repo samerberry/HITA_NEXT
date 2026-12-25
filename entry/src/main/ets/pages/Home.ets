@@ -72,6 +72,7 @@ import { TimetableUpdateDialog } from '../feature/timetable/views/TimetableUpdat
 import { EasUserMessages } from '../feature/eas/EasUserMessages';
 import { EasLoginPage } from '../feature/eas/webLogin/EasLoginPage';
 import { TimetableResolver } from '../feature/timetable/data/TimetableResolver';
+import { TimetableTimeline } from '../feature/timetable/data/TimetableTimeline';
 import { TimetableSelectionStore } from '../feature/timetable/data/TimetableSelectionStore';
 import { hasEveningCourse, eveningHintVisible } from '../feature/timetable/data/EveningCourseHint';
 import { TimetableVideoBackground } from '../feature/timetable/views/TimetableVideoBackground';
@@ -88,6 +89,7 @@ import { taskFlipOpacity, taskFlipProjection, taskFlipRelease, taskFlipTarget } 
 import { ScorePage } from './ScorePage';
 import { CreditPage } from './CreditPage';
 import { EmptyClassroomPage } from './EmptyClassroomPage';
+import { ShenzhenSelectionPage } from './ShenzhenSelectionPage';
 import { TimetableWallpaperSampler } from '../feature/timetable/data/TimetableWallpaperSampler';
 import { TimetableDisplayOptions } from '../feature/timetable/data/TimetableDisplayOptions';
 import { TimetableDisplayStore } from '../feature/timetable/data/TimetableDisplayStore';
@@ -285,6 +287,7 @@ struct Home {
   @State calendarExportSheetOpen: boolean = false;
   @State calendarExportTimetable: EasTimetable | undefined = undefined;
   @State currentTimetable: EasTimetable | undefined = undefined;
+  @State private timeline: TimetableTimeline | undefined = undefined;
   @State recentTimetable: EasTimetable | undefined = undefined;
   @State importing: boolean = false;
   @State importMessage: string = '';
@@ -358,7 +361,7 @@ struct Home {
   private timetableMarqueeElapsedMs: number = 0;
   private timetableMarqueeLastFrameMs: number = -1;
   private timetableAnimationTimer: number = -1;
-  private dayKey: string = EasTimeTools.printDate(Date.now());
+  @State private dayKey: string = EasTimeTools.printDate(Date.now());
   private timetableCanvas: CanvasRenderingContext2D =
     new CanvasRenderingContext2D(new RenderingContextSettings(true));
   private previousGrid = new CanvasRenderingContext2D(new RenderingContextSettings(true));
@@ -758,7 +761,7 @@ struct Home {
     return this.timetableCardPainter.drawPlaces(this.timetablePlaceLabels, this.timetableMarqueeElapsedMs);
   }
 
-  async refreshSummaries(preserveWeek: boolean = false): Promise<void> {
+  async refreshSummaries(preserveWeek: boolean = false, showImportedTerm: boolean = false): Promise<void> {
     if (this.skippingCourse) {
       return;
     }
@@ -793,11 +796,14 @@ struct Home {
 
     const display: EasTimetable | undefined = selected !== undefined ? selected :
       (real !== undefined ? real : await TimetableResolver.getForDisplay(rdb));
+    const timeline = display && display.endTime > display.startTime ?
+      TimetableTimeline.build(display, allTimetables, this.nowTick) : undefined;
     const now0: number = new Date(new Date().setHours(0, 0, 0, 0)).getTime();
     let allEvents: EasEventItem[] = [];
     if (display !== undefined) {
-      allEvents = await rdb.getEventsOfTimetable(display.id);
-      const subjects: EasTermSubject[] = await rdb.getSubjectsOfTimetable(display.id);
+      allEvents = timeline ? await timeline.events(rdb) : await rdb.getEventsOfTimetable(display.id);
+      const subjects: EasTermSubject[] = timeline ? await rdb.getTimelineSubjects(timeline.ids()) :
+        await rdb.getSubjectsOfTimetable(display.id);
       const colorById: Map<string, number> = new Map<string, number>();
       for (let i: number = 0; i < subjects.length; i++) {
         colorById.set(subjects[i].id, subjects[i].color);
@@ -815,19 +821,31 @@ struct Home {
     if (generation !== this.summaryRequestGeneration || this.skippingCourse) {
       return;
     }
-    const keepWeek: boolean = preserveWeek && this.currentTimetable?.id === display?.id;
     const latestSession = await EasSessionStore.getInstance().loadPreferred();
     if (generation !== this.summaryRequestGeneration || this.skippingCourse) return;
+    const previous = this.timeline?.anchor ?? this.currentTimetable;
+    const keepWeek = preserveWeek && this.currentTimetable !== undefined &&
+      (previous?.id === display?.id || timeline?.ids().includes(this.currentTimetable.id) === true);
+    const previousMonday = keepWeek && timeline ? this.pageMonday(0) : 0;
     this.sessionInfo = latestSession;
     this.timetableCount = allTimetables.length;
     this.recentTimetable = recent;
     this.hasTimetable = display !== undefined;
-    this.currentTimetable = display;
+    this.timeline = timeline;
     void this.refreshTodayLearningTasks();
     this.timetableEvents = allEvents;
-    if (!keepWeek) {
-      const currentWeek: number = display?.getWeekNumber(this.nowTick) ?? 1;
-      this.timetableWeek = currentWeek > 0 ? currentWeek : 1;
+    if (timeline) {
+      const today = EasTimetable.mondayMsOf(this.nowTick);
+      const switched = selected && (showImportedTerm || (previous && previous.id !== selected.id)) &&
+        timeline.termAt(today)?.id !== selected.id;
+      const wanted = keepWeek ? previousMonday : switched ? timeline.anchor.startTime : today;
+      this.setTimelineMonday(timeline, Math.max(timeline.first, Math.min(timeline.last, wanted)));
+    } else {
+      this.currentTimetable = display;
+      if (!keepWeek) {
+        const currentWeek: number = display?.getWeekNumber(this.nowTick) ?? 1;
+        this.timetableWeek = currentWeek > 0 ? currentWeek : 1;
+      }
     }
     const today: EasEventItem[] = allEvents.filter((event: EasEventItem): boolean =>
       event.from >= now0 && event.from < now0 + DAY_MS);
@@ -839,7 +857,9 @@ struct Home {
       '今日 ' + today.length.toString() + ' 项安排';
     this.drawTimetableNow();
     NextClassWidgetService.scheduleRefresh();
-    this.calendarSyncEnabled = display !== undefined && await CalendarSyncStore.getInstance().enabled(display.id);
+    const shown = this.currentTimetable;
+    const enabled = shown !== undefined && await CalendarSyncStore.getInstance().enabled(shown.id);
+    if (generation === this.summaryRequestGeneration && shown?.id === this.currentTimetable?.id) this.calendarSyncEnabled = enabled;
   }
 
   private classReminderSubtitle(): string {
@@ -872,7 +892,8 @@ struct Home {
       }
       if (!this.pageVisible) return;
       this.selectTab(TAB_TIMETABLE);
-      this.timetableWeek = this.currentTimetable?.getWeekNumber(event.from) ?? 1;
+      if (this.timeline) this.setTimelineMonday(this.timeline, EasTimetable.mondayMsOf(event.from));
+      else this.timetableWeek = this.currentTimetable?.getWeekNumber(event.from) ?? 1;
       this.drawTimetableNow();
       this.selectedCourse = this.timetableEvents.find((item: EasEventItem): boolean => item.id === id) ?? event;
       this.courseColorEditing = false;
@@ -1000,7 +1021,7 @@ struct Home {
 
   private updateTodayHighlights(): void {
     const now: number = this.nowTick;
-    const courses: EasEventItem[] = this.timetableEvents.filter((event: EasEventItem): boolean =>
+    const courses: EasEventItem[] = this.todayItems.filter((event: EasEventItem): boolean =>
       event.type === EasEventType.CLASS);
     const selection = CurrentClassSelection.find(courses, now);
     this.activeClass = selection.current;
@@ -1011,23 +1032,42 @@ struct Home {
     return this.timetableWeek + side;
   }
 
+  private pageMonday(side: number): number {
+    return (this.currentTimetable?.startTime ?? 0) + (this.pageWeek(side) - 1) * 7 * DAY_MS;
+  }
+
+  private setTimelineMonday(timeline: TimetableTimeline, monday: number): void {
+    const table = timeline.gridAt(monday);
+    this.currentTimetable = table;
+    this.timetableWeek = TimetableTimeline.offset(table, monday);
+  }
+
+  private holidayWeek(): boolean {
+    return this.timeline !== undefined && this.timeline.termAt(this.pageMonday(0)) === undefined;
+  }
+
   private weekInRange(side: number): boolean {
+    if (this.timeline) {
+      const monday = this.pageMonday(side);
+      return monday >= this.timeline.first && monday <= this.timeline.last;
+    }
     const week = this.pageWeek(side);
     return week >= 1 && week <= this.maxTimetableWeek();
   }
 
   // Prepare the two neighbours on layout/data changes, never in the pan-update path.
   private drawWeekNeighbour(side: number): void {
-    const table = this.currentTimetable;
+    const monday = this.pageMonday(side);
+    const table = this.timeline?.gridAt(monday) ?? this.currentTimetable;
     if (!table || this.timetableAreaW <= 0 || this.timetableAreaH <= 0 || !this.weekInRange(side)) return;
-    const week = this.pageWeek(side);
+    const week = this.timeline ? TimetableTimeline.offset(table, monday) : this.pageWeek(side);
     const events = eventsOfWeek(table, this.timetableEvents, week);
     const axis = TimetableAxis.forEvents(table, events);
     const height = axis.canvasHeight(this.timetableAreaH - this.timetableChromeH - this.timetableScrollEndInset(),
       usesPhoneTimetable());
     const layer = new TimetableCardLayer();
     const grid = side < 0 ? this.previousGrid : this.nextGrid;
-    drawTimetableWeek(grid, this.timetableAreaW, height, table, events, week, table.getWeekNumber(this.nowTick) === week,
+    drawTimetableWeek(grid, this.timetableAreaW, height, table, events, week, EasTimetable.mondayMsOf(this.nowTick) === monday,
       axis.hourHeight(height), 0, false, false, this.timetableInk('time'), this.darkMode, layer, this.timetableDisplay,
       this.timetableBackdrop, this.hasTimetableBackground(), false, axis);
     const cards = side < 0 ? this.previousCards : this.nextCards;
@@ -1051,7 +1091,7 @@ struct Home {
     }
     const weekEvents: EasEventItem[] = eventsOfWeek(this.currentTimetable,
       this.timetableEvents, this.timetableWeek);
-    const current: number = this.currentTimetable.getWeekNumber(this.nowTick);
+    const current = EasTimetable.mondayMsOf(this.nowTick) === this.pageMonday(0);
     const axis: TimetableAxis = TimetableAxis.forEvents(this.currentTimetable, weekEvents);
     if (!axis.same(this.timetableAxis)) {
       this.timetableAxis = axis;
@@ -1067,7 +1107,7 @@ struct Home {
     // The grid shares the page's resource-backed background with the heading.
     const labels: TimetablePlaceLabel[] = drawTimetableWeek(this.timetableCanvas,
       this.timetableAreaW, canvasHeight,
-      this.currentTimetable, weekEvents, this.timetableWeek, current === this.timetableWeek,
+      this.currentTimetable, weekEvents, this.timetableWeek, current,
       hourHeight, 0, false, false, this.timetableInk('time'), this.darkMode, cardLayer, this.timetableDisplay,
       this.timetableBackdrop, this.hasTimetableBackground(), false, axis);
     const cards: TimetableCardSurface[] = cardLayer.surfaces;
@@ -1098,6 +1138,7 @@ struct Home {
   }
 
   private showReturnToCurrentWeek(): boolean {
+    if (this.timeline) return EasTimetable.mondayMsOf(this.nowTick) !== this.pageMonday(0);
     const week: number = this.currentTimetable?.getWeekNumber(this.nowTick) ?? -1;
     return week > 0 && week <= this.maxTimetableWeek() && week !== this.timetableWeek;
   }
@@ -1105,6 +1146,11 @@ struct Home {
   private returnToCurrentWeek(): void {
     if (!this.canOpenSheet() || this.timetableAnimating) return;
     const now: number = Date.now();
+    if (this.timeline) {
+      const delta = Math.round((EasTimetable.mondayMsOf(now) - this.pageMonday(0)) / (7 * DAY_MS));
+      if (delta !== 0 && this.weekInRange(delta)) this.animateTimetableWeek(delta);
+      return;
+    }
     const week: number = this.currentTimetable?.getWeekNumber(now) ?? -1;
     if (week < 1 || week > this.maxTimetableWeek() || week === this.timetableWeek) return;
     this.nowTick = now;
@@ -1112,11 +1158,20 @@ struct Home {
   }
 
   private shiftTimetableWeek(delta: number): void {
-    const next: number = this.timetableWeek + delta;
-    if (next < 1 || next > this.maxTimetableWeek()) {
-      return;
+    if (!this.weekInRange(delta)) return;
+    if (this.timeline) {
+      const before = this.currentTimetable?.id;
+      this.setTimelineMonday(this.timeline, this.pageMonday(delta));
+      const id = this.currentTimetable?.id;
+      if (id && id !== before) {
+        this.calendarSyncEnabled = false;
+        void CalendarSyncStore.getInstance().enabled(id).then((enabled: boolean) => {
+          if (this.currentTimetable?.id === id) this.calendarSyncEnabled = enabled;
+        });
+      }
+    } else {
+      this.timetableWeek += delta;
     }
-    this.timetableWeek = next;
     this.stopTimetableMarquee();
     this.timetableMarqueeElapsedMs = 0;
     this.drawTimetableNow();
@@ -1155,8 +1210,9 @@ struct Home {
 
   private openEventDetail(id: string | undefined): void {
     if (!id || !this.canOpenSheet() || this.currentTimetable === undefined) return;
-    const event = this.timetableEvents.find((item: EasEventItem): boolean =>
-      item.id === id && item.timetableId === this.currentTimetable?.id);
+    const event = this.timetableEvents.find((item: EasEventItem): boolean => item.id === id &&
+      (item.timetableId === this.currentTimetable?.id ||
+        (this.timeline !== undefined && (this.currentTab === TAB_TODAY || item.type === EasEventType.EXAM))));
     if (event !== undefined && (event.type === EasEventType.CLASS || event.type === EasEventType.EXAM)) {
       this.courseColorEditing = false;
       this.selectedCourse = event;
@@ -1169,7 +1225,7 @@ struct Home {
     const tab: number = this.currentTab;
     if (this.skippingCourse || !this.pageVisible || (tab !== TAB_TIMETABLE && tab !== TAB_TODAY) ||
       !this.activeSheetVisible || !this.courseSheetOpen || this.selectedCourse?.id !== event.id ||
-      event.type !== EasEventType.CLASS || this.currentTimetable?.id !== event.timetableId) {
+      event.type !== EasEventType.CLASS || (tab === TAB_TIMETABLE && this.currentTimetable?.id !== event.timetableId)) {
       return;
     }
     const card: TimetableCardSurface | undefined = tab === TAB_TIMETABLE ? this.timetableCardSurfaces.find(
@@ -1194,7 +1250,7 @@ struct Home {
       });
       if (result.index !== 1 || sheetGeneration !== this.sheetRequestGeneration ||
         !this.pageVisible || this.currentTab !== tab || !this.activeSheetVisible ||
-        this.currentTimetable?.id !== event.timetableId || (tab === TAB_TIMETABLE && this.timetableWeek !== week)) {
+        (tab === TAB_TIMETABLE && (this.currentTimetable?.id !== event.timetableId || this.timetableWeek !== week))) {
         return;
       }
       confirmed = true;
@@ -1397,8 +1453,8 @@ struct Home {
     }
     const width: number = this.timetableDragLimit();
     this.timetableAnimationDuration = 0;
-    const min = this.timetableWeek < this.maxTimetableWeek() ? -width : 0;
-    const max = this.timetableWeek > 1 ? width : 0;
+    const min = this.weekInRange(1) ? -width : 0;
+    const max = this.weekInRange(-1) ? width : 0;
     this.timetableDragOffset = Math.max(min, Math.min(max, event.offsetX));
   }
 
@@ -1411,9 +1467,9 @@ struct Home {
     const fling: boolean = Math.abs(offset) >= TIMETABLE_FLING_MIN_OFFSET &&
       Math.abs(event.velocityX) >= TIMETABLE_FLING_VELOCITY && event.velocityX * offset > 0;
     const committed: boolean = fling || Math.abs(offset) >= width * TIMETABLE_SWIPE_RATIO;
-    if (committed && offset < 0 && this.timetableWeek < this.maxTimetableWeek()) {
+    if (committed && offset < 0 && this.weekInRange(1)) {
       this.animateTimetableWeek(1);
-    } else if (committed && offset > 0 && this.timetableWeek > 1) {
+    } else if (committed && offset > 0 && this.weekInRange(-1)) {
       this.animateTimetableWeek(-1);
     } else if (Math.abs(offset) > 0) {
       this.animateTimetableSnapBack();
@@ -1558,7 +1614,7 @@ struct Home {
     if (this.currentTimetable === undefined) {
       return '';
     }
-    const monday: Date = new Date(this.currentTimetable.startTime + (this.pageWeek(side) - 1) * 7 * DAY_MS);
+    const monday: Date = new Date(this.pageMonday(side));
     return (monday.getMonth() + 1).toString() + '月';
   }
 
@@ -1566,7 +1622,7 @@ struct Home {
     if (this.currentTimetable === undefined) {
       return '';
     }
-    const monday: number = this.currentTimetable.startTime + (this.pageWeek(side) - 1) * 7 * DAY_MS;
+    const monday: number = this.pageMonday(side);
     return new Date(monday + dayIndex * DAY_MS).getDate().toString();
   }
 
@@ -1574,7 +1630,7 @@ struct Home {
     if (this.currentTimetable === undefined) {
       return false;
     }
-    return this.currentTimetable.getWeekNumber(this.nowTick) === this.pageWeek(side) &&
+    return EasTimetable.mondayMsOf(this.nowTick) === this.pageMonday(side) &&
       EasTimetable.dowOfMs(Date.now()) === dayIndex + 1;
   }
 
@@ -1607,6 +1663,7 @@ struct Home {
 
   private timetableCampusTerm(): string {
     const campus: string = this.sessionInfo === undefined ? '' : Home.campusName(this.sessionInfo.campus);
+    if (this.holidayWeek()) return campus || '非教学周';
     if (this.currentTimetable === undefined) {
       return campus.length > 0 ? campus : '当前学期';
     }
@@ -1706,6 +1763,10 @@ struct Home {
 
   private openTimetableEntry(type: EasEventType): void {
     if (!this.canOpenSheet()) return;
+    if (this.holidayWeek()) {
+      this.getUIContext().getPromptAction().showToast({ message: '假期没有对应学期，请在课表管理中选择课表添加' });
+      return;
+    }
     if (this.currentTimetable === undefined) {
       this.getUIContext().getPromptAction().showToast({ message: '请先新建或导入课表' });
       return;
@@ -1754,7 +1815,7 @@ struct Home {
   }
 
   private openAcademicPanel(kind: number): void {
-    if (!this.canOpenSheet() || kind < 1 || kind > 5) {
+    if (!this.canOpenSheet() || kind < 1 || kind > 6) {
       return;
     }
     this.academicPanelKind = kind;
@@ -2072,6 +2133,7 @@ struct Home {
   }
 
   private currentWeekNumber(): number {
+    if (this.timeline) return this.timeline.weekAt(this.nowTick);
     return this.currentTimetable !== undefined ? this.currentTimetable.getWeekNumber(this.nowTick) : -1;
   }
 
@@ -3132,7 +3194,7 @@ struct Home {
         ImportTimetablePanel({
           presentedAsSheet: true,
           onClose: () => this.closeActiveSheet(),
-          onImported: () => { void this.refreshSummaries(); }
+          onImported: () => { void this.refreshSummaries(false, true); }
         })
           .width('100%')
           .height('100%');
@@ -3157,6 +3219,14 @@ struct Home {
           .width('100%').height('100%');
       } else if (this.academicPanelOpen && this.academicPanelKind === 5) {
         this.learningPanel(false);
+      } else if (this.academicPanelOpen && this.academicPanelKind === 6) {
+        ShenzhenSelectionPage({
+          timetableId: this.timeline?.termAt(this.nowTick)?.id ?? this.timeline?.anchor.id ?? this.currentTimetable?.id ?? '',
+          timetableCode: this.timeline ? this.timeline.termAt(this.nowTick)?.code ?? '' : this.currentTimetable?.code ?? '',
+          calendarDay: this.dayKey,
+          onClose: () => this.closeActiveSheet(),
+          onSynced: () => { void this.refreshSummaries(true); }
+        }).width('100%').height('100%');
       } else if (this.timetableDisplayOpen) {
         TimetableDisplaySettings({
           options: this.timetableDisplay,
@@ -3868,7 +3938,7 @@ struct Home {
   @Builder
   weekNeighbour(side: number) {
     Stack({ alignContent: Alignment.TopStart }) {
-      if (this.currentTimetable?.getWeekNumber(this.nowTick) === this.pageWeek(side)) {
+      if (EasTimetable.mondayMsOf(this.nowTick) === this.pageMonday(side)) {
         Column().width(this.timetableTodayColumnWidth())
           .height(Math.max(0, this.neighbourHeight(side) - this.neighbourScroll(side) - 4))
           .position({ x: TIMETABLE_GUTTER_WIDTH + (EasTimetable.dowOfMs(this.nowTick) - 1) *
@@ -4077,7 +4147,7 @@ struct Home {
         ImmersiveHeader({ barHeight: HitaDesign.headerHeight }) {
           Row() {
             Column() {
-              Text(this.currentTimetable === undefined ? '时间表' :
+              Text(this.currentTimetable === undefined ? '时间表' : this.holidayWeek() ? '假期' :
                 '第' + this.timetableWeek.toString() + '周')
                 .fontSize(HitaDesign.title)
                 .fontWeight(FontWeight.Medium)
@@ -4245,6 +4315,12 @@ struct Home {
               subtitle: this.importing ? '正在从教务系统同步' : '从教务系统同步当前学期', divider: true, onTap: () => {
                 this.openImportTimetableSheet();
               } });
+            if (this.sessionInfo?.campus === EasCampus.SHENZHEN && !this.sessionInfo?.demoMode) {
+              HitaListRow({ symbol: $r('sys.symbol.square_grid_2x2'), title: '选课预览',
+                subtitle: '提前查看下学期已选课程与排课', divider: true, onTap: () => {
+                  this.openAcademicPanel(6);
+                } });
+            }
             HitaListRow({ symbol: $r('sys.symbol.calendar'),
               title: this.calendarExporting ? '正在同步至手机日历…' : '同步至手机日历',
               subtitle: this.currentTimetable === undefined ? '暂无课表' : this.currentTimetable.name, divider: true,

@@ -4,6 +4,7 @@ import { EasEventItem } from '../../../common/model/timetable/TimetableModels';
 import { ReminderEventSelection } from './ReminderEventSelection';
 import { TimetableResolver } from './TimetableResolver';
 import { TimetableSelectionStore } from './TimetableSelectionStore';
+import { TimetableTimeline } from './TimetableTimeline';
 
 export async function selectedReminderBlocks(context: common.Context): Promise<EasEventItem[]> {
   const rdb = RdbHelper.getInstance();
@@ -13,5 +14,8 @@ export async function selectedReminderBlocks(context: common.Context): Promise<E
   const selected = await selection.load(true);
   let table = selected.length > 0 ? await rdb.getTimetableById(selected, true) : undefined;
   if (table === undefined) table = await TimetableResolver.getForDisplay(rdb, true);
-  return table === undefined ? [] : ReminderEventSelection.blocks(await rdb.getEventsOfTimetable(table.id, true));
+  if (!table) return [];
+  const timeline = await TimetableTimeline.load(rdb, table, Date.now());
+  return ReminderEventSelection.blocks(timeline ? await timeline.events(rdb, true) :
+    await rdb.getEventsOfTimetable(table.id, true));
 }

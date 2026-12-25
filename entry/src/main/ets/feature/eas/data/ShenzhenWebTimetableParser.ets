@@ -242,6 +242,10 @@ function firstNonBlank(values: string[]): string {
   return '';
 }
 
+export class ShenzhenWebTerm extends EasTermItem {
+  selectionCode: string = '';
+}
+
 function termFromRow(row: Record<string, Object>): EasTermItem | undefined {
   let year: string = textValue(row, ['XN', 'xn', 'yearCode', 'year']);
   let term: string = textValue(row, ['XQ', 'xq', 'termCode', 'term']);
@@ -260,7 +264,8 @@ function termFromRow(row: Record<string, Object>): EasTermItem | undefined {
   if (year.length === 0 || term.length === 0) {
     return undefined;
   }
-  const out: EasTermItem = new EasTermItem();
+  const out = new ShenzhenWebTerm();
+  out.selectionCode = textValue(row, ['XNXQ', 'xnxq']);
   out.yearCode = year;
   out.yearName = firstNonBlank([textValue(row, ['XNMC', 'xnmc', 'yearName']), year]);
   out.termCode = term;
@@ -288,6 +293,47 @@ export function parseShenzhenWebTerms(body: string): EasTermItem[] {
     }
   }
   return EasLegacyTimetableParser.parseTerms(body);
+}
+
+export class ShenzhenSelectedCourse {
+  key: string = '';
+  name: string = '';
+  code: string = '';
+  teacher: string = '';
+  credits: number = 0;
+  lines: string[] = [];
+}
+
+/** 选课页还会返回选课方式等字典，不能把其它数组当作已选课程。 */
+export function parseShenzhenSelection(body: string): ShenzhenSelectedCourse[] {
+  const root = asRecord(parseRoot(body));
+  if (!root || root['success'] === false) throw new Error('选课数据格式异常');
+  const payload = asRecord(root['content']) ?? asRecord(root['data']) ?? root;
+  const selected = payload['yxkcList'] ?? root['yxkcList'] ?? payload;
+  const page = asRecord(selected);
+  const rows = Array.isArray(selected) ? selected : page?.['list'] ?? page?.['rows'] ?? page?.['records'];
+  if (!Array.isArray(rows)) throw new Error('未识别到已选课程列表');
+  const courses: ShenzhenSelectedCourse[] = [];
+  const seen: Set<string> = new Set<string>();
+  for (const value of rows as Object[]) {
+    const row = asRecord(value);
+    if (!row) continue;
+    const course = new ShenzhenSelectedCourse();
+    course.key = textValue(row, ['rwh', 'RWH', 'id', 'ID']);
+    course.name = textValue(row, ['kcmc', 'KCMC']);
+    if (!course.key || !course.name || seen.has(course.key)) continue;
+    seen.add(course.key);
+    course.code = textValue(row, ['kcdm', 'KCDM']);
+    course.teacher = textValue(row, ['dgjsmc', 'DGJSMC', 'jsmc', 'JSMC']);
+    const credits = numberValue(row, ['xf', 'XF', 'credits']) ?? 0;
+    course.credits = Number.isFinite(credits) && credits > 0 ? credits : 0;
+    // xksj 是选课操作时间，排课来自 pkjgmx 的每一个段落。
+    const schedule = textValue(row, ['pkjgmx', 'PKJGMX']).replace(/<\/?(?:p|li)\b[^>]*>/gi, '\n');
+    course.lines = scheduleLines(schedule);
+    courses.push(course);
+  }
+  if (rows.length > 0 && courses.length === 0) throw new Error('未识别到有效课程');
+  return courses;
 }
 
 export function parseShenzhenWebSelectedSubjects(body: string): ShenzhenSubjectMeta[] {
@@ -328,15 +374,38 @@ export function parseShenzhenWebSelectedSubjects(body: string): ShenzhenSubjectM
   return result;
 }
 
-export function parseShenzhenWebTimetable(body: string, subjects: ShenzhenSubjectMeta[] = []): EasCourseItem[] | undefined {
+// 只有明确的空列表（含仅有备注的课表）代表尚无课次，不能把错误页或未知结构当成空表。
+function emptyTimetable(value: Object): boolean {
+  if (Array.isArray(value)) {
+    return (value as Object[]).every((item: Object) => {
+      const row = asRecord(item);
+      return row !== undefined && textValue(row, ['KEY', 'key']).toLowerCase() === 'bz';
+    });
+  }
+  const record = asRecord(value);
+  if (!record || record['success'] === false) return false;
+  const code = textValue(record, ['code']);
+  if (code && code !== '0' && code !== '200') return false;
+  for (const key of ['kbxxList', 'kcxxList', 'list', 'rows', 'content', 'data', 'result', 'resultData']) {
+    if (record[key] !== undefined) return emptyTimetable(record[key]);
+  }
+  return false;
+}
+
+export function shenzhenTimetableRows(body: string): Array<Record<string, Object>> | undefined {
   const root: Object | undefined = parseRoot(body);
-  if (root === undefined) {
+  if (root === undefined || asRecord(root)?.['success'] === false) {
     return undefined;
   }
-  const rows: Array<Record<string, Object>> = rowsFromValue(root);
-  if (rows.length === 0) {
-    return [];
-  }
+  if (emptyTimetable(root)) return [];
+  const rows = rowsFromValue(root);
+  return rows.length > 0 ? rows : undefined;
+}
+
+export function parseShenzhenWebTimetable(body: string | Array<Record<string, Object>>,
+  subjects: ShenzhenSubjectMeta[] = []): EasCourseItem[] | undefined {
+  const rows = typeof body === 'string' ? shenzhenTimetableRows(body) : body;
+  if (!rows || !rows.length) return rows === undefined ? undefined : [];
   const metadata: Map<string, ShenzhenSubjectMeta> = new Map<string, ShenzhenSubjectMeta>();
   for (let i = 0; i < subjects.length; i++) {
     if (subjects[i].key.length > 0) {
@@ -434,7 +503,7 @@ export function parseShenzhenWebTimetable(body: string, subjects: ShenzhenSubjec
     item.sectionCount = Math.trunc(endValue - beginValue + 1);
     result.push(item);
   }
-  return result;
+  return result.length > 0 ? result : undefined;
 }
 
 export function parseShenzhenWebScheduleStructure(body: string): EasTimePeriodInDay[] | undefined {

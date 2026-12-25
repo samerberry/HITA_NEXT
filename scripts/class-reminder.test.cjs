@@ -30,6 +30,23 @@ async function setup(t, enableLiveViewsForTest = false) {
   return { ...h, store, Store, Calendar, start, clock, event, sync, reqs };
 }
 
+test('calendar reminder coverage is checked separately for each teaching term', async t => {
+  const h = await setup(t);
+  const { ClassReminderScheduler } = h.load('feature/timetable/data/ClassReminderScheduler.ets');
+  const first = h.event('first', 30, { timetableId: 'a' });
+  const second = h.event('second', 120, { timetableId: 'b' });
+  const third = h.event('third', 210, { timetableId: 'b' });
+  const calls = [];
+  t.mock.method(h.Calendar.getInstance(), 'coverageFor', async id => {
+    calls.push(id);
+    return new Set(id === 'b' ? [h.Calendar.coverageKey(second.id, second.from, 15)] : []);
+  });
+  const plans = await ClassReminderScheduler.plans(ctx, h.store, { classes: true, classMinutes: 15 },
+    [first, second, third]);
+  assert.deepEqual(calls, ['a', 'b']);
+  assert.deepEqual(plans.map(p => p.event.id), ['first', 'third']);
+});
+
 test('live views start at the reserved agent time for both custom leads and follow the occurrence to its end', async t => {
   const h = await setup(t, true);
   const { COURSE_LIVE_ID: course, EXAM_LIVE_ID: exam } = h.load('feature/timetable/data/ReminderLiveView.ets');

@@ -40,6 +40,22 @@ const CARD_BG: ResourceColor = $r('app.color.hita_surface');
 const TEXT_PRIMARY: ResourceColor = $r('app.color.hita_text');
 const TEXT_SECONDARY: ResourceColor = $r('app.color.hita_text_secondary');
 
+interface ImportTermOption {
+  term: EasTermItem;
+  label: string;
+  order: number;
+}
+
+function importTermOption(term: EasTermItem): ImportTermOption {
+  const years = /^(\d{4})(?:\s*[-－]\s*(\d{4}))?$/.exec(term.yearCode.trim());
+  const season = /[春夏秋冬寒]/.exec(term.termName)?.[0] ?? ['', '秋', '春', '夏', '冬'][Number(term.termCode)];
+  if (!years || !season) return { term, label: term.name || term.getCode(), order: 0 };
+  // 秋季属于学年起始年，春夏属于次年。显示和排序按实际年份，查询仍使用教务原始学期。
+  const year = season === '秋' ? years[1] : years[2] || years[1];
+  const label = year + '年' + (season === '寒' ? '寒假' : season + '季');
+  return { term, label, order: Number(year) * 10 + '寒冬春夏秋'.indexOf(season) };
+}
+
 @Component
 export struct ImportTimetablePanel {
   @Prop presentedAsSheet: boolean = false;
@@ -177,6 +193,7 @@ export struct ImportTimetablePanel {
     this.startTime = 0;
     this.dateNotice = '';
     this.error = '';
+    this.message = '';
     if (term === undefined || session === undefined) {
       this.detailsLoading = false;
       return;
@@ -229,23 +246,27 @@ export struct ImportTimetablePanel {
     return this.terms[this.selectedTermIndex];
   }
 
+  private selectedTermLabel(): string {
+    const current = this.selectedTerm();
+    return current ? importTermOption(current).label : '未选择学期';
+  }
+
   private chooseTerm(): void {
     if (this.terms.length === 0 || this.importing) {
       return;
     }
-    const range: string[] = [];
-    for (let i: number = 0; i < this.terms.length; i++) {
-      range.push(this.terms[i].name);
-    }
+    const options = this.terms.map(importTermOption)
+      .sort((a: ImportTermOption, b: ImportTermOption): number => b.order - a.order);
+    const current = this.selectedTerm();
     this.getUIContext().showTextPickerDialog({
-      range: range,
-      selected: this.selectedTermIndex,
+      range: options.map((option: ImportTermOption): string => option.label),
+      selected: Math.max(0, options.findIndex((option: ImportTermOption): boolean => option.term.equalsKey(current))),
       canLoop: false,
       onAccept: async (result: TextPickerResult) => {
-        const index: number = typeof result.index === 'number' ? result.index : 0;
-        if (index < 0 || index >= this.terms.length) {
-          return;
-        }
+        if (typeof result.index !== 'number' || !options[result.index]) return;
+        const chosen = options[result.index].term;
+        const index = this.terms.findIndex((term: EasTermItem): boolean => term.equalsKey(chosen));
+        if (index < 0) return;
         this.selectedTermIndex = index;
         await this.loadTermDetails();
       }
@@ -322,8 +343,13 @@ export struct ImportTimetablePanel {
   }
 
   private async import(): Promise<void> {
-    if (this.importing || this.detailsLoading || this.startTime <= 0 ||
+    if (this.importing || this.detailsLoading ||
       this.selectedTerm() === undefined || this.session === undefined) {
+      return;
+    }
+    if (this.startTime <= 0) {
+      this.dateNotice = '请先选择第一教学周的日期';
+      this.chooseStartDate();
       return;
     }
     this.importing = true;
@@ -366,6 +392,9 @@ export struct ImportTimetablePanel {
         '导入课表失败，请稍后重试');
     } finally {
       this.importing = false;
+      if (this.error.length > 0) {
+        this.getUIContext().getPromptAction().showToast({ message: this.error });
+      }
     }
   }
 
@@ -773,6 +802,18 @@ export struct ImportTimetablePanel {
           Column({ space: 12 }) {
             Blank().height(HEADER_HEIGHT);
             this.termCard();
+            if (this.error.length > 0) {
+              Text(this.error)
+                .fontSize(HitaDesign.label)
+                .fontColor($r('app.color.hita_error_c23b4a'))
+                .width('100%');
+            }
+            if (this.message.length > 0) {
+              Text(this.message)
+                .fontSize(HitaDesign.label)
+                .fontColor($r('app.color.hita_success'))
+                .width('100%');
+            }
             if (this.mergeTarget !== undefined) {
               this.mergeCard();
             }
@@ -786,18 +827,6 @@ export struct ImportTimetablePanel {
               });
             }
             this.scheduleCard();
-            if (this.error.length > 0) {
-              Text(this.error)
-                .fontSize(HitaDesign.caption)
-                .fontColor($r('app.color.hita_error_c23b4a'))
-                .width('100%');
-            }
-            if (this.message.length > 0) {
-              Text(this.message)
-                .fontSize(HitaDesign.caption)
-                .fontColor($r('app.color.hita_success'))
-                .width('100%');
-            }
             Blank().height(this.presentedAsSheet ? this.navBarInset + 20 : 36);
           }
           .width('100%')
@@ -846,8 +875,8 @@ export struct ImportTimetablePanel {
             })
               .margin({ left: HitaDesign.spaceXs });
           } else {
-            HeaderActionButton({ label: this.importing ? '导入中' : '导入',
-              disabled: this.importing || this.loading || this.detailsLoading || this.startTime <= 0 ||
+            HeaderActionButton({ label: this.importing ? '导入中' : this.detailsLoading ? '读取中' : '导入',
+              disabled: this.importing || this.loading || this.detailsLoading ||
                 this.selectedTerm() === undefined,
               materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(), onTap: () => this.import() })
               .margin({ left: HitaDesign.spaceXs });
@@ -876,21 +905,13 @@ export struct ImportTimetablePanel {
         .fontColor(TEXT_SECONDARY)
         .width('100%');
       Row() {
-        Column() {
-          Text(this.selectedTerm() === undefined ? '未选择学期' : (this.selectedTerm() as EasTermItem).name)
-            .fontSize(HitaDesign.body)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(TEXT_PRIMARY)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis });
-          Text(this.selectedTerm() === undefined ? '点击选择教务学期' :
-            (this.selectedTerm() as EasTermItem).getCode())
-            .fontSize(HitaDesign.caption)
-            .fontColor(TEXT_SECONDARY)
-            .margin({ top: 4 });
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start);
+        Text(this.selectedTermLabel())
+          .fontSize(HitaDesign.body)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(TEXT_PRIMARY)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1);
         SymbolGlyph($r('sys.symbol.chevron_right'))
           .fontSize(HitaDesign.iconXs)
           .fontColor([TEXT_SECONDARY])
@@ -898,6 +919,7 @@ export struct ImportTimetablePanel {
           .accessibilityLevel('no');
       }
       .width('100%')
+      .constraintSize({ minHeight: HitaDesign.controlHeight })
       .margin({ top: HitaDesign.spaceSm })
       .onClick(() => this.chooseTerm());
     }

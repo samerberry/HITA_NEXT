@@ -129,6 +129,8 @@ export class EasTimetable {
   id: string = newId();
   name: string = '';
   code: string = '';
+  // 仅本地/日历课表主动同步选课时设置；教务课表直接使用 code 确定校区。
+  timelineCampus: string = '';
   startTime: number = 0;
   endTime: number = 0;
   createdAt: number = Date.now();

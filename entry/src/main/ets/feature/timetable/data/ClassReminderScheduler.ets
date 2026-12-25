@@ -65,13 +65,18 @@ export class ClassReminderScheduler {
     if (blocks.length === 0) return [];
     const calendar = CalendarSyncStore.getInstance();
     await calendar.init(context);
-    const covered = await calendar.coverageFor(blocks[0].timetableId);
+    const coverage = new Map<string, Set<string>>();
     const legacy = await store.legacyNotified();
     const plans: PlannedReminder[] = [];
     for (const event of blocks) {
       const exam = event.type === EasEventType.EXAM;
       if ((exam ? !options.exams : !options.classes) || !Number.isFinite(event.from) || event.from <= Date.now()) continue;
       const minutes = exam ? options.examMinutes : options.classMinutes;
+      let covered = coverage.get(event.timetableId);
+      if (!covered) {
+        covered = await calendar.coverageFor(event.timetableId);
+        coverage.set(event.timetableId, covered);
+      }
       if (covered.has(CalendarSyncStore.coverageKey(event.id, event.from, minutes))) continue;
       const oldKey = event.id + ':' + event.from.toString();
       const key = event.type + ':' + oldKey;

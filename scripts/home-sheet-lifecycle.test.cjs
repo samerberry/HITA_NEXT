@@ -59,6 +59,7 @@ function harness() {
   assert.ok(animation);
   const showPage = slice('  async onPageShow(): Promise<void> {', '    this.widgetBackgroundSet =');
   const code = `
+    const DAY_MS = 86400000;
     class Home {
       pageVisible = true;
       currentTab = 2;
@@ -101,6 +102,8 @@ function harness() {
       startTabAnimation(index, targetIndex) { ${animation[1]} }
       ${slice('  onPageHide()', '  private onAppearanceChanged()')}
       ${slice('  private selectTab(', '  private dockPageInset()')}
+      ${slice('  private pageWeek(', '  private setTimelineMonday(')}
+      ${slice('  private holidayWeek()', '  private weekInRange(')}
       ${slice('  private openTimetableEntry(', '  private requestCalendarExport()')}
       ${slice('  private static campusName(', '  build()')}
     }
@@ -212,6 +215,21 @@ test('timetable additions retain the displayed week, editor type and detents unt
     assert.equal(page.timetableEntry, undefined);
     assert.equal(page.canOpenSheet(), true);
   }
+});
+
+test('a holiday uses the adjacent grid without writing a new class into that term', () => {
+  const { page, state } = harness();
+  const start = new Date(2026, 7, 31).getTime();
+  page.currentTimetable = { id: 'autumn', startTime: start };
+  page.timetableWeek = 21;
+  page.timeline = { termAt(monday) {
+    assert.equal(monday, start + 20 * 7 * 86400000);
+    return undefined;
+  } };
+  page.openTimetableEntry('CLASS');
+  assert.equal(page.activeSheetVisible, false);
+  assert.equal(page.timetableEntry, undefined);
+  assert.match(state.toasts[0], /假期/);
 });
 
 test('switching away and back invalidates a pending last-campus read instead of reopening More', async () => {

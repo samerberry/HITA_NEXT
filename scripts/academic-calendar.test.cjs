@@ -353,6 +353,36 @@ test('database startup no longer rewrites saved dates to a hard-coded autumn Mon
   assert.doesNotMatch(source, /repairLegacyAutumnTermStart|autumnTermStart/);
 });
 
+test('import picker orders calendar years newest first, autumn above summer above spring, without changing term codes', async () => {
+  const { ImportTimetablePanel } = load('feature/timetable/views/ImportTimetablePanel.ets');
+  const page = new ImportTimetablePanel();
+  let picker;
+  page.getUIContext = () => ({ showTextPickerDialog: options => { picker = options; } });
+  const autumn = term('1');
+  const spring = Object.assign(term('3'), { termName: '春季学期', isCurrent: false });
+  const summer = Object.assign(term('2'), { termName: '夏季学期', isCurrent: false });
+  const old = ['1', '3', '2'].map(code => Object.assign(term(code, '2025-2026'), { termName: '', isCurrent: false }));
+  page.terms = [autumn, old[0], summer, old[1], spring, old[2]];
+  page.selectedTermIndex = 0;
+  const loaded = [];
+  page.loadTermDetails = async () => loaded.push(page.selectedTerm());
+  page.chooseTerm();
+  assert.deepEqual(picker.range, ['2027年夏季', '2027年春季', '2026年秋季', '2026年夏季', '2026年春季', '2025年秋季']);
+  assert.equal(picker.selected, 2);
+  assert.equal(page.selectedTerm(), autumn);
+  assert.equal(page.selectedTermLabel(), '2026年秋季');
+  await picker.onAccept({ index: 1 });
+  assert.equal(loaded[0], spring);
+  assert.equal(page.selectedTermLabel(), '2027年春季');
+  page.chooseTerm();
+  assert.equal(picker.selected, 1);
+  await picker.onAccept({ index: 3 });
+  assert.equal(loaded[1], old[1]);
+  assert.equal(page.selectedTermLabel(), '2026年夏季');
+  await picker.onAccept({ index: 6 });
+  assert.equal(loaded.length, 2);
+});
+
 test('import page ignores late calendar responses after changing the selected term', async () => {
   const pending = [];
   const { ImportTimetablePanel } = load('feature/timetable/views/ImportTimetablePanel.ets', {
@@ -397,6 +427,31 @@ test('manual date selection uses Monday, and cannot race an in-flight calendar r
   page.detailsGeneration++;
   pickers[1].onDateAccept(new Date(2026, 7, 31));
   assert.equal(page.startTime, date(2026, 9, 7));
+});
+
+test('import opens the date chooser when the calendar is absent and surfaces failures above the fold', async () => {
+  const { ImportTimetablePanel } = load('feature/timetable/views/ImportTimetablePanel.ets', {
+    '../../eas/EasTimetableImporter': { EasTimetableImporter: {
+      importCurrent: async () => ({ success: false, message: '正式课表暂无课次' })
+    } }
+  });
+  const page = new ImportTimetablePanel();
+  const notices = [];
+  let picker;
+  page.getUIContext = () => ({ getHostContext: () => ({}), showDatePickerDialog: args => { picker = args; },
+    getPromptAction: () => ({ showToast: ({ message }) => notices.push(message) }) });
+  page.session = Object.assign(new EasSession(), { campus: EasCampus.SHENZHEN });
+  page.terms = [term('2')];
+  page.selectedTermIndex = 0;
+  await page.import();
+  assert.match(page.dateNotice, /第一教学周/);
+  picker.onDateAccept(new Date(2027, 2, 3));
+  await page.import();
+  assert.equal(page.importing, false);
+  assert.deepEqual(notices, ['正式课表暂无课次']);
+  assert.equal(page.error, notices[0]);
+  const view = fs.readFileSync(path.join(root, 'feature/timetable/views/ImportTimetablePanel.ets'), 'utf8');
+  assert.match(view, /this\.termCard\(\);[\s\S]*?Text\(this\.error\)[\s\S]*?this\.scheduleCard\(\);/);
 });
 
 test('imported week choices end at the last real course week, not a fixed 25 weeks', async () => {

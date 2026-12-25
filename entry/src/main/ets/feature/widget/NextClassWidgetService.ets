@@ -7,6 +7,7 @@ import { EasEventItem, EasTimetable } from '../../common/model/timetable/Timetab
 import { ScheduleChangeSignal } from '../../common/util/ScheduleChangeSignal';
 import { TimetableSelectionStore } from '../timetable/data/TimetableSelectionStore';
 import { TimetableResolver } from '../timetable/data/TimetableResolver';
+import { TimetableTimeline } from '../timetable/data/TimetableTimeline';
 import { NextClassModel, NextClassSnapshot } from './NextClassModel';
 import { WidgetAgenda } from './WidgetAgenda';
 import { WidgetWeek } from './WidgetWeek';
@@ -74,10 +75,12 @@ export class NextClassWidgetService {
       let timetable: EasTimetable | undefined = selectedId.length > 0 ?
         await rdb.getTimetableById(selectedId, true) : undefined;
       if (timetable === undefined) timetable = await TimetableResolver.getForDisplay(rdb, true);
-      const events: EasEventItem[] = timetable === undefined ? [] : await rdb.getEventsOfTimetable(timetable.id, true);
+      const timeline = timetable ? await TimetableTimeline.load(rdb, timetable, now) : undefined;
+      const events: EasEventItem[] = timeline ? await timeline.events(rdb, true) :
+        timetable === undefined ? [] : await rdb.getEventsOfTimetable(timetable.id, true);
       snapshot = NextClassModel.snapshot(events, timetable !== undefined, now,
-        timetable === undefined ? '' : timetable.id);
-      if (includeWeek) snapshot.weekJson = WidgetWeek.pack(events, now, timetable);
+        timeline || timetable === undefined ? '' : timetable.id);
+      if (includeWeek) snapshot.weekJson = WidgetWeek.pack(events, now, timetable, timeline);
     } catch (error) {
       hilog.warn(0x0000, 'NextClassWidget', 'load failed: %{public}s', String(error));
       snapshot.dataState = 'error';
