@@ -43,7 +43,7 @@ import {
   reauthenticationUrl
 } from './EasWebLoginProbe';
 import { EasApiClient, EasApiResponse, EasHttpMethod } from '../EasApiClient';
-import { verifyShenzhenWebSession } from './ShenzhenWebSession';
+import { acceptsShenzhenCookies, verifyShenzhenWebSession } from './ShenzhenWebSession';
 import { BenbuGraduateData } from '../data/BenbuGraduateData';
 import { EasLegacyTimetableParser } from '../data/EasLegacyTimetableParser';
 
@@ -90,6 +90,7 @@ export class EasWebLoginController {
   private session: EasSession = new EasSession();
   private lastUrl: string = '';
   private mobileUa: string = EasUserAgent.ANDROID_MOBILE_REF;
+  private desktopCas: boolean = false;
   private shenzhenDesktopUaApplied: boolean = false;
   private weihaiGraduateDesktopUaApplied: boolean = false;
   private shenzhenReauthenticationStarted: boolean = false;
@@ -136,7 +137,8 @@ export class EasWebLoginController {
     this.webController = controller;
   }
 
-  start(campusCode: string, studentType: string, config?: EasCampusConfig): void {
+  start(campusCode: string, studentType: string, config?: EasCampusConfig, desktopCas: boolean = false): void {
+    this.desktopCas = desktopCas;
     this.stop();
     const campus: EasCampus = EasWebLoginController.campusOfCode(campusCode);
     this.cfg = config ?? easWebLoginConfigFor(campus, studentType);
@@ -436,7 +438,7 @@ export class EasWebLoginController {
     if (this.cfg.campus === EasCampus.SHENZHEN) {
       if (isShenzhenTeachingPage(url) && pathOf(url) !== '/') {
         this.autoOpeningJwts = false;
-        if (!isBlank(cookies.get('SESSION'))) {
+        if (acceptsShenzhenCookies(shenzhenTeachingBase(url), cookies)) {
           this.handleSuccessPage(url, cookies);
         } else if (pathOf(url).includes('student_index')) {
           this.startCookiePolling();
@@ -510,7 +512,8 @@ export class EasWebLoginController {
     const host: string = hostOf(url);
     const proxyHost: string = hostOf(EasCampusUrls.SHENZHEN_PROXY_BASE);
     const needsDesktopUserAgent: boolean =
-      host === proxyHost || host === hostOf(EasCampusUrls.SHENZHEN_DIRECT_BASE) || host === 'trust.hitsz.edu.cn';
+      host === proxyHost || host === hostOf(EasCampusUrls.SHENZHEN_DIRECT_BASE) || host === 'trust.hitsz.edu.cn' ||
+      (this.desktopCas && (host === 'ids.hit.edu.cn' || host === 'ids-hit-edu-cn-s.hitsz.edu.cn'));
     const generation: number = this.navigationGeneration;
 
     if (!needsDesktopUserAgent && this.shenzhenDesktopUaApplied) {
@@ -799,7 +802,7 @@ export class EasWebLoginController {
         return;
       }
     } else if (this.cfg.campus === EasCampus.SHENZHEN) {
-      if (!isBlank(cookies.get('SESSION')) && isShenzhenTeachingPage(url)) {
+      if (acceptsShenzhenCookies(shenzhenTeachingBase(url), cookies) && isShenzhenTeachingPage(url)) {
         this.handleSuccessPage(url, cookies);
         return;
       }

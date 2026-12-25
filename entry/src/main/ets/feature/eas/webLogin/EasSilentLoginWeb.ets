@@ -3,8 +3,11 @@
  */
 import { webview } from '@kit.ArkWeb';
 import { BuilderNode, UIContext } from '@kit.ArkUI';
-import { EasCampus } from '../EasSession';
+import { EasCampus, EasSession } from '../EasSession';
+import { EasAccess } from '../auth/EasAccess';
+import { EasCas } from '../auth/EasCas';
 import { EasSessionRenewal } from '../EasSessionRenewal';
+import { shenzhenTeachingBase } from './EasWebLoginConfig';
 import { resolveEasLoginRoute } from './EasLoginRoute';
 import { EasSilentLogin, EasSilentWebMount } from './EasSilentLogin';
 
@@ -30,7 +33,8 @@ function silentLoginWeb(params: EasSilentWebParams) {
     .domStorageAccess(true)
     .javaScriptAccess(true)
     .databaseAccess(true)
-    .mixedMode(MixedMode.All)
+    .mixedMode(shenzhenTeachingBase(params.url) ? MixedMode.None : MixedMode.All)
+    .onConsole(() => true)
     .multiWindowAccess(true)
     .allowWindowOpenMethod(true)
     .onOverrideUrlLoading((request: WebResourceRequest): boolean => {
@@ -75,13 +79,33 @@ function silentWebMount(uiContext: UIContext): EasSilentWebMount {
 /** 主页面就绪后调用，使教务请求遇到认证失效时先尝试静默续期。 */
 export function attachEasSilentRenewal(uiContext: UIContext): void {
   const mount: EasSilentWebMount = silentWebMount(uiContext);
+  const running = new Map<EasCampus, EasSilentLogin>();
+  EasAccess.observeStop((campus?: EasCampus) => {
+    running.forEach((login: EasSilentLogin, key: EasCampus) => {
+      if (campus === undefined || campus === key) login.cancel();
+    });
+  });
   EasSessionRenewal.getInstance().attach(async (campus: EasCampus, studentType: string,
-    webBaseUrl: string, onInteraction: () => void) => {
+    webBaseUrl: string, onInteraction: () => void, expected?: EasSession, active?: () => boolean) => {
     const base: string = campus === EasCampus.WEIHAI ?
       (await resolveEasLoginRoute(campus, studentType)).dataBaseUrl : webBaseUrl;
-    const login = new EasSilentLogin(campus, studentType, base);
-    const result = await login.run(mount);
-    if (login.requiresInteraction) onInteraction();
-    return result;
-  });
+    if (campus !== EasCampus.SHENZHEN) {
+      const login = new EasSilentLogin(campus, studentType, base);
+      const result = await login.run(mount);
+      if (login.requiresInteraction) onInteraction();
+      return result;
+    }
+    if (!active || !active()) return undefined;
+    const cas = expected ? new EasCas(expected, active) : undefined;
+    const login = new EasSilentLogin(campus, studentType, base, cas);
+    running.set(campus, login);
+    try {
+      if (!active()) return undefined;
+      const result = await login.run(mount);
+      if (login.requiresInteraction) onInteraction();
+      return result;
+    } finally {
+      if (running.get(campus) === login) running.delete(campus);
+    }
+  }, true);
 }

@@ -2,14 +2,15 @@
  * EasSilentLogin.ets — 在隐藏的 Web 组件中执行一次无界面校区登录（静默续期）。
  *
  * 页面推进与 Cookie 采集复用 EasWebLoginController。页面停在统一认证或二次认证，
- * 或出现可见的密码、验证码输入框时立即放弃；只读检查页面，绝不填写任何内容。
+ * 只有明确授权的前台查询可在受信任的 CAS 页面继续。其他表单一律交给用户。
  */
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { EasCas } from '../auth/EasCas';
 import { EasCampus, EasSession } from '../EasSession';
 import { EasWebLoginController } from './EasWebLoginController';
-import { EasCampusConfig, easWebLoginConfigFor, EasCampusUrls, isWeihaiDirect, secureShenzhenDirectUrl } from './EasWebLoginConfig';
-import { hostOf, ignoresLoginFormDuringRenewal, isCredentialPromptPage } from './EasWebLoginProbe';
+import { EasCampusConfig, easWebLoginConfigFor, isDirectEasBase, secureShenzhenDirectUrl } from './EasWebLoginConfig';
+import { ignoresLoginFormDuringRenewal, isCredentialPromptPage } from './EasWebLoginProbe';
 
 const TAG: string = 'HitaSilentLogin';
 const DOMAIN: number = 0x0000;
@@ -17,6 +18,7 @@ const DOMAIN: number = 0x0000;
 /** 本部本科登录后还要桥接实验教学与电子实验会话，最坏情况超过 30 秒。 */
 export const SILENT_LOGIN_TIMEOUT_MS: number = 40000;
 const PROMPT_PROBE_INTERVAL_MS: number = 1500;
+const CAS_PROBE_INTERVAL_MS: number = 300;
 const PROMPT_FOUND: string = 'hita-credential-prompt';
 
 /** 认证门户多为单页应用，表单可能在 onPageEnd 之后才渲染，需要定时复查。 */
@@ -43,6 +45,7 @@ export type EasSilentWebMount = (url: string, controller: webview.WebviewControl
   login: EasSilentLogin) => () => void;
 
 export class EasSilentLogin {
+  private readonly startUrl: string;
   private readonly cfg: EasCampusConfig;
   private readonly webController: webview.WebviewController = new webview.WebviewController();
   private readonly loginController: EasWebLoginController = new EasWebLoginController();
@@ -54,12 +57,17 @@ export class EasSilentLogin {
   private probing: boolean = false;
   private pageReady: boolean = false;
   private currentPageUrl: string = '';
+  private navigation: number = 0;
+  private readonly cas: EasCas | undefined;
   private timeoutTimer: number = -1;
   private probeTimer: number = -1;
 
-  constructor(campus: EasCampus, studentType: string, webBaseUrl: string = '') {
-    this.cfg = easWebLoginConfigFor(campus, studentType, campus === EasCampus.SHENZHEN ?
-      webBaseUrl === EasCampusUrls.SHENZHEN_DIRECT_BASE : isWeihaiDirect(webBaseUrl));
+  constructor(campus: EasCampus, studentType: string, webBaseUrl: string = '', cas?: EasCas) {
+    this.cas = cas;
+    this.cfg = easWebLoginConfigFor(campus, studentType, isDirectEasBase(webBaseUrl));
+    // 直连教务首页可能只加载应用外壳，复用 SSO 时也从统一认证入口开始。
+    this.startUrl = campus === EasCampus.SHENZHEN && isDirectEasBase(webBaseUrl) ?
+      this.cfg.dataBaseUrl + '/cas' : this.cfg.loginUrl;
   }
 
   /** 结果为新的网页登录会话；需要用户介入、出错或超时则为 undefined。 */
@@ -81,7 +89,7 @@ export class EasSilentLogin {
       }, SILENT_LOGIN_TIMEOUT_MS);
       let release: () => void = () => {};
       try {
-        release = mount(this.cfg.loginUrl, this.webController, this);
+        release = mount(this.startUrl, this.webController, this);
       } catch (e) {
         this.fail('web unavailable');
         return;
@@ -104,9 +112,9 @@ export class EasSilentLogin {
     }
     this.started = true;
     this.activate();
-    this.currentPageUrl = this.cfg.loginUrl;
+    this.currentPageUrl = this.startUrl;
     this.loginController.attachWeb(this.webController);
-    this.loginController.start(this.cfg.campus.toString(), this.cfg.studentType, this.cfg);
+    this.loginController.start(this.cfg.campus.toString(), this.cfg.studentType, this.cfg, !!this.cas);
     this.schedulePromptProbe();
   }
 
@@ -115,6 +123,7 @@ export class EasSilentLogin {
       return;
     }
     this.activate();
+    this.navigation++;
     this.currentPageUrl = url;
     this.pageReady = false;
     this.loginController.notifyPageBegin(url);
@@ -126,8 +135,7 @@ export class EasSilentLogin {
     }
     this.pageReady = true;
     if (isCredentialPromptPage(url) && !this.loginController.inOptionalSteps()) {
-      this.requiresInteraction = true;
-      this.fail('sign-in required at ' + hostOf(url));
+      this.prompt(url);
       return;
     }
     this.loginController.notifyPageEnd(url);
@@ -150,6 +158,7 @@ export class EasSilentLogin {
       return;
     }
     if (url !== this.currentPageUrl) {
+      this.navigation++;
       this.currentPageUrl = url;
       this.loginController.notifyPageBegin(url);
     }
@@ -165,7 +174,7 @@ export class EasSilentLogin {
     if (this.loginController.notifyLoadError(errorInfo, true)) {
       return;
     }
-    this.fail('page load failed: ' + errorInfo);
+    this.fail('page load failed');
   }
 
   redirectInsecureShenzhenPage(url: string): boolean {
@@ -204,7 +213,30 @@ export class EasSilentLogin {
       this.probeTimer = -1;
       this.probePrompt();
       this.schedulePromptProbe();
-    }, PROMPT_PROBE_INTERVAL_MS);
+    }, this.cas !== undefined ? CAS_PROBE_INTERVAL_MS : PROMPT_PROBE_INTERVAL_MS);
+  }
+
+  cancel(): void {
+    this.fail('cancelled');
+  }
+
+  private prompt(url: string): void {
+    if (!this.cas) {
+      this.requiresInteraction = true;
+      this.fail('sign-in required');
+      return;
+    }
+    if (this.probing || !this.pageReady || this.currentPageUrl !== url) return;
+    this.probing = true;
+    const navigation: number = this.navigation;
+    const live = (): boolean => !this.done && this.pageReady && this.navigation === navigation;
+    this.cas.advance(this.webController, url, live).then((proceed: boolean) => {
+      this.probing = false;
+      if (!proceed && live()) {
+        this.requiresInteraction = true;
+        this.fail('user interaction required');
+      }
+    });
   }
 
   private probePrompt(): void {
@@ -221,8 +253,7 @@ export class EasSilentLogin {
       return;
     }
     if (isCredentialPromptPage(url)) {
-      this.requiresInteraction = true;
-      this.fail('sign-in required at ' + hostOf(url));
+      this.prompt(url);
       return;
     }
     if (ignoresLoginFormDuringRenewal(url)) {
@@ -237,9 +268,9 @@ export class EasSilentLogin {
     this.probing = true;
     probe.then((raw: string) => {
       this.probing = false;
-      if (!this.done && raw !== undefined && raw !== null && raw.indexOf(PROMPT_FOUND) >= 0) {
+      if (!this.done && this.currentPageUrl === url && raw !== undefined && raw !== null && raw.indexOf(PROMPT_FOUND) >= 0) {
         this.requiresInteraction = true;
-        this.fail('credential input at ' + hostOf(url));
+        this.fail('credential input');
       }
     }).catch(() => {
       this.probing = false;
@@ -255,6 +286,7 @@ export class EasSilentLogin {
       return;
     }
     this.done = true;
+    if (!session && this.cas?.submitted()) this.requiresInteraction = true;
     hilog.info(DOMAIN, TAG, 'Silent login %{public}s: campus=%{public}s', reason, this.cfg.campus.toString());
     if (this.timeoutTimer >= 0) {
       clearTimeout(this.timeoutTimer);

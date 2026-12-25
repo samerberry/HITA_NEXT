@@ -215,6 +215,11 @@ test('Shenzhen probes the teaching host without credentials, falls back on timeo
   assert.equal(options.method, 'GET');
   assert.equal(options.autoRedirect, false);
   assert.equal(options.header.Cookie, undefined);
+  for (const host of ['ids-hit-edu-cn-s.hitsz.edu.cn:443', 'ids-hit-edu-cn-s.hitsz.edu.cn.example.org']) {
+    h.state.onHttp = () => ({ responseCode: 302, header: { Location: 'https://' + host + '/authserver/login' } });
+    assert.equal((await resolveEasLoginRoute('SHENZHEN', '1')).loginUrl,
+      host.endsWith(':443') ? direct : h.urls.SHENZHEN_JWTS);
+  }
   h.state.onHttp = () => ({ responseCode: 200, result: '<title>Sign in to Wi-Fi</title>' });
   assert.equal((await resolveEasLoginRoute('SHENZHEN', '1')).loginUrl, h.urls.SHENZHEN_JWTS);
   h.state.onHttp = () => new Promise(() => {});

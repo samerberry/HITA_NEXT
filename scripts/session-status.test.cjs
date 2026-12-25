@@ -421,8 +421,10 @@ test('a Shenzhen redirect to the aTrust login entry is expiry; other redirects a
 test('the Shenzhen direct backend can explicitly require authentication via a redirect', () => {
   const base = EasCampusUrls.SHENZHEN_DIRECT_BASE;
   for (const location of ['/authentication/require', base + '/authentication/require',
-    'http://jw.hitsz.edu.cn/authentication/require', 'https://ids.hit.edu.cn/authserver/login']) {
-    assert.equal(isExpiredEasResponse({ ...redirect(location), shenzhenBase: base }), true);
+    'http://jw.hitsz.edu.cn/authentication/require', 'https://ids.hit.edu.cn/authserver/login',
+    'https://ids.hit.edu.cn/authserver/reAuthCheck/reAuthLoginView.do',
+    'https://ids-hit-edu-cn-s.hitsz.edu.cn/authserver/reAuthCheck']) {
+    assert.equal(isExpiredEasResponse({ ...redirect(location), shenzhenBase: base }), true, location);
   }
   assert.equal(isExpiredEasResponse(redirect('/authentication/require')), false);
   assert.equal(isExpiredEasResponse({ ...redirect('https://other.example/authentication/require'), shenzhenBase: base }), false);

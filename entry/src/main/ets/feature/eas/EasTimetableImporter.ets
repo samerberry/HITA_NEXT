@@ -93,7 +93,7 @@ export class EasTimetableImporter {
    */
   static async importCurrent(context: common.Context, selectedTerm?: EasTermItem,
     startTimeMs?: number, scheduleOverride?: EasTimePeriodInDay[], studentType?: string,
-    confirm?: EasReimportConfirm, targetTimetableId?: string): Promise<EasImportResult> {
+    confirm?: EasReimportConfirm, targetTimetableId?: string, interactive: boolean = true): Promise<EasImportResult> {
     const result: EasImportResult = new EasImportResult();
     try {
       await EasSessionStore.getInstance().init(context);
@@ -107,7 +107,7 @@ export class EasTimetableImporter {
       if (studentType !== undefined && studentType.length > 0) {
         session.setStudentType(studentType);
       }
-      const provider: EasDataProvider = new EasDataProvider(new EasApiClient());
+      const provider: EasDataProvider = new EasDataProvider(new EasApiClient(interactive));
       hilog.info(DOMAIN, TAG, 'loading terms campus=%{public}s', session.campus.toString());
       const terms: EasTermItem[] = await provider.getAllTerms(session);
       if (terms.length === 0) {
@@ -381,7 +381,7 @@ export class EasTimetableImporter {
     await store.saveCheckedAt(timetable.id, now);
     const rdb: RdbHelper = RdbHelper.getInstance();
     await rdb.init(context);
-    const provider: EasDataProvider = new EasDataProvider(new EasApiClient());
+    const provider: EasDataProvider = new EasDataProvider(new EasApiClient(minIntervalMs === 0));
     const terms: EasTermItem[] = await provider.getAllTerms(session);
     const term: EasTermItem | undefined = terms.find((item: EasTermItem): boolean => item.getCode() === source[1]);
     if (term === undefined) {

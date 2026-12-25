@@ -36,6 +36,7 @@ function harness() {
   };
   const store = {
     async loadLastCampus() { state.lastReads++; return state.loadLast(); },
+    async setLastCampus(campus) { state.lastSet = campus; },
     async load(campus) { state.reads++; return state.load(campus); },
     async clear(campus) { return state.clear(campus); }
   };

@@ -1,7 +1,7 @@
 import { EasApiClient, EasApiResponse, EasHttpMethod } from '../EasApiClient';
 import { EasSession } from '../EasSession';
 import { expiredEvidence } from '../EasSessionStatus';
-import { EasUserAgent, shenzhenTeachingBase } from './EasWebLoginConfig';
+import { EasCampusUrls, EasUserAgent, shenzhenTeachingBase } from './EasWebLoginConfig';
 import { isBlank } from './EasWebLoginProbe';
 
 function jsonRecord(response: EasApiResponse): Record<string, Object> | undefined {
@@ -37,15 +37,23 @@ function successCode(record: Record<string, Object>): boolean {
   return (record['code'] === undefined || code === '0' || code === '200') && record['success'] !== false;
 }
 
+export function acceptsShenzhenCookies(base: string, cookies: Map<string, string>): boolean {
+  return base === EasCampusUrls.SHENZHEN_DIRECT_BASE ?
+    EasSession.hasShenzhenWebSessionCookies(cookies) :
+    base === EasCampusUrls.SHENZHEN_PROXY_BASE && !isBlank(cookies.get('SESSION'));
+}
+
 /** An account and a real current term must be readable over the same teaching route. */
 export async function verifyShenzhenWebSession(base: string, cookies: Map<string, string>,
-  timeoutMs: number = 6000): Promise<string> {
-  if (base.length === 0 || shenzhenTeachingBase(base) !== base || isBlank(cookies.get('SESSION'))) return '';
+  timeoutMs: number = 20000): Promise<string> {
+  if (base.length === 0 || shenzhenTeachingBase(base) !== base || !acceptsShenzhenCookies(base, cookies)) return '';
   const deadline: number = Date.now() + timeoutMs;
   const headers: Map<string, string> = new Map<string, string>();
   headers.set('Cookie', EasSession.buildCookieHeader(cookies));
   headers.set('User-Agent', EasUserAgent.SHENZHEN_DESKTOP);
   headers.set('Accept', 'application/json, text/plain, */*');
+  headers.set('Origin', base);
+  headers.set('Accept-Language', 'zh-CN,zh;q=0.9');
   headers.set('Referer', base + '/authentication/main');
   headers.set('X-Requested-With', 'XMLHttpRequest');
   headers.set('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
@@ -55,7 +63,7 @@ export async function verifyShenzhenWebSession(base: string, cookies: Map<string
   let remaining: number = deadline - Date.now();
   if (record !== undefined && !successCode(record) && remaining > 0 &&
     /role|角色/i.test(field(record, ['msg', 'message']))) {
-    headers.set('RoleCode', '00');
+    headers.set('RoleCode', '01');
     user = await EasApiClient.doHttp(base + '/user/me', EasHttpMethod.POST, headers, '', remaining, false, false);
     record = jsonRecord(user);
   }
@@ -67,7 +75,7 @@ export async function verifyShenzhenWebSession(base: string, cookies: Map<string
   const rawRoles: Object | undefined = payload['rolecode'];
   const roles: string[] = Array.isArray(rawRoles) ? (rawRoles as string[]).map((role: string) => String(role).trim()) :
     field(payload, ['rolecode']).split(/[,，]/).map((role: string) => role.trim());
-  headers.set('RoleCode', roles.includes('00') ? '00' : (roles[0] || '00'));
+  headers.set('RoleCode', roles.includes('01') ? '01' : (roles[0] || '01'));
   const term: EasApiResponse = await EasApiClient.doHttp(base + '/component/querydangqianxnxq', EasHttpMethod.POST,
     headers, '', remaining, false, false);
   const termRecord: Record<string, Object> | undefined = jsonRecord(term);

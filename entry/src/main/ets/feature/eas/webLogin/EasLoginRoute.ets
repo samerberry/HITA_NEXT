@@ -24,7 +24,9 @@ export async function resolveEasLoginRoute(campus: EasCampus, studentType: strin
     ]);
     if (response.statusCode >= 300 && response.statusCode < 400) {
       const location: string = response.location.trim();
-      const schoolRedirect: boolean = /^(?:https?:)?\/\/ids\.hit(?:wh)?\.edu\.cn(?::\d+)?\/authserver\//i.test(location);
+      const schoolRedirect: boolean = campus === EasCampus.SHENZHEN ?
+        /^https:\/\/(?:ids\.hit\.edu\.cn|ids-hit-edu-cn-s\.hitsz\.edu\.cn)(?::443)?\/authserver\//i.test(location) :
+        /^(?:https?:)?\/\/ids\.hit(?:wh)?\.edu\.cn(?::\d+)?\/authserver\//i.test(location);
       const localRedirect: boolean = /^\/(?![\/\\])/.test(location) ||
         location.startsWith(direct.dataBaseUrl + '/') ||
         (campus === EasCampus.SHENZHEN && location.startsWith(direct.dataBaseUrl.replace(/^https:/, 'http:') + '/'));

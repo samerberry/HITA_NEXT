@@ -55,6 +55,8 @@ import { LearningTask, LearningTaskKind, LearningTaskRules } from '../common/mod
 import { DOW_FULL, EasTimeTools } from '../common/util/EasTimeTools';
 import { ScheduleChangeSignal } from '../common/util/ScheduleChangeSignal';
 import { EasCampus, EasSession, EasStudentType } from '../feature/eas/EasSession';
+import { EasCredentialEditor } from '../feature/eas/auth/EasCredentialEditor';
+import { EasCredentials, EasCredentialStore } from '../feature/eas/auth/EasCredentialStore';
 import { EasSessionStore, EAS_SESSION_REVISION_KEY } from '../feature/eas/EasSessionStore';
 import { EasLocalDataConfirmation } from '../feature/eas/demo/EasLocalDataConfirmation';
 import { DemoTimetableData } from '../feature/eas/demo/DemoTimetableData';
@@ -63,6 +65,7 @@ import { EasWebLoginState } from '../feature/eas/webLogin/EasWebLoginState';
 import { SheetContent } from '../common/components/SheetContent';
 import { EasApiClient } from '../feature/eas/EasApiClient';
 import { EasDataProvider } from '../feature/eas/EasDataProvider';
+import { EasSessionWatch } from '../feature/eas/EasSessionWatch';
 import { EasSessionStatus } from '../feature/eas/EasSessionStatus';
 import { EasImportResult, EasTimetableImporter, EasTimetableUpdate } from '../feature/eas/EasTimetableImporter';
 import { TimetableUpdateDialog } from '../feature/timetable/views/TimetableUpdateDialog';
@@ -293,6 +296,7 @@ struct Home {
   @StorageProp(EAS_SESSION_REVISION_KEY) @Watch('onSessionRevisionChanged') sessionRevision: number = 0;
   @State @Watch('updateTimetableSystemBars') activeSheetVisible: boolean = false;
   @State sessionSheetOpen: boolean = false;
+  @State editingCredentials: boolean = false;
   @State sessionSheetCampus: string = 'WEIHAI';
   @State sessionSheetStudentType: string = '1';
   private sessionStudentTypeManuallySelected: boolean = false;
@@ -381,7 +385,8 @@ struct Home {
   @State timetableBgUri: string = '';
   @State timetableVideoUri: string = '';
   @State timetableVideoFailed: boolean = false;
-  @StorageProp('hita_app_foreground') appForeground: boolean = false;
+  @StorageProp('hita_app_foreground') @Watch('onAppForegroundChanged') appForeground: boolean = false;
+  private sessionWatchReady: boolean = false;
   private timetableBackgroundBusy: boolean = false;
   @State timetableTextColor: string = TimetableTheme.AUTO_TEXT;
   @State @Watch('updateTimetableSystemBars') private timetableBackdrop: TimetableBackdropColors = new TimetableBackdropColors(false);
@@ -440,7 +445,10 @@ struct Home {
     this.updateHomeKeyboardAvoidMode();
     const ctx: common.Context = this.getUIContext().getHostContext() as common.Context;
     await EasSessionStore.getInstance().init(ctx);
+    EasSessionStore.getInstance().bindCredentialRemoval((campus: EasCampus) => EasCredentialStore.clear(campus));
     attachEasSilentRenewal(this.getUIContext());
+    this.sessionWatchReady = true;
+    EasSessionWatch.enterForeground();
     await TimetableSelectionStore.getInstance().init(ctx);
     await ClassReminderStore.getInstance().init(ctx);
     this.classReminderEnabled = await ClassReminderStore.getInstance().loadEnabled();
@@ -554,7 +562,7 @@ struct Home {
     if (!this.pageVisible) return;
     // The school Web uses ArkUI avoidance while the Home dock keeps its own layout.
     this.getUIContext().setKeyboardAvoidMode(
-      this.sessionSheetOpen && this.sessionWebVisible ? KeyboardAvoidMode.OFFSET : KeyboardAvoidMode.NONE);
+      this.sessionSheetOpen && (this.sessionWebVisible || this.editingCredentials) ? KeyboardAvoidMode.OFFSET : KeyboardAvoidMode.NONE);
   }
 
   private async onSessionRevisionChanged(): Promise<void> {
@@ -569,6 +577,15 @@ struct Home {
       if (revision !== this.sessionRevision || !this.sessionSheetOpen || campus !== this.sessionSheetCampus) return;
       this.sessionSheetInfo = selected;
       this.sessionSheetStatus = selected?.loginExpired ? EasSessionStatus.EXPIRED : EasSessionStatus.SAVED;
+    }
+  }
+
+  private onAppForegroundChanged(): void {
+    if (!this.sessionWatchReady) return;
+    if (this.appForeground) {
+      EasSessionWatch.enterForeground();
+    } else {
+      EasSessionWatch.leaveForeground();
     }
   }
 
@@ -1834,7 +1851,8 @@ struct Home {
     this.importMessage = '正在从教务系统读取课表…';
     this.importError = '';
     try {
-      const result: EasImportResult = await EasTimetableImporter.importCurrent(ctx);
+      const result: EasImportResult = await EasTimetableImporter.importCurrent(ctx, undefined, undefined, undefined, undefined,
+        undefined, undefined, showToast);
       if (result.success) {
         if (result.timetable !== undefined) {
           await TimetableSelectionStore.getInstance().save(result.timetable.id);
@@ -2351,9 +2369,11 @@ struct Home {
     }
     const generation: number = ++this.sheetRequestGeneration;
     this.sessionSheetCampus = code;
+    void EasSessionStore.getInstance().setLastCampus(Home.campusFromCode(code));
     this.sessionSheetStudentType = '1';
     this.sessionStudentTypeManuallySelected = false;
     this.sessionSheetInfo = undefined;
+    this.editingCredentials = false;
     this.localDataLoginTaps = 0;
     this.sessionDemoVisible = false;
     this.sessionWebVisible = false;
@@ -2418,7 +2438,12 @@ struct Home {
     const generation: number = this.sheetRequestGeneration;
     const campus: EasCampus = Home.campusFromCode(this.sessionSheetCampus);
     const isDemo: boolean = this.sessionSheetInfo?.demoMode === true;
-    await EasSessionStore.getInstance().clear(campus);
+    try {
+      await EasSessionStore.getInstance().clear(campus);
+    } catch (_) {
+      this.getUIContext().getPromptAction().showToast({ message: '未能清除本机凭据，请解锁后重试' });
+      return;
+    }
     if (campus === EasCampus.SHENZHEN) await CampusCardClient.clearShenzhenLogin();
     if (!isDemo) {
       try {
@@ -2828,7 +2853,7 @@ struct Home {
       scrollSizeMode: this.timetableEntry !== undefined || this.backupSheetOpen || this.widgetBackgroundSheetOpen || this.importTimetableSheetOpen || this.academicPanelOpen || this.sessionWebVisible ?
         ScrollSizeMode.CONTINUOUS : undefined,
       keyboardAvoidMode: this.timetableEntry !== undefined ? SheetKeyboardAvoidMode.TRANSLATE_AND_SCROLL :
-        this.sessionSheetOpen ? (this.sessionWebVisible ?
+        this.sessionSheetOpen ? (this.sessionWebVisible || this.editingCredentials ?
         SheetKeyboardAvoidMode.TRANSLATE_AND_SCROLL : SheetKeyboardAvoidMode.NONE) : undefined,
       dragBar: true,
       // Every sheet owns its header control; the system close bubble overlaps
@@ -2859,6 +2884,7 @@ struct Home {
         // Keep content and height stable until the dismissal animation finishes.
         this.activeSheetVisible = false;
         this.sessionSheetOpen = false;
+        this.editingCredentials = false;
         this.timetableEntry = undefined;
         this.updateHomeKeyboardAvoidMode();
         this.sessionSheetLoading = false;
@@ -4712,6 +4738,31 @@ struct Home {
   }
 
   @Builder
+  credentialSettings() {
+    EasCredentialEditor({
+      studentId: this.sessionSheetInfo?.stuId ?? '',
+      sessionGeneration: this.sessionSheetInfo?.sessionGeneration ?? 0,
+      credentialRevision: this.sessionSheetInfo?.credentialRevision ?? 0,
+      onEditing: (editing: boolean) => {
+        this.editingCredentials = editing;
+        this.updateHomeKeyboardAvoidMode();
+      },
+      onChange: async (studentId: string, generation: number, revision: number,
+        credentials?: EasCredentials): Promise<void> => {
+        // ArkUI 会复用组件的回调。读取当前弹层状态，并与点击时的账号和版本比对。
+        const current = this.sessionSheetInfo;
+        if (!this.sessionSheetOpen || current?.campus !== EasCampus.SHENZHEN ||
+          current.stuId !== studentId || current.sessionGeneration !== generation ||
+          current.credentialRevision !== revision) throw new Error('当前账号已变化');
+        await EasSessionStore.getInstance().configureCredentials(current,
+          credentials ? () => EasCredentialStore.save(current.campus, credentials) : undefined);
+      }
+    })
+      .width('100%')
+      .margin({ top: HitaDesign.gap });
+  }
+
+  @Builder
   sessionAccountPanel() {
     Column() {
       ImmersiveHeader({ barHeight: HitaDesign.headerHeight }) {
@@ -4866,6 +4917,10 @@ struct Home {
           }
           .width('100%')
           .margin({ top: HitaDesign.gap });
+          if (this.sessionSheetInfo.campus === EasCampus.SHENZHEN && !this.sessionSheetInfo.demoMode &&
+            this.sessionSheetInfo.stuId.trim().length > 0) {
+            this.credentialSettings();
+          }
         } else {
           Column() {
             Row() {
@@ -4902,7 +4957,8 @@ struct Home {
               SymbolGlyph($r('sys.symbol.lock_shield'))
                 .fontSize(HitaDesign.iconSm)
                 .fontColor([COLOR_TEXT_HINT]);
-              Text('HITA 不保存您的教务密码')
+              Text(this.sessionSheetCampus === 'SHENZHEN' ?
+                '网页登录不保存密码，登录后可自选本机自动重登录' : 'HITA 不保存您的教务密码')
                 .fontSize(HitaDesign.caption)
                 .fontColor(COLOR_TEXT_HINT)
                 .margin({ left: HitaDesign.spaceXs });
