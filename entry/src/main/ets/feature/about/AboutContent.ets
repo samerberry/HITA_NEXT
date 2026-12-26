@@ -47,6 +47,8 @@ export class AboutContent {
   static readonly APP_NAME: string = 'HITA NEXT';
   static readonly TAGLINE: string = '哈工大一校三区的鸿蒙课表与教务助手';
   static readonly DISCLAIMER: string = '本应用不是哈尔滨工业大学官方应用。';
+  static readonly ALL_CONTRIBUTORS: string = '所有贡献者';
+  static readonly CONTRIBUTOR_THANKS: string = '感谢为HITA NEXT开发做出贡献';
 
   static readonly PRIVACY_POLICY_URL: string =
     'https://agreement-drcn.hispace.dbankcloud.cn/index.html?lang=zh&agreementId=2056866492535841728';
@@ -68,6 +70,11 @@ export class AboutContent {
       new AboutCredit('HITA Android', '功能逻辑与数据结构参考', 'https://github.com/HIT-A/HITA_Android'),
       new AboutCredit('HITA Aura', 'iOS 端界面布局与交互参考', 'https://github.com/HIT-A/HITA-Aura')
     ];
+  }
+
+  static githubContributors(): AboutCredit[] {
+    return ['2389654770', 'GK012', 'aquariuz07', 'nuki019'].map((login: string): AboutCredit =>
+      new AboutCredit(login, 'GitHub', 'https://github.com/' + login));
   }
 
   static readonly POLICY_TITLE: string = '关于HITA NEXT与隐私的声明';

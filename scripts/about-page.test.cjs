@@ -70,12 +70,32 @@ test('about lists the three contributors in order with real names, GitHub nickna
   assert.doesNotMatch(row, /person\.role|person\.initial/);
 });
 
-test('credits keep the three source projects only', () => {
+test('project credits keep the three source projects separate from GitHub contributor accounts', () => {
   const content = loadContent();
   assert.deepEqual(content.projectCredits().map(credit => credit.url), [
     'https://github.com/StupidTrees/HITA_X', 'https://github.com/HIT-A/HITA_Android',
     'https://github.com/HIT-A/HITA-Aura']);
   assert.doesNotMatch(read('ets/pages/AppAboutPage.ets'), /HITA_TEAM|HITA Android 开发者/);
+});
+
+test('所有贡献者 lists GitHub logins in order and links each to its profile', () => {
+  const content = loadContent();
+  assert.equal(content.ALL_CONTRIBUTORS, '所有贡献者');
+  assert.equal(content.CONTRIBUTOR_THANKS, '感谢为HITA NEXT开发做出贡献');
+  const logins = ['2389654770', 'GK012', 'aquariuz07', 'nuki019'];
+  assert.deepEqual(content.githubContributors().map(person => [person.title, person.url]),
+    logins.map(login => [login, 'https://github.com/' + login]));
+
+  const about = read('ets/pages/AppAboutPage.ets');
+  const credits = about.slice(about.indexOf("this.sectionTitle('鸣谢')"), about.indexOf('Text(AboutContent.DISCLAIMER)'));
+  assert.ok(credits.includes('this.creditRow(AboutContent.ALL_CONTRIBUTORS, AboutContent.CONTRIBUTOR_THANKS,'));
+  assert.match(credits, /AboutContent\.projectCredits\(\)[\s\S]*?this\.creditRow\(AboutContent\.ALL_CONTRIBUTORS,[\s\S]*?this\.contributorsVisible\s*=\s*true/);
+  assert.match(about, /\.bindSheet\(\s*\$\$this\.contributorsVisible,\s*this\.contributorsSheet\(\)/);
+  const sheet = about.slice(about.indexOf('  contributorsSheet()'), about.indexOf('  hero()'));
+  assert.match(sheet, /AboutContent\.githubContributors\(\)[\s\S]*?title: profile\.title/);
+  assert.match(sheet, /onTap:[\s\S]*?this\.pendingProfile = profile;\s*this\.contributorsVisible = false/);
+  const dismissal = about.slice(about.indexOf('onDisappear:'), about.indexOf('  contributorsSheet()'));
+  assert.match(dismissal, /const profile = this\.pendingProfile;\s*this\.pendingProfile = undefined;\s*if \(profile\) this\.openLink\(profile\.title, profile\.url\)/);
 });
 
 test('privacy policy text mirrors the hosted agreement and links to it', () => {

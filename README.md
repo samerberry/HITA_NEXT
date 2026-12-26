@@ -66,7 +66,7 @@ HITA NEXT 是基于开源项目 [HITA Android](https://github.com/HIT-A/HITA_And
 - 一键将当前课表导出至手机系统日历，重复导出更新已有日程。
 - 添加「学习日程」桌面服务卡片，切换查看课程倒计时、近期考试和未完成待办（见 [桌面服务卡片说明](docs/desktop-service-widget.md)）。
 - 查看版本更新、服务与故障公告。
-- “关于”页列出制作者与鸣谢，并提供隐私政策；文案集中在 `feature/about/AboutContent.ets`。隐私政策正文与[华为协议托管服务上的版本](https://agreement-drcn.hispace.dbankcloud.cn/index.html?lang=zh&agreementId=2056866492535841728)一致，修改托管版本后需同步更新该文件。
+- “关于”页列出制作者与鸣谢，并提供隐私政策。点击「鸣谢 → 所有贡献者」可查看各位贡献者的 GitHub 主页。名单和文案集中在 `feature/about/AboutContent.ets`。隐私政策正文与[华为协议托管服务上的版本](https://agreement-drcn.hispace.dbankcloud.cn/index.html?lang=zh&agreementId=2056866492535841728)一致，修改托管版本后需同步更新该文件。
 
 ## 技术基线
 

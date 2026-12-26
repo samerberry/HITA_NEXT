@@ -5,10 +5,13 @@ import { HitaDesign } from '../common/theme/HitaDesign';
  */
 import { bundleManager } from '@kit.AbilityKit';
 import { HeaderBackButton } from '../common/components/HeaderBackButton';
+import { HitaListRow } from '../common/components/HitaListRow';
+import { SheetContent } from '../common/components/SheetContent';
+import { CompatibleSheetMaterial } from '../common/theme/CompatibleSheetMaterial';
 import { ImmersiveHeader } from '../common/components/ImmersiveHeader';
 import { HeaderFadeMask } from '../common/components/HeaderFadeMask';
 import { HeaderFade } from '../common/theme/HeaderFade';
-import { STATUS_BAR_INSET_FALLBACK } from '../common/theme/StatusBarInset';
+import { NAV_BAR_INSET_FALLBACK, STATUS_BAR_INSET_FALLBACK } from '../common/theme/StatusBarInset';
 import { AboutContent, AboutContributor, AboutCredit } from '../feature/about/AboutContent';
 
 const HEADER_HEIGHT: number = 60;
@@ -23,7 +26,10 @@ const PRIMARY: ResourceColor = $r('app.color.hita_primary');
 @Component
 struct AppAboutPage {
   @State fadeOpacity: number = 0;
+  @State private contributorsVisible: boolean = false;
+  @StorageProp('hita_nav_bar_vp') navBarInset: number = NAV_BAR_INSET_FALLBACK;
   @StorageProp('hita_status_bar_vp') statusBarInset: number = STATUS_BAR_INSET_FALLBACK;
+  private pendingProfile: AboutCredit | undefined = undefined;
   private scroller: Scroller = new Scroller();
   private version: string = AppAboutPage.versionName();
 
@@ -69,8 +75,11 @@ struct AppAboutPage {
           this.sectionTitle('鸣谢');
           Column() {
             ForEach(AboutContent.projectCredits(), (credit: AboutCredit) => {
-              this.creditRow(credit);
+              this.creditRow(credit.title, credit.detail, () => this.openLink(credit.title, credit.url));
             }, (credit: AboutCredit) => credit.title);
+            this.creditRow(AboutContent.ALL_CONTRIBUTORS, AboutContent.CONTRIBUTOR_THANKS, () => {
+              this.contributorsVisible = true;
+            });
           }
           .width('100%')
           .padding({ top: 4, bottom: 4 })
@@ -119,6 +128,50 @@ struct AppAboutPage {
     .height('100%')
     .padding({ top: this.statusBarInset })
     .backgroundColor(PAGE_BG)
+    .bindSheet($$this.contributorsVisible, this.contributorsSheet(), CompatibleSheetMaterial.options({
+      height: SheetSize.FIT_CONTENT,
+      preferType: SheetType.BOTTOM,
+      dragBar: true,
+      showClose: false,
+      backgroundColor: PAGE_BG,
+      maskColor: $r('app.color.hita_sheet_mask'),
+      onDisappear: () => {
+        const profile = this.pendingProfile;
+        this.pendingProfile = undefined;
+        if (profile) this.openLink(profile.title, profile.url);
+      }
+    }))
+  }
+
+  @Builder
+  contributorsSheet() {
+    SheetContent() {
+      Column({ space: HitaDesign.spaceMd }) {
+        Text(AboutContent.ALL_CONTRIBUTORS)
+          .fontSize(HitaDesign.title).fontWeight(FontWeight.Medium).fontColor(TEXT_PRIMARY)
+          .width('100%')
+        Column() {
+          ForEach(AboutContent.githubContributors(), (profile: AboutCredit, index: number) => {
+            HitaListRow({
+              symbol: $r('sys.symbol.person_crop_circle_fill'),
+              title: profile.title,
+              value: profile.detail,
+              divider: index > 0,
+              onTap: () => {
+                if (!this.contributorsVisible || this.pendingProfile) return;
+                this.pendingProfile = profile;
+                this.contributorsVisible = false;
+              }
+            })
+          }, (profile: AboutCredit) => profile.url)
+        }
+        .width('100%')
+        .backgroundColor(CompatibleSheetMaterial.cardColor(CARD_BG))
+        .borderRadius(HitaDesign.cardRadius)
+      }
+      .width('100%')
+      .padding({ left: HitaDesign.inset, right: HitaDesign.inset, bottom: this.navBarInset + HitaDesign.spaceMd })
+    }
   }
 
   @Builder
@@ -209,13 +262,13 @@ struct AppAboutPage {
   }
 
   @Builder
-  creditRow(credit: AboutCredit) {
+  creditRow(title: string, detail: string, onTap: () => void) {
     Row() {
       Column() {
-        Text(credit.title)
+        Text(title)
           .fontSize(HitaDesign.caption)
           .fontColor(TEXT_PRIMARY);
-        Text(credit.detail)
+        Text(detail)
           .fontSize(HitaDesign.caption)
           .fontColor(TEXT_SECONDARY)
           .margin({ top: 4 });
@@ -231,6 +284,6 @@ struct AppAboutPage {
     .width('100%')
     .padding({ left: 16, right: 16, top: 12, bottom: 12 })
     .alignItems(VerticalAlign.Center)
-    .onClick(() => this.openLink(credit.title, credit.url));
+    .onClick(onTap);
   }
 }
