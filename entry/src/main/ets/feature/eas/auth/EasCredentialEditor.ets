@@ -54,6 +54,16 @@ export struct EasCredentialEditor {
     this.resetState();
   }
 
+  private showTotpHelp(): void {
+    this.getUIContext().showAlertDialog({
+      title: '如何获取 TOTP 密钥？',
+      message: '1. 登录学校统一身份认证平台，在账号安全设置中找到动态令牌绑定入口。\n\n' +
+        '2. 绑定时，若二维码旁有「无法扫码」或「手动输入」选项，点击查看 Base32 密钥。\n\n' +
+        '没有密钥可以留空。请勿填写六位动态验证码，也不要向他人分享密钥或二维码。',
+      confirm: { value: '知道了', action: () => {} }
+    });
+  }
+
   private resetState(): void {
     this.revision++;
     this.expanded = false;
@@ -132,8 +142,8 @@ export struct EasCredentialEditor {
         symbol: $r('sys.symbol.lock_shield'),
         title: '本机自动重登录',
         subtitle: this.credentialRevision > 0 ?
-          (this.trustDevice ? '已保存 · 自动信任本设备' : '已保存，展开可更新或删除') :
-          '未配置，展开可手动设置',
+          (this.trustDevice ? '已保存 · 自动信任本设备' : '已保存') :
+          '未配置',
         accessory: HitaRowAccessory.DISCLOSURE,
         expanded: this.expanded,
         disabled: this.busyAction !== ACTION_NONE,
@@ -147,37 +157,15 @@ export struct EasCredentialEditor {
           .margin({ left: HitaDesign.inset, right: HitaDesign.inset });
 
         Column({ space: HitaDesign.spaceXs }) {
-          Row({ space: HitaDesign.spaceXs }) {
-            Text('本人学号')
-              .fontSize(HitaDesign.caption)
-              .fontColor(HitaColors.onSurfaceVariant)
-              .flexShrink(0);
-            Text(this.studentId)
-              .fontSize(HitaDesign.body)
-              .fontColor(HitaColors.onSurface)
-              .layoutWeight(1)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis });
-            Text('不可修改')
-              .fontSize(HitaDesign.caption)
-              .fontColor(HitaColors.onSurfaceVariant)
-              .flexShrink(0);
-          }
-          .width('100%')
-          .constraintSize({ minHeight: HitaDesign.minTouchTarget })
-          .padding({ left: HitaDesign.spaceSm, right: HitaDesign.spaceSm })
-          .borderRadius(HitaDesign.fieldRadius)
-          .backgroundColor($r('app.color.hita_control'))
-          .alignItems(VerticalAlign.Center);
-
           Row({ space: HitaDesign.gap }) {
             Column({ space: HitaDesign.space2xs }) {
               Text('统一认证密码')
+                .constraintSize({ minHeight: HitaDesign.minTouchTarget })
                 .fontSize(HitaDesign.caption)
                 .fontColor(HitaColors.onSurfaceVariant)
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis });
-              TextInput({ text: this.password, placeholder: this.credentialRevision > 0 ? '输入新密码' : '输入密码' })
+              TextInput({ text: this.password, placeholder: this.credentialRevision > 0 ? '留空不修改' : '输入密码' })
                 .accessibilityText('统一认证密码')
                 .secureCredentialInput()
                 .enabled(this.busyAction === ACTION_NONE)
@@ -190,12 +178,24 @@ export struct EasCredentialEditor {
             .alignItems(HorizontalAlign.Start);
 
             Column({ space: HitaDesign.space2xs }) {
-              Text('TOTP 密钥（可选）')
-                .fontSize(HitaDesign.caption)
-                .fontColor(HitaColors.onSurfaceVariant)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis });
-              TextInput({ text: this.totpSecret, placeholder: 'Base32 密钥' })
+              Row({ space: HitaDesign.space2xs }) {
+                Text('TOTP 密钥（可选）')
+                  .fontSize(HitaDesign.caption)
+                  .fontColor(HitaColors.onSurfaceVariant)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .flexShrink(1);
+                SymbolGlyph($r('sys.symbol.info_circle'))
+                  .fontSize(HitaDesign.iconSm)
+                  .fontColor([HitaColors.primary])
+                  .flexShrink(0);
+              }
+              .width('100%')
+              .constraintSize({ minHeight: HitaDesign.minTouchTarget })
+              .accessibilityGroup(true)
+              .accessibilityText('TOTP 密钥，可选，点击查看获取方法')
+              .onClick(() => { this.showTotpHelp(); });
+              TextInput({ text: this.totpSecret, placeholder: this.credentialRevision > 0 ? '留空不修改' : 'Base32 密钥' })
                 .accessibilityText('TOTP Base32 密钥，可选')
                 .secureCredentialInput()
                 .enabled(this.busyAction === ACTION_NONE)
@@ -211,18 +211,12 @@ export struct EasCredentialEditor {
           .alignItems(VerticalAlign.Top);
 
           Row({ space: HitaDesign.spaceXs }) {
-            Column({ space: HitaDesign.space2xs }) {
-              Text('自动信任本设备')
-                .fontSize(HitaDesign.caption)
-                .fontColor(HitaColors.onSurface)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis });
-              Text('提交动态码后如校方询问，自动选择信任本设备')
-                .fontSize(HitaDesign.label)
-                .fontColor(HitaColors.onSurfaceVariant);
-            }
-            .layoutWeight(1)
-            .alignItems(HorizontalAlign.Start);
+            Text('自动信任本设备')
+              .fontSize(HitaDesign.caption)
+              .fontColor(HitaColors.onSurface)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1);
 
             Toggle({ type: ToggleType.Switch, isOn: this.trustDeviceDraft })
               .selectedColor(HitaColors.primary)
@@ -241,7 +235,7 @@ export struct EasCredentialEditor {
           .backgroundColor($r('app.color.hita_control'))
           .alignItems(VerticalAlign.Center);
 
-          Text('仅在前台打开应用或查询深圳教务且认证失效时使用。默认不自动信任本设备，仅在开启上方开关后才会确认校方的设备信任提示。密码与密钥保存在本机，不参与备份。更新时留空一项会保留已保存的原值；如需清除请使用删除。')
+          Text('密码和密钥仅保存在本机，不参与备份。')
             .fontSize(HitaDesign.caption)
             .fontColor(HitaColors.onSurfaceVariant)
             .width('100%');

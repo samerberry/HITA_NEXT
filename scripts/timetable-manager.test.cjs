@@ -115,7 +115,7 @@ function summaryHarness() {
   }`;
   const page = new Function('RdbHelper', 'EasSessionStore', 'TimetableSelectionStore', 'TimetableResolver',
     'EasEventType', 'DAY_MS', 'KeyboardAvoidMode', 'WidgetBackgroundStore', 'NextClassWidgetService', 'CalendarSyncStore',
-    'DemoTimetableData',
+    'DemoTimetableData', 'CourseBlocks',
     ts.transpileModule(code, {
       compilerOptions: { target: ts.ScriptTarget.ES2020 }
     }).outputText + '; return new Home();')(
@@ -126,7 +126,7 @@ function summaryHarness() {
       clearIf: async id => { if (state.selectedId === id) state.selectedId = ''; }
     }) }, module.exports.TimetableResolver, { EXAM: 'EXAM' }, 86400000, { NONE: 0 },
     { hasBackground: () => false }, { scheduleRefresh() {} }, { getInstance: () => ({ enabled: async () => false }) },
-    { CODE: DEMO_CODE });
+    { CODE: DEMO_CODE }, { display: events => events });
   page.importTimetable = async showToast => {
     page.importRequested = true;
     state.imports.push(showToast);

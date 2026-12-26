@@ -300,14 +300,62 @@ export class EasTermSubject {
   code: string = '';
   key: string = '';
   createdAt: number = Date.now();
-  color: number = EasTermSubject.randomMaterialColor();
+  // 色板在白字对比度达标的亮度范围内选色，避免绘制时被二次压暗。
+  private static readonly palette: number[] = [
+    0xFF2D63C8, 0xFF007667, 0xFFB8421D, 0xFF834DB7,
+    0xFFB53268, 0xFF576E16, 0xFF01728F, 0xFF945904,
+    0xFF494BAF, 0xFFA33739, 0xFF20763B, 0xFF974C8A,
+    0xFF355575, 0xFF745238, 0xFF6943CF, 0xFF853D59
+  ];
+  color: number = EasTermSubject.palette[0];
 
-  /** Material 色板随机取色（ColorTools.randomColorMaterial 语义：队列轮换近似）。 */
-  static randomMaterialColor(): number {
-    const palette: number[] = [0xFFE57373, 0xFFF06292, 0xFFBA68C8, 0xFF9575CD, 0xFF7986CB,
-      0xFF64B5F6, 0xFF4FC3F7, 0xFF4DD0E1, 0xFF4DB6AC, 0xFF81C784,
-      0xFFAED581, 0xFFFFB74D, 0xFFFF8A65, 0xFFA1887F, 0xFF90A4AE];
-    return palette[Math.floor(Math.random() * palette.length)];
+  /** 重新配色时轮换首色，保证连续点击也能得到另一组搭配。 */
+  static rearrange(previous: number[]): number[] {
+    const used: number[] = [];
+    if (previous.length === 0) return used;
+    const start = EasTermSubject.palette.indexOf(previous[0] >>> 0) + 1;
+    for (let i = 0; i < previous.length; i++) {
+      used.push(EasTermSubject.nextColor(used, start));
+    }
+    return used;
+  }
+
+  /** 优先选使用次数最少、离最近已有色最远的颜色。手选色和旧课表颜色也参与比较。 */
+  static nextColor(used: number[], start: number = 0): number {
+    const colors = EasTermSubject.palette;
+    let best = colors[0];
+    let fewest = used.length + 1;
+    let largest = -1;
+    for (let i = 0; i < colors.length; i++) {
+      const candidate = colors[(start + i) % colors.length];
+      let count = 0;
+      let nearest = Number.MAX_VALUE;
+      for (const color of used) {
+        if ((color & 0xFFFFFF) === (candidate & 0xFFFFFF)) {
+          count++;
+        } else {
+          nearest = Math.min(nearest, EasTermSubject.distance(candidate, color));
+        }
+      }
+      // 色板用完后，从上一门课的对比色开始下一轮。
+      const score = count > 0 ? EasTermSubject.distance(candidate, used[used.length - 1]) : nearest;
+      if (count < fewest || (count === fewest && score > largest)) {
+        best = candidate;
+        largest = score;
+        fewest = count;
+      }
+    }
+    return best;
+  }
+
+  // Redmean 加权色差的平方。按红色分量调整红蓝权重，绿色差异更容易被察觉。
+  private static distance(a: number, b: number): number {
+    const r1 = (a >> 16) & 255;
+    const r2 = (b >> 16) & 255;
+    const weight = (r1 + r2) / 512;
+    const g = ((a >> 8) & 255) - ((b >> 8) & 255);
+    const blue = (a & 255) - (b & 255);
+    return (2 + weight) * (r1 - r2) * (r1 - r2) + 4 * g * g + (3 - weight) * blue * blue;
   }
 }
 
@@ -342,6 +390,8 @@ export class EasEventItem {
   createdAt: number = Date.now();
   /** 课程颜色由科目填充；考试颜色按事件保存，0 表示使用默认颜色。 */
   color: number = 0;
+  /** 仅供连堂显示和编辑选择使用，不写入数据库。 */
+  displayParts?: EasEventItem[];
   /** 教务考试的校区、学期、课程和考试类型，用于同步改期。 */
   examSource: string = '';
 

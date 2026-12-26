@@ -174,6 +174,7 @@ test('Benbu can import experiment-only schedules; other campuses never query exp
   const provider = new EasDataProvider({ request: async () => ({ statusCode: 200, body: '<table class="addlist_01"></table>' }) });
   try {
     assert.equal((await provider.getTimetableOfTerm(session(), new EasTermItem())).length, 2);
+    assert.match(provider.importWarnings.join('；'), /仅获取到实验课/);
     assert.equal(count, 3);
     const s = session(); s.campus = EasCampus.WEIHAI;
     await assert.rejects(provider.getTimetableOfTerm(s, new EasTermItem())); assert.equal(count, 3);

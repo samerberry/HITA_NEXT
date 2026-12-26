@@ -5,6 +5,7 @@
  * 卡片比例各烘焙一张图片，卡片只需按 Cover 居中显示，不再做二次拉伸或裁切。
  * 状态写在 filesDir 下的 JSON 文件中，服务卡片扩展进程每次读取都是最新内容。
  */
+import { ImageOrientation } from '../../common/util/ImageOrientation';
 import { common } from '@kit.AbilityKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
@@ -230,7 +231,7 @@ export class WidgetBackgroundStore {
     try {
       imageSource = image.createImageSource(file.fd);
       const info = await imageSource.getImageInfo();
-      const orientation = await WidgetBackgroundStore.orientation(imageSource);
+      const orientation = await ImageOrientation.orientation(imageSource);
       const ratio = Math.min(1, MAX_SOURCE_EDGE / Math.max(info.size.width, info.size.height));
       const desired: image.Size = {
         width: Math.max(1, Math.round(info.size.width * ratio)),
@@ -241,7 +242,7 @@ export class WidgetBackgroundStore {
         desiredSize: desired,
         desiredPixelFormat: image.PixelMapFormat.RGBA_8888
       });
-      await WidgetBackgroundStore.applyOrientation(pixels, orientation);
+      await ImageOrientation.applyOrientation(pixels, orientation);
       const decoded = pixels.getImageInfoSync();
       const alpha = decoded.alphaType !== image.AlphaType.OPAQUE;
       const result = new WidgetBackgroundSource();
@@ -263,36 +264,6 @@ export class WidgetBackgroundStore {
         await imageSource.release();
       }
       fileIo.closeSync(file);
-    }
-  }
-
-  private static async orientation(source: image.ImageSource): Promise<number> {
-    try {
-      return WidgetBackgroundModel.orientationCode(await source.getImageProperty(image.PropertyKey.ORIENTATION));
-    } catch (_) {
-      // PNG、WebP 或没有 EXIF 的图片按原方向处理。
-      return 1;
-    }
-  }
-
-  /** 解码结果保持原始像素方向，这里按 EXIF 转正，保证预览、草稿和卡片一致。 */
-  private static async applyOrientation(pixels: image.PixelMap, code: number): Promise<void> {
-    if (code === 2) {
-      await pixels.flip(true, false);
-    } else if (code === 3) {
-      await pixels.rotate(180);
-    } else if (code === 4) {
-      await pixels.flip(false, true);
-    } else if (code === 5) {
-      await pixels.rotate(90);
-      await pixels.flip(true, false);
-    } else if (code === 6) {
-      await pixels.rotate(90);
-    } else if (code === 7) {
-      await pixels.rotate(270);
-      await pixels.flip(true, false);
-    } else if (code === 8) {
-      await pixels.rotate(270);
     }
   }
 

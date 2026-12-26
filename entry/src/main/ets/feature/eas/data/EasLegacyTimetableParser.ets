@@ -15,7 +15,48 @@ class LegacyCourseMetadata {
   selectionCategory: string = '';
 }
 
+export class LegacyStudentProfile {
+  name: string = '';
+  studentId: string = '';
+}
+
 export class EasLegacyTimetableParser {
+  /** 本部、威海本科个人信息页。只认个人信息表中明确标注的字段。 */
+  static studentProfile(html: string): LegacyStudentProfile | undefined {
+    if (/<input\b[^>]*\btype\s*=\s*["']?password\b/i.test(html)) return undefined;
+    const profile = new LegacyStudentProfile();
+    const tables = /<table\b(?=[^>]*\baddlist\b)([^>]*)>([\s\S]*?)<\/table>/gi;
+    let table = tables.exec(html);
+    while (table !== null) {
+      if (EasLegacyTimetableParser.attribute(table[1], 'class').split(/\s+/).includes('addlist')) {
+        for (const row of EasLegacyTimetableParser.tagContents(table[2], 'tr')) {
+          const pairs = /<th\b[^>]*>([\s\S]*?)<\/th>\s*<td\b[^>]*>([\s\S]*?)<\/td>/gi;
+          let pair = pairs.exec(row);
+          while (pair !== null) {
+            const label = EasLegacyTimetableParser.textFromHtml(pair[1]).replace(/[\s:：*＊]/g, '');
+            if (label === '姓名' || label === '学号') {
+              const input = /<input\b([^>]*)>/i.exec(pair[2]);
+              const field = input ? EasLegacyTimetableParser.attribute(input[1], 'value') : '';
+              const value = EasLegacyTimetableParser.decodeHtml(field).trim() ||
+                EasLegacyTimetableParser.textFromHtml(pair[2]);
+              if (label === '学号' && /^[A-Za-z0-9-]{4,32}$/.test(value)) {
+                if (profile.studentId && profile.studentId !== value) return undefined;
+                profile.studentId = value;
+              }
+              if (label === '姓名' && value && value.length <= 64 && !/^(?:null|undefined|[-*\d]+)$/i.test(value)) {
+                if (profile.name && profile.name !== value) return undefined;
+                profile.name = value;
+              }
+            }
+            pair = pairs.exec(row);
+          }
+        }
+      }
+      table = tables.exec(html);
+    }
+    return profile.studentId || profile.name ? profile : undefined;
+  }
+
   private static readonly WEEK_PATTERN: RegExp = /\[[^\]]+\](?:单|双)?周(?:\((?:单|双)\))?/;
 
   static parseTerms(html: string): EasTermItem[] {

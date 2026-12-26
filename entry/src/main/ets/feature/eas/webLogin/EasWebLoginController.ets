@@ -914,16 +914,44 @@ export class EasWebLoginController {
 
   private async verifyShenzhenCookies(cookies: Map<string, string>, url: string,
     generation: number, navigation: number): Promise<void> {
-    const account: string = await verifyShenzhenWebSession(shenzhenTeachingBase(url), cookies);
+    const profile = await verifyShenzhenWebSession(shenzhenTeachingBase(url), cookies);
     if (this.finished || generation !== this.loginGeneration || navigation !== this.navigationGeneration) return;
-    if (account.length > 0) {
-      this.session.stuId = account;
+    if (profile) {
+      this.session.stuId = profile.account;
+      this.session.name = profile.name;
       this.finish(cookies, url, '');
       return;
     }
     this.completing = false;
     this.setPhase(EasLoginPhase.ERROR, '深圳教务会话验证未完成');
     this.setError('深圳教务会话尚未就绪。请完成网页中的认证步骤，然后刷新重试');
+  }
+
+  /** 本科课表校验通过后，使用同一路由补全账号。资料页不可用不能阻断教务登录。 */
+  private async readUndergraduateProfile(base: string, headers: Map<string, string>): Promise<void> {
+    const session = this.session;
+    const generation = this.loginGeneration;
+    const navigation = this.navigationGeneration;
+    let timer: number = -1;
+    try {
+      const timeout = new Promise<EasApiResponse>((resolve) => {
+        timer = setTimeout(() => resolve(new EasApiResponse()), 2500);
+      });
+      const response = await Promise.race([
+        EasApiClient.doHttp(base + '/xswhxx/queryXswhxx', EasHttpMethod.GET, headers, '', 2500, false, false),
+        timeout
+      ]);
+      if (this.finished || generation !== this.loginGeneration || navigation !== this.navigationGeneration ||
+        response.statusCode !== 200) return;
+      const profile = EasLegacyTimetableParser.studentProfile(response.body);
+      if (!profile || (session.stuId && session.stuId !== profile.studentId)) return;
+      if (profile.studentId) session.stuId = profile.studentId;
+      if (profile.name) session.name = profile.name;
+    } catch (_) {
+      // 姓名仅供展示，不记录个人信息页内容。
+    } finally {
+      if (timer >= 0) clearTimeout(timer);
+    }
   }
 
   private async verifyBenbuCookies(cookies: Map<string, string>, url: string): Promise<void> {
@@ -967,6 +995,10 @@ export class EasWebLoginController {
     hilog.info(DOMAIN, TAG, 'Benbu EAS verification attempt=%{public}d status=%{public}d terms=%{public}d jsession=%{public}s hit=%{public}s',
       attempt, response.statusCode, terms, String(!isBlank(cookies.get('JSESSIONID'))),
       String(!isBlank(cookies.get('HIT'))));
+    if (terms > 0) {
+      await this.readUndergraduateProfile(EasCampusUrls.JWTS_BASE, headers);
+      if (this.finished || generation !== this.loginGeneration || navigation !== this.navigationGeneration) return;
+    }
     this.completing = false;
     if (terms > 0) {
       this.setError('');
@@ -1106,6 +1138,10 @@ export class EasWebLoginController {
     hilog.info(DOMAIN, TAG, 'Weihai EAS verification attempt=%{public}d status=%{public}d studentType=%{public}s verified=%{public}s',
       this.weihaiExchangeAttempts, response.statusCode, cfg.studentType, String(verified));
     if (verified) {
+      if (!graduate) {
+        await this.readUndergraduateProfile(cfg.dataBaseUrl, header);
+        if (this.finished || generation !== this.loginGeneration || navigation !== this.navigationGeneration) return;
+      }
       this.finish(cookies, url, '');
       return;
     }

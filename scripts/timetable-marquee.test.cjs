@@ -735,3 +735,45 @@ test('the phone scrolls at the original course scale and unfolding fits the same
   assert.equal(axis.canvasHeight(viewport, false), viewport, 'the inner screen can show all hours again');
   assert.equal(axis.canvasHeight(1200, true), 1200, 'the readable minimum never shrinks a larger canvas');
 });
+
+test('consecutive periods form one full-length card with all original IDs even out of order', () => {
+  const { CourseBlocks } = load('feature/timetable/data/CourseBlocks.ets');
+  const { timetable, events } = fixture();
+  const lesson = n => Object.assign(new EasEventItem(), events[0], {
+    id:'p'+n, timetableId:'term', subjectId:'math', fromNumber:n, lastNumber:n,
+    from:events[0].from+(n-1)*55*60000, to:events[0].from+((n-1)*55+45)*60000
+  });
+  const first = lesson(1), second = lesson(2), third = lesson(3);
+  const raw = [third,first,second];
+  const [block] = CourseBlocks.display(raw);
+  assert.equal(block.from, first.from);
+  assert.equal(block.to, third.to);
+  assert.equal(block.lastNumber, 3);
+  assert.deepEqual(block.displayParts, [first,second,third]);
+  assert.equal(first.lastNumber, 1);
+  assert.equal(first.displayParts, undefined);
+  for (const rows of [raw, [block]]) {
+    const layer = new TimetableCardLayer();
+    drawTimetableWeek(canvas(),380,830,timetable,rows,1,false,50,0,false,false,'',false,layer);
+    assert.equal(layer.surfaces.length, 1);
+    assert.deepEqual(layer.surfaces[0].eventIds, ['p1','p2','p3']);
+  }
+  for (const diff of [{type:'EXAM'}, {teacher:'B'}, {place:'B'}, {subjectId:'other'}, {timetableId:'next'},
+    {fromNumber:3}, {from:first.to+21*60000}, {from:second.from+86400000,to:second.to+86400000}]) {
+    assert.equal(CourseBlocks.display([first,Object.assign(lesson(2),diff)]).length, 2);
+  }
+  assert.equal(CourseBlocks.display([first,Object.assign(lesson(2),{from:first.to})]).length, 1);
+  const layer = new TimetableCardLayer();
+  const other = Object.assign(lesson(1), {id:'other',subjectId:'different'});
+  drawTimetableWeek(canvas(),380,830,timetable,[first,other],1,false,50,0,false,false,'',false,layer);
+  assert.equal(layer.surfaces.length, 2);
+  for (const schedule of [EasTimetable.getDefaultTimeStructure(), EasTimetable.getBenbuTimeStructure(),
+    EasTimetable.getWeihaiTimeStructure()]) {
+    timetable.scheduleStructure = schedule;
+    const rows = [1,2,3,4,5].map(n => {
+      const [from,to] = timetable.getTimestamps(1,1,n,n);
+      return Object.assign(lesson(n), {from,to});
+    });
+    assert.deepEqual(CourseBlocks.display(rows).map(row=>row.lastNumber), [4,5]);
+  }
+});

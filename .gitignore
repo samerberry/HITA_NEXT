@@ -39,3 +39,6 @@
 /scratch/
 /.analysis/
 /HITA_Android_src/
+
+# Local conversation handoff
+/docs/HITA-NEXT-handoff.local.md

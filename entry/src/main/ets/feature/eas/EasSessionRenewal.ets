@@ -133,7 +133,7 @@ export class EasSessionRenewal {
           if (renewed.stuId.length === 0 && login.stuId.length > 0) {
             renewed.stuId = login.stuId;
           }
-          if (renewed.name.length === 0 && login.name.length > 0) {
+          if (login.name.length > 0 && (renewed.name.length === 0 || (sz && renewed.name === renewed.stuId))) {
             renewed.name = login.name;
           }
           if (await store.save(renewed, expected)) {

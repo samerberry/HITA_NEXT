@@ -319,7 +319,7 @@ test('Shenzhen silently renews through the saved route, with origin-scoped brows
   };
   h.EasApiClient.doHttp = async (target, method, headers) => {
     if (headers.get('Cookie') !== 'SESSION=fresh') return redirect('/authentication/require');
-    if (target.endsWith('/user/me')) return response('{"yhdm":"student-fixture","rolecode":["01"]}');
+    if (target.endsWith('/user/me')) return response('{"yhdm":"student-fixture","xm":"示例同学","rolecode":["01"]}');
     if (target.endsWith('/component/querydangqianxnxq')) {
       assert.equal(headers.get('RoleCode'), '01');
       return response('{"data":{"XN":"2026-2027","XQ":"1"}}');
@@ -331,6 +331,7 @@ test('Shenzhen silently renews through the saved route, with origin-scoped brows
     [base + '/casLogin?ticket=fixture', 'SESSION=old'], [base + '/authentication/main', 'SESSION=fresh']]);
   const latest = await h.store.load(saved.campus);
   assert.equal(latest.webCookies.get('SESSION'), 'fresh');
+  assert.equal(latest.name, '示例同学');
   assert.equal(latest.loginExpired, false);
 });
 

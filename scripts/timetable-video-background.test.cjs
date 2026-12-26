@@ -67,7 +67,7 @@ for (const failure of ['copy', 'decode', 'cover', 'publish']) {
 test('video bytes stay unchanged, cover and selection survive reload, removal clears both', async t => {
   const {store, state, ctx, legacy, input} = setup(t);
   state.selected = [input];
-  const selected = await store.pickAndSave(ctx, true);
+  const selected = await store.pickAndSave(ctx, true, () => assert.fail('video must skip crop'));
   assert.equal(state.options.MIMEType, 'video');
   assert.equal(fs.readFileSync(selected.videoPath, 'utf8'), 'original video bytes');
   assert.equal(fs.readFileSync(selected.imagePath, 'utf8'), 'cover');
@@ -79,6 +79,30 @@ test('video bytes stay unchanged, cover and selection survive reload, removal cl
   assert.equal(fs.existsSync(selected.videoPath), false);
   assert.equal(fs.existsSync(selected.imagePath), false);
 });
+test('photo crop cancel and failure preserve wallpaper, confirmation publishes the selected region', async t => {
+  const {store, state, ctx, input, legacy} = setup(t);
+  state.selected = [input];
+  for (const action of ['cancel','fail','confirm']) {
+    const request = store.pickAndSave(ctx, false, async (uri, output) => {
+      assert.equal(uri, input);
+      assert.equal(store.loadPath(ctx), legacy);
+      fs.writeFileSync(output, 'cropped wallpaper');
+      if (action === 'fail') throw Error('write failed');
+      return action === 'confirm';
+    });
+    if (action === 'fail') await assert.rejects(request, /write failed/);
+    else if (action === 'confirm') {
+      const result = await request;
+      assert.equal(result.imagePath, store.loadPath(ctx));
+      assert.equal(fs.readFileSync(result.imagePath, 'utf8'), 'cropped wallpaper');
+      assert.equal(fs.existsSync(legacy), false);
+      return;
+    } else assert.equal(await request, undefined);
+    assert.equal(store.loadPath(ctx), legacy);
+    assert.deepEqual(fs.readdirSync(ctx.filesDir).sort(), ['input', 'timetable-background.jpg']);
+  }
+});
+
 test('ordinary image import remains supported', async t => {
   const {store, state, ctx, input} = setup(t);
   state.selected = [input];

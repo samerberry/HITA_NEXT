@@ -302,8 +302,10 @@ export class EasDataProvider {
 
     const courses: EasCourseItem[] = EasLegacyTimetableParser.parseScheduleHtml(resp.body);
     if (session.campus === EasCampus.BENBU) {
+      const ordinaryCount = courses.length;
       courses.push(...await BenbuExperimentService.getExperiments(session, this.importWarnings));
       courses.push(...await BenbuExperimentService.getElectronicExperiments(session, this.importWarnings));
+      if (!ordinaryCount && courses.length > 0) this.importWarnings.push('仅获取到实验课，请核对普通课程');
     }
     hilog.info(DOMAIN, TAG, 'timetable parsed term=%{public}s courses=%{public}d',
       term.getCode(), courses.length);
@@ -564,7 +566,8 @@ export class EasDataProvider {
   }
 
   /** 供成绩/课表结构页面复用的深圳节次接口。 */
-  async getShenzhenScheduleStructure(session: EasSession, term: EasTermItem): Promise<EasTimePeriodInDay[]> {
+  async getShenzhenScheduleStructure(session: EasSession, term: EasTermItem,
+    strict: boolean = false): Promise<EasTimePeriodInDay[]> {
     if (DemoAccount.isSession(session)) return DemoTimetableData.schedule();
     const cfg = easWebLoginConfigFor(session.campus, session.getStudentType());
     const body: string = 'xn=' + encodeURIComponent(term.yearCode) + '&xq=' +
@@ -572,7 +575,11 @@ export class EasDataProvider {
     const resp: EasApiResponse = await this.api.request(session, cfg,
       EasShenzhenEndpoints.scheduleStructurePath,
       EasDataProvider.shenzhenFormOptions(session, body, 20000));
-    const parsed = parseShenzhenWebScheduleStructure(resp.body);
+    if (strict) {
+      EasDataProvider.assertSignedIn(resp, '教务会话已失效，请重新登录');
+      if (!EasDataProvider.isHttpOk(resp)) return [];
+    }
+    const parsed = parseShenzhenWebScheduleStructure(resp.body, strict);
     return parsed === undefined ? [] : parsed;
   }
 

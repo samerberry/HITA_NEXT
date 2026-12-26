@@ -368,7 +368,8 @@ function pageWithService(service, mocks = {}) {
     '../feature/eas/classroom/EmptyClassroomService': { EmptyClassroomService: service }, ...mocks
   });
   const page = new EmptyClassroomPage();
-  Object.assign(page, { session: session(), terms: [term()], buildings: [building()], loading: false });
+  Object.assign(page, { session: session(), terms: [term()], buildings: [building()], loading: false,
+    getUIContext: () => ({ getHostContext: () => ({}) }) });
   return page;
 }
 
@@ -516,3 +517,208 @@ for (const campus of [C.SHENZHEN, C.BENBU, C.WEIHAI]) {
     assert.equal(page.querying, false);
   });
 }
+
+// The target comes from the local comparison, not the clock or a friend's week number.
+function linkedRoom(id, occupied = [], unknown = []) {
+  return Object.assign(new ClassroomRoom(), { id, name:id, occupied, unknown });
+}
+function linkedQuery(campus = C.SHENZHEN, overrides = {}) {
+  const account = session(campus);
+  const chosen = Object.assign(term(),{yearCode:'2024-2025'});
+  const other = Object.assign(term(),{isCurrent:true});
+  const start = new Date(2024, 8, 2).getTime(); // Local midnight, as returned by the EAS calendar parser.
+  const target = {
+    from: Date.parse('2024-09-18T08:00:00+08:00'), // Wednesday in week 3.
+    to: Date.parse('2024-09-18T09:45:00+08:00'), timetableId:'mine'
+  };
+  const timetable = {id:target.timetableId, code:campus + ':' + chosen.getCode(),
+    startTime:start, endTime:start + 110 * 86400000};
+  const tables = [timetable];
+  const calls = [], saved = [];
+  const db = { init: async () => {}, getTimetables: async () => tables,
+    getTimetableByEasCode: async code => tables.find(t => t.code === code) };
+  const provider = class {
+    async getAllTerms() { return [other,chosen]; }
+    async getStartDate(s,t) { return overrides.calendar ? overrides.calendar(s,t) :
+      (t === chosen ? start : new Date(2026,7,31).getTime()); }
+    async getShenzhenScheduleStructure() { return overrides.periods ?? [
+      Period.ofHour(8,0,8,45),Period.ofHour(8,55,9,45),Period.ofHour(10,0,10,50)]; }
+  };
+  const service = class {
+    static assertSession() {}
+    async getBuildings() { return [building('01','A'), building('01','B')]; }
+    async query(s, t, b, w) {
+      calls.push([s.campus, t.getCode(), b.key(), w]);
+      return overrides.query ? overrides.query(s,t,b,w) : [
+        linkedRoom('A', [{day:1,period:1}]), linkedRoom('B', [{day:3,period:2}]),
+        linkedRoom('C', [], [{day:3,period:1}]), linkedRoom('D', [{day:3,period:3}])];
+    }
+  };
+  const page = pageWithService(service, {
+    '../feature/eas/EasSessionStore': { EasSessionStore: {getInstance: () => ({
+      init:async()=>{},loadPreferred:async()=>account
+    })}},
+    '../common/db/RdbHelper': { RdbHelper: { getInstance: () => db } },
+    '../feature/eas/EasDataProvider': { EasDataProvider: provider },
+    '../feature/eas/classroom/ClassroomBuildingPreference': {ClassroomBuildingPreference: {
+      load: async () => 1, save:async (_ctx, s, b) => saved.push([s.campus,b.key()])
+    }}
+  });
+  const {cache} = memoryCache();
+  cache.init = async () => {};
+  Object.assign(page, {presentedAsSheet:true,target,cache});
+  return {page,account,chosen,cache,calls,saved,tables,target,start};
+}
+
+for (const campus of [C.BENBU,C.WEIHAI,C.SHENZHEN]) {
+  test(campus + ' linked lookup uses the selected semester, day and every period; detail opens on that day', async () => {
+    const {page,account,cache,calls,saved,chosen} = linkedQuery(campus);
+    await page.aboutToAppear();
+    assert.equal(page.error, '');
+    assert.deepEqual(calls, [[campus,chosen.getCode(),'B/01',3]]);
+    assert.deepEqual(page.rooms.map(r=>r.id), ['A','D']);
+    assert.equal(page.roomState(page.rooms[0]),'空闲');
+    assert.equal(page.periodLabel(),'第 1–2 节');
+    const snapshot = await cache.read(Cache.key(account,chosen,page.buildings[1],3));
+    assert.equal(snapshot.rooms.length,4, 'keep the full weekly result for the standalone classroom page');
+    page.openDetail(page.rooms[0]);
+    assert.equal(page.detailDay,3);
+    assert.equal(page.inSelection(page.detailRows[1]),true);
+    assert.equal(page.inSelection(page.detailRows[2]),false);
+    page.selectDay(1);
+    assert.equal(page.inSelection(page.detailRows[0]),false);
+    await page.changeWeek(1);
+    assert.equal(calls.length,1);
+    await page.changeBuilding(0);
+    assert.deepEqual(saved, [[campus,'A/01']]);
+    assert.deepEqual(calls.at(-1),[campus,chosen.getCode(),'A/01',3]);
+    await page.loadOptions(true);
+    assert.deepEqual(calls.at(-1),[campus,chosen.getCode(),'A/01',3]);
+    await page.changeTerm(0);
+    assert.equal(page.selectedWeek,0);
+    assert.equal(page.rooms.length,0);
+    assert.equal(page.queried,false);
+    assert.match(page.error,/核对学期/);
+  });
+}
+test('unmapped calendar requires an explicit week and an invalid bell schedule cannot leak weekly results', async () => {
+  const {page,calls,tables} = linkedQuery(C.BENBU, {calendar: () => undefined});
+  tables[0].code = 'LOCAL:abc';
+  await page.loadOptions();
+  assert.equal(page.selectedWeek,0);
+  assert.equal(page.manualWeek,true);
+  assert.equal(calls.length,0);
+  await page.changeWeek(4);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0][3],4);
+  for (const periods of [[],[Period.ofHour(9,45,10,35)]]) {
+    const missing = linkedQuery(C.SHENZHEN,{periods});
+    await missing.page.loadOptions();
+    await missing.page.changeBuilding(0);
+    assert.equal(missing.calls.length,0);
+    assert.equal(missing.page.queried,false);
+    assert.ok(missing.page.error);
+  }
+});
+test('a linked lookup uses the school calendar even when the local comparison starts a week early', async () => {
+  const {page,tables,calls} = linkedQuery(C.WEIHAI);
+  tables[0].startTime -= 7*86400000;
+  await page.loadOptions();
+  assert.equal(calls[0][3],3);
+  const stale = linkedQuery();
+  stale.tables.splice(0);
+  await stale.page.loadOptions();
+  assert.equal(stale.calls.length,0);
+  assert.match(stale.page.error,/重新选择/);
+  await stale.page.changeTerm(1);
+  assert.equal(stale.calls.length,0);
+  const ended = linkedQuery();
+  ended.tables[0].endTime = Date.parse('2024-09-17T23:59:59.999+08:00');
+  await ended.page.loadOptions();
+  assert.equal(ended.calls.length,0);
+  assert.match(ended.page.error,/重新选择/);
+});
+
+test('when timetables differ the query checks every overlapping period on the signed-in campus', async () => {
+  const {page,target} = linkedQuery(C.SHENZHEN, {periods:[
+    Period.ofHour(8,30,9,20), Period.ofHour(9,25,10,15), Period.ofHour(10,30,11,20)]});
+  target.to = Date.parse('2024-09-18T10:50:00+08:00');
+  await page.loadOptions();
+  assert.deepEqual([page.slot.day, page.slot.start, page.slot.end], [3, 1, 3]);
+  assert.deepEqual(page.rooms.map(r=>r.id), ['A']);
+  assert.equal(page.periodLabel(), '第 1–3 节');
+  page.openDetail(page.rooms[0]);
+  assert.deepEqual(page.detailRows.filter(row => page.inSelection(row)).map(row => [row.number, row.time]),
+    [[1, '8:30 - 9:20'], [2, '9:25 - 10:15'], [3, '10:30 - 11:20']]);
+});
+test('a cached free room disappears and its detail closes once refresh finds an occupied period', async () => {
+  const pending = deferred();
+  const {page,cache,account,chosen} = linkedQuery(C.SHENZHEN,{query:()=>pending.promise});
+  const key = Cache.key(account,chosen,building('01','B'),3);
+  await cache.write(key,[linkedRoom('A'), linkedRoom('B',[],[{day:3,period:2}])]);
+  const load = page.loadOptions();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(page.rooms.map(r=>r.id),['A']);
+  assert.ok(page.cachedAt);
+  page.openDetail(page.rooms[0]);
+  pending.resolve([linkedRoom('A',[{day:3,period:2}])]);
+  await load;
+  assert.equal(page.sheetVisible,false);
+  assert.equal(page.rooms.length,0);
+  assert.equal(page.cachedAt,0);
+  assert.match(page.emptyMessage,/没有空教室/);
+  page.displayRooms([linkedRoom('X',[],[{day:3,period:1}])]);
+  assert.match(page.emptyMessage,/确认空闲/);
+  page.displayRooms([]);
+  assert.match(page.emptyMessage,/暂无教室数据/);
+});
+test('returning to the friend sheet while the calendar loads prevents a late room query', async () => {
+  const pending = deferred();
+  const {page,calls,start} = linkedQuery(C.BENBU,{calendar:()=>pending.promise});
+  const load = page.aboutToAppear();
+  await new Promise(resolve=>setImmediate(resolve));
+  page.aboutToDisappear();
+  pending.resolve(start);
+  await load;
+  assert.equal(calls.length,0);
+  assert.equal(page.rooms.length,0);
+});
+
+test('offline demo links a real two-person grid through the term calendar and room service to Saturday details', async () => {
+  const { FriendSchedule } = load('feature/friends/FriendSchedule.ets', {}, modules);
+  const { ClassroomTarget } = load('feature/eas/classroom/ClassroomWindow.ets', {}, modules);
+  const { DemoTimetableData: demo } = load('feature/eas/demo/DemoTimetableData.ets', {}, modules);
+  const { EasEventType, EasTimetable } = load('common/model/timetable/TimetableModels.ets', {}, modules);
+  const startTime = Date.parse('2026-08-31T00:00:00+08:00');
+  const table = { id:'local', code:demo.CODE, startTime, endTime:startTime + 133*86400000 - 1,
+    scheduleStructure:EasTimetable.getWeihaiTimeStructure() };
+  const share = (name, day) => {
+    const from = startTime + day*86400000 + 8*3600000;
+    return FriendSchedule.share(table, [{timetableId: table.id, type:EasEventType.CLASS,
+      from, to:from + 45*60000}], name, false, name);
+  };
+  const grid = FriendSchedule.week(share('self', 0), [share('friend', 1)], 17);
+  const sat = grid.find(s => s.day === 6 && s.period === 1);
+  const range = FriendSchedule.consecutive(grid, sat.from);
+  const account = DemoAccount.createSession(C.SHENZHEN);
+  const page = pageWithService(Service, {
+    '../feature/eas/EasSessionStore': {EasSessionStore:{getInstance:()=>({
+      init:async()=>{}, loadPreferred:async()=>account
+    })}},
+    '../common/db/RdbHelper': {RdbHelper:{getInstance:()=>({
+      init:async()=>{}, getTimetables:async()=>[table]
+    })}}
+  });
+  const {cache} = memoryCache();
+  cache.init = async () => {};
+  Object.assign(page, {cache, presentedAsSheet:true,
+    target:new ClassroomTarget(range[0].from, range[2].to, table.id)});
+  await page.aboutToAppear();
+  assert.equal(page.error, '');
+  assert.equal(page.selectedWeek, 17);
+  assert.equal(page.periodLabel(), '第 1–3 节');
+  assert.deepEqual(page.rooms.map(r=>r.name), ['A103','A109','A405','A416']);
+  page.openDetail(page.rooms[0]);
+  assert.equal(page.detailDay,6);
+  assert.deepEqual(page.detailRows.filter(row=>page.inSelection(row)).map(row=>row.number), [1,2,3]);
+});

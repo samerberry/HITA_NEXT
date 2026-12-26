@@ -11,19 +11,19 @@ function load(file) {
   file = path.resolve(root, file);
   if (cache.has(file)) return cache.get(file).exports;
   let source = read(file);
-  if (file.endsWith('ShenzhenSelectionPage.ets')) {
+  if (file.endsWith('ShenzhenSelectionPanel.ets')) {
     source = source.slice(0, source.indexOf('  @Builder')) + '}';
     source = source.replace(/^@(Entry|Component)\r?\n/gm, '')
       .replace(/@(State|Prop|StorageProp|Watch)(\([^)]*\))?\s+/g, '')
-      .replace('struct ShenzhenSelectionPage', 'class ShenzhenSelectionPage');
+      .replace('struct ShenzhenSelectionPanel', 'class ShenzhenSelectionPanel');
   }
   const mod = { exports: {} };
   cache.set(file, mod);
   const req = name => {
     if (name === '@kit.PerformanceAnalysisKit') return { hilog: { info() {}, warn() {}, error() {} } };
     if (name.endsWith('/CourseTextPickerDialog')) return {};
-    if (name === '../common/theme/HitaDesign') return load('common/theme/HitaDesign.ets');
-    if (name.startsWith('@kit.') || name.startsWith('../common/theme/')) return {};
+    if (name.endsWith('/common/theme/HitaDesign')) return load('common/theme/HitaDesign.ets');
+    if (name.startsWith('@kit.') || name.includes('/common/theme/')) return {};
     assert.ok(name.startsWith('.'), name);
     return load(path.resolve(path.dirname(file), name + '.ets'));
   };
@@ -43,7 +43,7 @@ const { EasSession, EasCampus } = load('feature/eas/EasSession.ets');
 const { EasSessionStore } = load('feature/eas/EasSessionStore.ets');
 const { EasTimePeriodInDay: Period, EasTimetable, EasEventType } = load('common/model/timetable/TimetableModels.ets');
 const { timetableEventSpan, eventsOfWeek } = load('feature/timetable/views/TimetableWeekDraw.ets');
-const { ShenzhenSelectionPage: Page } = load('pages/ShenzhenSelectionPage.ets');
+const { ShenzhenSelectionPanel: Page } = load('feature/timetable/views/ShenzhenSelectionPanel.ets');
 const termRows = [{ xn: '2026-2027', xq: '1' }, { xn: '2026-2027', xq: '2', xnxq: '2026-2027-2' }];
 const terms = () => parseShenzhenWebTerms(JSON.stringify(termRows));
 const row = { rwh: 'T1', kcdm: 'C1', kcmc: '高等数学', dgjsmc: '示例教师', xf: '3.5',
@@ -57,13 +57,47 @@ function session() {
   return current;
 }
 
+function strictSchedule(rows, statusCode = 200) {
+  const body = typeof rows === 'string' ? rows : JSON.stringify({ content: { kbjclist: rows } });
+  const provider = new Provider({ request: async () => ({ statusCode, body }) });
+  return provider.getShenzhenScheduleStructure(session(), terms()[0], true);
+}
+
+test('strict Shenzhen classroom bells preserve XJ numbering and reject incomplete schedules', async () => {
+  const a = { XJ: 1, KSSJ: '08:30', JSSJ: '09:20' };
+  const b = { xj: '02', kssj: '09:25:00', jssj: '10:15:00' };
+  const c = { XJ: 3, KSSJ: '10:30', JSSJ: '11:20' };
+  const sorted = await strictSchedule([c, a, b]);
+  assert.deepEqual(sorted.map(p => [p.from.hour, p.from.minute]), [[8, 30], [9, 25], [10, 30]]);
+  for (const rows of [[a, c], [b, c], [a, a], [a, { ...b, xj: 2.5 }], [a, { ...b, xj: 0 }],
+    [a, { ...b, xj: undefined, KS: 2 }], [a, { ...b, jssj: '' }], [a, { ...b, kssj: 'bad' }, c]]) {
+    assert.deepEqual(await strictSchedule(rows), []);
+  }
+});
+
+test('strict Shenzhen classroom bells require successful HTTP and distinguish expired sessions from forbidden access', async () => {
+  const rows = [{ XJ: 1, KSSJ: '08:30', JSSJ: '09:20' }];
+  for (const code of [0, 400, 500, 503]) assert.deepEqual(await strictSchedule(rows, code), []);
+  await assert.rejects(strictSchedule(rows, 401), /重新登录/);
+  await assert.rejects(strictSchedule('<form action="/login"><input name="password"></form>'), /重新登录/);
+  await assert.rejects(strictSchedule(rows, 403), /拒绝访问/);
+});
+
+test('ordinary Shenzhen schedule imports keep legacy index fallbacks and best-effort parsing by default', async () => {
+  const body = JSON.stringify([{ KS: 1, KSSJ: '08:30', JSSJ: '09:20' },
+    { XJ: 2, KSSJ: '09:25' }, { DJ: 3, KSSJ: '10:30', JSSJ: '11:20' }]);
+  const provider = new Provider({ request: async () => ({ statusCode: 500, body }) });
+  const periods = await provider.getShenzhenScheduleStructure(session(), terms()[0]);
+  assert.deepEqual(periods.map(p => [p.from.hour, p.from.minute]), [[8, 30], [10, 30]]);
+});
+
 test('only Shenzhen More opens the shared academic sheet; loading never imports courses', () => {
   const home = read('pages/Home.ets');
   const menu = home.slice(home.indexOf('  tabMine() {'), home.indexOf('@Builder', home.indexOf('  tabMine() {')));
   assert.match(menu, /课表工具[\s\S]*?campus === EasCampus\.SHENZHEN && !this\.sessionInfo\?\.demoMode\) \{\s*HitaListRow\([^\n]*'选课预览'[\s\S]*?openAcademicPanel\(6\)/);
-  assert.match(home, /academicPanelKind === 6\) \{\s*ShenzhenSelectionPage\(\{[\s\S]*?this\.currentTimetable\?\.id[\s\S]*?this\.closeActiveSheet\(\)[\s\S]*?this\.refreshSummaries\(true\)/);
-  assert.ok(!JSON.parse(read('../resources/base/profile/main_pages.json')).src.includes('pages/ShenzhenSelectionPage'));
-  const page = read('pages/ShenzhenSelectionPage.ets');
+  assert.match(home, /academicPanelKind === 6\) \{\s*ShenzhenSelectionPanel\(\{[\s\S]*?this\.currentTimetable\?\.id[\s\S]*?this\.closeActiveSheet\(\)[\s\S]*?this\.refreshSummaries\(true\)/);
+  assert.doesNotMatch(read('../resources/base/profile/main_pages.json'), /ShenzhenSelection(?:Page|Panel)/);
+  const page = read('feature/timetable/views/ShenzhenSelectionPanel.ets');
   assert.doesNotMatch(page, /@Entry|onPageShow|chooseTerm|刷新选课预览|arrow_clockwise|getRouter\(/);
   assert.match(page, /aboutToAppear\(\)[\s\S]*?void this\.load\(\)/);
   assert.match(page, /@Watch\('load'\) timetableCode/);
@@ -96,7 +130,7 @@ test('the view toggle animates both directions and preserves the week and select
 });
 
 test('the compact preview uses the shared segment and a single week picker, with no reserved notice row', () => {
-  const view = read('pages/ShenzhenSelectionPage.ets');
+  const view = read('feature/timetable/views/ShenzhenSelectionPanel.ets');
   assert.match(view, /CourseModeSegment\(\{ labels: \['课表', '课程'\], selectedIndex: this\.listMode \? 1 : 0/);
   assert.doesNotMatch(view, /weekStep\(|showPrevious\(|showNext\(|'下一周'|'上一周'/);
   const page = new Page();

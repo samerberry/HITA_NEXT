@@ -241,7 +241,7 @@ export class TimetableUpdateDiff {
     return TimetableUpdateDiff.slotKey(event.name, event.from, event.to);
   }
 
-  private static slotKey(name: string, from: number, to: number): string {
+  static slotKey(name: string, from: number, to: number): string {
     return name + '|' + from.toString() + '|' + to.toString();
   }
 

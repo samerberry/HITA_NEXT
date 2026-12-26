@@ -18,6 +18,7 @@ import {
   EasTimetable
 } from '../../../common/model/timetable/TimetableModels';
 import { PlaceMarqueeFrame, placeMarqueeFrame } from './PlaceMarquee';
+import { CourseBlocks } from '../data/CourseBlocks';
 import { TimetableDisplayOptions } from '../data/TimetableDisplayOptions';
 import { TimetableBackdropColors, timetableLineInk } from '../../../common/theme/TimetableBackdrop';
 
@@ -90,7 +91,7 @@ class TimetableBlockLayout {
 
   constructor(event: EasEventItem, from: number, to: number) {
     this.event = event;
-    this.eventIds = [event.id];
+    this.eventIds = event.displayParts?.map((part: EasEventItem): string => part.id) ?? [event.id];
     this.from = from;
     this.to = to;
     this.place = event.place.trim();
@@ -99,10 +100,11 @@ class TimetableBlockLayout {
   /** 同名课程的重叠课次（如多位教师同时段授课）合并为一张卡片，而不是左右分栏。 */
   absorb(event: EasEventItem, from: number, to: number): boolean {
     if (event.type !== this.event.type || event.name.trim() !== this.event.name.trim() ||
+      event.timetableId !== this.event.timetableId || event.subjectId !== this.event.subjectId ||
       from >= this.to || to <= this.from) {
       return false;
     }
-    this.eventIds.push(event.id);
+    for (const part of event.displayParts ?? [event]) this.eventIds.push(part.id);
     this.from = Math.min(this.from, from);
     this.to = Math.max(this.to, to);
     const place: string = event.place.trim();
@@ -577,12 +579,12 @@ export function drawTimetableWeek(ctx: CanvasRenderingContext2D, w: number, h: n
   const m: number = TimetableDrawStyle.blockMargin;
   const layouts: TimetableBlockLayout[] = [];
   const dayLayouts: TimetableBlockLayout[][] = [[], [], [], [], [], [], []];
-  for (let i = 0; i < events.length; i++) {
-    const dow: number = events[i].getDow();
+  for (const event of CourseBlocks.display(events)) {
+    const dow: number = event.getDow();
     if (dow < 1 || dow > 7) {
       continue;
     }
-    const span: TimetableEventSpan | undefined = timetableEventSpan(timetable, events[i], weekNumber);
+    const span: TimetableEventSpan | undefined = timetableEventSpan(timetable, event, weekNumber);
     if (span === undefined) {
       continue;
     }
@@ -595,10 +597,10 @@ export function drawTimetableWeek(ctx: CanvasRenderingContext2D, w: number, h: n
       continue;
     }
     if (dayLayouts[dow - 1].some((existing: TimetableBlockLayout): boolean =>
-      existing.absorb(events[i], visibleFrom, visibleTo))) {
+      existing.absorb(event, visibleFrom, visibleTo))) {
       continue;
     }
-    const layout: TimetableBlockLayout = new TimetableBlockLayout(events[i], visibleFrom, visibleTo);
+    const layout: TimetableBlockLayout = new TimetableBlockLayout(event, visibleFrom, visibleTo);
     dayLayouts[dow - 1].push(layout);
     layouts.push(layout);
   }

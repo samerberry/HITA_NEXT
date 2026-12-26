@@ -1,36 +1,36 @@
 import { common } from '@kit.AbilityKit';
-import { HeaderActionButton } from '../common/components/HeaderActionButton';
-import { HeaderBackButton } from '../common/components/HeaderBackButton';
-import { ImmersiveHeader } from '../common/components/ImmersiveHeader';
-import { RdbHelper } from '../common/db/RdbHelper';
-import { EasTimePeriodInDay, EasTimetable } from '../common/model/timetable/TimetableModels';
-import { CompatibleLightModifier } from '../common/theme/CompatibleLightModifier';
-import { CompatiblePickerMaterial } from '../common/theme/CompatiblePickerMaterial';
-import { CompatibleSheetMaterial } from '../common/theme/CompatibleSheetMaterial';
-import { HitaColors } from '../common/theme/HitaColors';
-import { HitaDesign } from '../common/theme/HitaDesign';
-import { NAV_BAR_INSET_FALLBACK } from '../common/theme/StatusBarInset';
-import { EasApiClient } from '../feature/eas/EasApiClient';
-import { EasDataProvider } from '../feature/eas/EasDataProvider';
-import { EasCampus, EasSession } from '../feature/eas/EasSession';
-import { EAS_SESSION_REVISION_KEY, EasSessionStore } from '../feature/eas/EasSessionStore';
-import { EasUserMessages } from '../feature/eas/EasUserMessages';
-import { EmptyClassroomDisplay } from '../feature/eas/classroom/EmptyClassroomDisplay';
-import { EasAcademicCalendar } from '../feature/eas/data/EasAcademicCalendar';
-import { ShenzhenSelectionPreview } from '../feature/eas/data/ShenzhenSelectionPreview';
-import { ShenzhenSelectionSync } from '../feature/eas/data/ShenzhenSelectionSync';
-import { ShenzhenSelectedCourse } from '../feature/eas/data/ShenzhenWebTimetableParser';
-import { EasTermItem } from '../feature/eas/model/EasModels';
-import { CourseModeSegment } from '../feature/timetable/views/CourseModeSegment';
-import { CourseTextPickerDialog } from '../feature/timetable/views/CourseTextPickerDialog';
-import { SelectionWeekGrid } from '../feature/timetable/views/SelectionWeekGrid';
+import { HeaderActionButton } from '../../../common/components/HeaderActionButton';
+import { HeaderBackButton } from '../../../common/components/HeaderBackButton';
+import { ImmersiveHeader } from '../../../common/components/ImmersiveHeader';
+import { RdbHelper } from '../../../common/db/RdbHelper';
+import { EasTimePeriodInDay, EasTimetable } from '../../../common/model/timetable/TimetableModels';
+import { CompatibleLightModifier } from '../../../common/theme/CompatibleLightModifier';
+import { CompatiblePickerMaterial } from '../../../common/theme/CompatiblePickerMaterial';
+import { CompatibleSheetMaterial } from '../../../common/theme/CompatibleSheetMaterial';
+import { HitaColors } from '../../../common/theme/HitaColors';
+import { HitaDesign } from '../../../common/theme/HitaDesign';
+import { NAV_BAR_INSET_FALLBACK } from '../../../common/theme/StatusBarInset';
+import { EasApiClient } from '../../eas/EasApiClient';
+import { EasDataProvider } from '../../eas/EasDataProvider';
+import { EasCampus, EasSession } from '../../eas/EasSession';
+import { EAS_SESSION_REVISION_KEY, EasSessionStore } from '../../eas/EasSessionStore';
+import { EasUserMessages } from '../../eas/EasUserMessages';
+import { EmptyClassroomDisplay } from '../../eas/classroom/EmptyClassroomDisplay';
+import { EasAcademicCalendar } from '../../eas/data/EasAcademicCalendar';
+import { ShenzhenSelectionPreview } from '../../eas/data/ShenzhenSelectionPreview';
+import { ShenzhenSelectionSync } from '../../eas/data/ShenzhenSelectionSync';
+import { ShenzhenSelectedCourse } from '../../eas/data/ShenzhenWebTimetableParser';
+import { EasTermItem } from '../../eas/model/EasModels';
+import { CourseModeSegment } from './CourseModeSegment';
+import { CourseTextPickerDialog } from './CourseTextPickerDialog';
+import { SelectionWeekGrid } from './SelectionWeekGrid';
 
 const SWITCH_MS: number = 220;
 const TOOLBAR_HEIGHT: number = HitaDesign.minTouchTarget + HitaDesign.spaceXs;
 const MODE_WIDTH: number = HitaDesign.compactControlHeight * 4;
 
 @Component
-export struct ShenzhenSelectionPage {
+export struct ShenzhenSelectionPanel {
   @Prop timetableId: string = '';
   @Prop @Watch('load') timetableCode: string = '';
   @Prop @Watch('load') calendarDay: string = '';

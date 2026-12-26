@@ -27,7 +27,62 @@ function load(file) {
 }
 
 const { RdbHelper } = load('common/db/RdbHelper.ets');
-const { EasEventItem, EasEventType } = load('common/model/timetable/TimetableModels.ets');
+const { EasEventItem, EasEventType, EasTermSubject } = load('common/model/timetable/TimetableModels.ets');
+
+test('automatic colors spread the first ten courses apart and exhaust each round before repeating', () => {
+  const colors = [];
+  for (let i = 0; i < 48; i++) colors.push(EasTermSubject.nextColor(colors));
+  for (let start = 0; start < 48; start += 16) {
+    assert.equal(new Set(colors.slice(start, start + 16)).size, 16);
+    if (start) assert.notEqual(colors[start - 1], colors[start]);
+  }
+  function rgb(c) { return [c >> 16 & 255, c >> 8 & 255, c & 255]; }
+  for (let i = 1; i < 10; i++) {
+    for (const earlier of colors.slice(0, i)) {
+      assert.ok(Math.hypot(...rgb(earlier).map((v, j) => v - rgb(colors[i])[j])) > 48);
+    }
+  }
+  assert.notEqual(EasTermSubject.nextColor([colors[0] | 0]), colors[0]);
+  assert.notEqual(EasTermSubject.nextColor([colors[0] + 1]), colors[0]);
+  assert.notEqual(EasTermSubject.rearrange(colors)[0], colors[0]);
+});
+
+test('white text retains 4.5:1 contrast on solid and translucent course cards in both themes', () => {
+  for (const color of EasTermSubject.rearrange(Array(16).fill(0))) {
+    for (const background of [0, 255]) {
+      for (const alpha of [230, 255]) {
+        const [r, g, b] = [16, 8, 0].map(shift => {
+          const channel = (color >> shift) & 255;
+          const v = Math.ceil((channel * alpha + background * (255 - alpha)) / 255) / 255;
+          return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+        });
+        assert.ok(1.05 / (0.05 + 0.2126*r + 0.7152*g + 0.0722*b) >= 4.5, color.toString(16));
+      }
+    }
+  }
+});
+
+test('bulk recoloring checks previous colors and rolls back the whole table on a stale row', async () => {
+  const db = new RdbHelper();
+  const rows = [{id:'a', color:1}, {id:'b', color:1}];
+  const updates = [];
+  let stale = true;
+  const outcomes = [];
+  db.store = { createTransaction: async () => ({
+    async update(values, pred) {
+      updates.push([values.color, pred.table, pred.filters]);
+      return stale && updates.length === 2 ? 0 : 1;
+    },
+    async rollback() { outcomes.push('rollback'); },
+    async commit() { outcomes.push('commit'); }
+  }) };
+  await assert.rejects(db.recolorSubjects('t', rows), /changed/);
+  assert.deepEqual(updates[1].slice(1), ['subject', [['timetableId','t'], ['id','b'], ['color',1]]]);
+  assert.notEqual(updates[0][0], updates[1][0]);
+  stale = false;
+  await db.recolorSubjects('t', rows);
+  assert.deepEqual(outcomes, ['rollback', 'commit']);
+});
 test('course color is constrained to its subject and timetable; errors reach editor', async () => {
   const db = new RdbHelper();
   const calls = [];

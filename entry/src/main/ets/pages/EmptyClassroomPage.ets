@@ -2,6 +2,7 @@ import { HitaDesign } from '../common/theme/HitaDesign';
 import { SheetContent } from '../common/components/SheetContent';
 import { common } from '@kit.AbilityKit';
 import { HeaderBackButton } from '../common/components/HeaderBackButton';
+import { HitaButton } from '../common/components/HitaButton';
 import { HitaTag, HitaTagTone } from '../common/components/HitaTag';
 import { ImmersiveHeader } from '../common/components/ImmersiveHeader';
 import { CompatibleMaterialModifier } from '../common/theme/CompatibleMaterialModifier';
@@ -19,7 +20,9 @@ import { EasTimetableImporter } from '../feature/eas/EasTimetableImporter';
 import { EasTermItem } from '../feature/eas/model/EasModels';
 import { EasUserMessages } from '../feature/eas/EasUserMessages';
 import { DemoAccount } from '../feature/eas/demo/DemoAccount';
-import { ClassroomBuilding, ClassroomQueryError, ClassroomRoom } from '../feature/eas/classroom/EmptyClassroomData';
+import { ClassroomAvailability, ClassroomBuilding, ClassroomQueryError, ClassroomRoom } from '../feature/eas/classroom/EmptyClassroomData';
+import { ClassroomTarget, ClassroomWindow } from '../feature/eas/classroom/ClassroomWindow';
+import { ClassroomBuildingPreference } from '../feature/eas/classroom/ClassroomBuildingPreference';
 import { EmptyClassroomService } from '../feature/eas/classroom/EmptyClassroomService';
 import { isBenbuGraduate } from '../feature/eas/data/BenbuGraduateData';
 import { EasCampusUrls } from '../feature/eas/webLogin/EasWebLoginConfig';
@@ -35,8 +38,14 @@ const PRIMARY: ResourceColor = $r('app.color.hita_primary');
 @Entry
 @Component
 export struct EmptyClassroomPage {
-  @Prop presentedAsSheet: boolean = false;
+  // Both inputs stay fixed for the life of this query. Each selection mounts a new instance.
+  presentedAsSheet: boolean = false;
+  target: ClassroomTarget | undefined = undefined;
   onClose: () => void = () => {};
+  @State private slot: ClassroomWindow | undefined = undefined;
+  @State private manualWeek: boolean = false;
+  @State private emptyMessage: string = '';
+  @State private campusLabel: string = '';
   @State terms: EasTermItem[] = [];
   @State buildings: ClassroomBuilding[] = [];
   @State termIndex: number = 0;
@@ -91,6 +100,7 @@ export struct EmptyClassroomPage {
   private clearResults(): void {
     this.generation++;
     this.rooms = [];
+    this.emptyMessage = '';
     this.queried = false;
     this.querying = false;
     this.cachedAt = 0;
@@ -122,6 +132,10 @@ export struct EmptyClassroomPage {
     this.buildings = [];
     this.schedule = [];
     this.session = undefined;
+    this.slot = undefined;
+    this.manualWeek = false;
+    this.campusLabel = '';
+    if (this.target) this.selectedWeek = 0;
     this.localTestData = false;
     this.useSchoolRoomPage = false;
     try {
@@ -135,14 +149,20 @@ export struct EmptyClassroomPage {
       if (this.useSchoolRoomPage) return;
       EmptyClassroomService.assertSession(session);
       this.session = session;
+      this.campusLabel = session.campus === EasCampus.SHENZHEN ? '深圳' :
+        session.campus === EasCampus.WEIHAI ? '威海' : '本部';
       this.localTestData = DemoAccount.isSession(session);
       await this.cache.init(context);
       const provider: EasDataProvider = new EasDataProvider(new EasApiClient());
       const terms: EasTermItem[] = await provider.getAllTerms(session);
       if (generation !== this.generation) { return; }
-      this.terms = EmptyClassroomDisplay.currentYearTerms(terms);
+      // A friend can be looking at an earlier semester or a week in the next calendar year.
+      const options = this.target ? terms : EmptyClassroomDisplay.currentYearTerms(terms);
+      const preferredTerm = this.target ? await this.targetTerm(context, session, this.target, terms) : -1;
+      if (generation !== this.generation) return;
       const buildings: ClassroomBuilding[] = await new EmptyClassroomService(new EasApiClient()).getBuildings(session);
       if (generation !== this.generation) { return; }
+      this.terms = options;
       this.buildings = buildings;
       if (this.terms.length === 0 || buildings.length === 0) {
         this.error = this.terms.length === 0 ? '教务系统未返回可查询的学期' : '教务系统未返回可查询的教学楼';
@@ -155,13 +175,16 @@ export struct EmptyClassroomPage {
         (previousSession.stuId || previousSession.username) === (session.stuId || session.username);
       const previousIndex: number = keep ? this.terms.findIndex((term: EasTermItem): boolean =>
         term.getCode() === previousTerm) : -1;
-      this.termIndex = previousIndex >= 0 ? previousIndex :
+      const savedBuilding = this.target ? await ClassroomBuildingPreference.load(context, session, buildings) : 0;
+      if (generation !== this.generation) return;
+      this.termIndex = previousIndex >= 0 ? previousIndex : preferredTerm >= 0 ? preferredTerm :
         Math.max(0, this.terms.findIndex((term: EasTermItem): boolean => term.isCurrent));
-      this.buildingIndex = keep ? Math.max(0, buildings.findIndex((building: ClassroomBuilding): boolean =>
-        building.key() === previousBuilding)) : 0;
+      const retainedBuilding = keep ? buildings.findIndex((building: ClassroomBuilding): boolean =>
+        building.key() === previousBuilding) : -1;
+      this.buildingIndex = retainedBuilding >= 0 ? retainedBuilding : savedBuilding;
       await this.loadTermContext(generation);
       if (generation !== this.generation) { return; }
-      if (keep && previousIndex >= 0) { this.selectedWeek = previousWeek; }
+      if (!this.target && keep && previousIndex >= 0) { this.selectedWeek = previousWeek; }
       this.loading = false;
       await this.query();
     } catch (e) {
@@ -171,41 +194,107 @@ export struct EmptyClassroomPage {
     }
   }
 
+  private async targetTerm(context: common.Context, session: EasSession, target: ClassroomTarget,
+    terms: EasTermItem[]): Promise<number> {
+    const db = RdbHelper.getInstance();
+    await db.init(context);
+    const tables = await db.getTimetables(true);
+    const source = tables.find((table: EasTimetable) => table.id === target.timetableId);
+    if (!source || !ClassroomWindow.coversDates(target, source.startTime, source.endTime)) {
+      throw new ClassroomQueryError('STALE', '课表已变更，请重新选择共同空闲时段');
+    }
+    // Prefer the selected timetable, even for a non-current term. Never infer a school code from a friend's data.
+    const codes = terms.map((term: EasTermItem) => EasTimetableImporter.timetableCode(session, term));
+    const exact = codes.indexOf(source.code);
+    if (exact >= 0) return exact;
+    // Local, ICS and other-campus tables may use a different first week.
+    const matching = tables.find((table: EasTimetable) => codes.includes(table.code) &&
+      ClassroomWindow.coversDates(target, table.startTime, table.endTime));
+    return matching ? codes.indexOf(matching.code) : -1;
+  }
+
   private async loadTermContext(generation: number): Promise<void> {
     const session: EasSession | undefined = this.session;
     const term: EasTermItem | undefined = this.terms[this.termIndex];
     if (session === undefined || term === undefined) { return; }
-    let week: number = 1;
-    // Android initializes the week from the imported timetable, otherwise week 1.
+    this.slot = undefined;
+    this.manualWeek = false;
+    const target = this.target;
+    if (target) {
+      this.selectedWeek = 0;
+      this.schedule = [];
+      this.loginNeeded = false;
+    }
+    let week: number = target ? 0 : 1;
+    let hasCalendar = false;
+    const provider = new EasDataProvider(new EasApiClient());
     try {
       const rdb: RdbHelper = RdbHelper.getInstance();
       await rdb.init(this.getUIContext().getHostContext() as common.Context);
-      const saved: EasTimetable | undefined = await rdb.getTimetableByEasCode(
-        EasTimetableImporter.timetableCode(session, term));
-      week = saved === undefined ? 1 : Math.max(1, saved.getWeekNumber(Date.now()));
-    } catch (e) { week = 1; }
+      if (generation !== this.generation) return;
+      if (target) {
+        const calendar = await EasTimetableImporter.loadStartDate(rdb, provider, session, term);
+        if (calendar.startTime > 0) {
+          // Calendar parsers represent a civil date at device-local midnight. HITA1 uses Beijing time.
+          const monday = new Date(calendar.startTime);
+          const beijing = Date.UTC(monday.getFullYear(), monday.getMonth(), monday.getDate()) - 8 * 3600000;
+          week = ClassroomWindow.week(target.from, beijing);
+          hasCalendar = true;
+        }
+      } else {
+        const saved: EasTimetable | undefined = await rdb.getTimetableByEasCode(
+          EasTimetableImporter.timetableCode(session, term));
+        week = saved === undefined ? 1 : Math.max(1, saved.getWeekNumber(Date.now()));
+      }
+    } catch (e) {
+      if (generation !== this.generation) return;
+      if (target && e instanceof Error && /会话|登录/.test(e.message)) {
+        this.showFailure(e);
+        return;
+      }
+      // A missing school calendar needs a manual week, never a silent week-one query.
+    }
+    if (generation !== this.generation) return;
+    if (target && hasCalendar && !week) {
+      this.selectedWeek = 0;
+      this.error = '所选日期不在该学期可查询的周次内，请核对学期';
+      return;
+    }
     let schedule: EasTimePeriodInDay[] = EasTimetableImporter.scheduleStructure(session.campus);
     if (session.demoMode || session.campus === EasCampus.SHENZHEN || isWeihaiGraduate(session)) {
       schedule = [];
       try {
-        const provider: EasDataProvider = new EasDataProvider(new EasApiClient());
         const remote: EasTimePeriodInDay[] = isWeihaiGraduate(session) ?
           await provider.getWeihaiGraduateSchedule(session, term) :
-          await provider.getShenzhenScheduleStructure(session, term);
+          await provider.getShenzhenScheduleStructure(session, term, !!target);
         if (remote.length > 0) { schedule = remote; }
       } catch (e) {
-        // Shenzhen web mode requires the actual bell schedule; keep the card state unknown on failure.
+        if (generation !== this.generation) return;
+        if (target && e instanceof Error && /会话|登录/.test(e.message)) {
+          this.showFailure(e);
+          return;
+        }
       }
     }
     if (generation === this.generation) {
       this.selectedWeek = Math.min(EmptyClassroomDisplay.PICKER_WEEKS, week);
       this.schedule = schedule;
+      if (target) {
+        this.slot = ClassroomWindow.match(target, schedule);
+        this.manualWeek = !!this.slot && !hasCalendar;
+        if (!this.slot) {
+          this.error = schedule.length ? '所选时间与该校区节次不匹配，请重新选择时段' : '未获取到校区作息，请刷新重试';
+        } else if (this.manualWeek) {
+          this.error = '未获取到校历，请确认学期并选择教学周';
+        }
+      }
     }
   }
 
   private chooseTerm(): void {
     if (this.loading || this.terms.length === 0) { return; }
-    const options: EasTermItem[] = EmptyClassroomDisplay.pickerTerms(this.terms, this.session?.grade || '');
+    const options: EasTermItem[] = this.target ? this.terms :
+      EmptyClassroomDisplay.pickerTerms(this.terms, this.session?.grade || '');
     const selected: EasTermItem = this.terms[this.termIndex];
     this.getUIContext().showTextPickerDialog({
       range: options.map((term: EasTermItem): string => EmptyClassroomDisplay.termName(term)),
@@ -247,10 +336,15 @@ export struct EmptyClassroomPage {
   private async changeBuilding(index: number): Promise<void> {
     if (index < 0 || index >= this.buildings.length || index === this.buildingIndex || this.loading) { return; }
     this.buildingIndex = index;
+    if (this.session) {
+      const context = this.getUIContext().getHostContext() as common.Context;
+      void ClassroomBuildingPreference.save(context, this.session, this.buildings[index]);
+    }
     await this.query();
   }
 
   private async changeWeek(week: number): Promise<void> {
+    if (this.target && !this.manualWeek) return;
     if (!Number.isInteger(week) || week < 1 || week > EmptyClassroomDisplay.PICKER_WEEKS ||
       this.loading || week === this.selectedWeek) { return; }
     this.selectedWeek = week;
@@ -258,11 +352,11 @@ export struct EmptyClassroomPage {
   }
 
   private chooseWeek(): void {
-    if (this.loading || this.terms.length === 0) { return; }
+    if (this.loading || this.terms.length === 0 || (this.target && !this.manualWeek)) { return; }
     const weeks: string[] = [];
     for (let i: number = 1; i <= EmptyClassroomDisplay.PICKER_WEEKS; i++) { weeks.push('第 ' + i.toString() + ' 周'); }
     this.getUIContext().showTextPickerDialog({
-      range: weeks, selected: this.selectedWeek - 1, canLoop: false,
+      range: weeks, selected: Math.max(0, this.selectedWeek - 1), canLoop: false,
       onAccept: async (result: TextPickerResult) => {
         if (typeof result.index === 'number') { await this.changeWeek(result.index + 1); }
       }
@@ -274,6 +368,7 @@ export struct EmptyClassroomPage {
     const term: EasTermItem | undefined = this.terms[this.termIndex];
     const building: ClassroomBuilding | undefined = this.buildings[this.buildingIndex];
     if (this.loading || session === undefined || term === undefined || building === undefined) { return; }
+    if (this.target && (!this.slot || !this.selectedWeek)) return;
     this.clearResults();
     this.loginNeeded = false;
     const generation: number = this.generation;
@@ -284,19 +379,17 @@ export struct EmptyClassroomPage {
       const cached: ClassroomSnapshot | undefined = await this.cache.read(key);
       if (generation !== this.generation) { return; }
       if (cached !== undefined) {
-        this.resultVersion++;
-        this.rooms = cached.rooms;
+        this.displayRooms(cached.rooms);
         this.cachedAt = cached.savedAt;
         this.queried = true;
       }
       const rooms: ClassroomRoom[] = await new EmptyClassroomService(new EasApiClient()).query(session, term, building, week);
       if (generation !== this.generation) { return; }
-      this.resultVersion++;
-      this.rooms = rooms;
+      this.displayRooms(rooms);
       this.queried = true;
       this.cachedAt = 0;
       if (this.sheetVisible) {
-        const refreshed: ClassroomRoom | undefined = rooms.find((room: ClassroomRoom): boolean => room.id === this.detailRoom.id);
+        const refreshed: ClassroomRoom | undefined = this.rooms.find((room: ClassroomRoom): boolean => room.id === this.detailRoom.id);
         if (refreshed === undefined) {
           this.sheetVisible = false;
         } else {
@@ -304,11 +397,33 @@ export struct EmptyClassroomPage {
           this.selectDay(this.detailDay);
         }
       }
+      // The cache is shared with the normal weekly browser and must retain occupied and unknown rooms.
       await this.cache.write(key, rooms);
     } catch (e) {
       if (generation === this.generation) { this.showFailure(e as Object); }
     } finally {
       if (generation === this.generation) { this.querying = false; }
+    }
+  }
+
+  private displayRooms(rooms: ClassroomRoom[]): void {
+    this.resultVersion++;
+    this.emptyMessage = '该教学楼本周暂无教室数据';
+    if (!this.target) {
+      this.rooms = rooms;
+      return;
+    }
+    const slot = this.slot;
+    const free: ClassroomRoom[] = [];
+    let unknown = false;
+    for (const room of rooms) {
+      const state = slot?.availability(room);
+      if (state === ClassroomAvailability.FREE) free.push(room);
+      else if (state !== ClassroomAvailability.OCCUPIED) unknown = true;
+    }
+    this.rooms = free;
+    if (rooms.length && !free.length) {
+      this.emptyMessage = unknown ? '该时段暂无可确认空闲的教室' : '该教学楼在所选时段没有空教室';
     }
   }
 
@@ -321,6 +436,7 @@ export struct EmptyClassroomPage {
   }
 
   private roomState(room: ClassroomRoom): string {
+    if (this.target) return this.slot?.availability(room) === ClassroomAvailability.FREE ? '空闲' : '未知';
     return EmptyClassroomDisplay.state(room, EasTimeTools.currentDOW(),
       EasTimeTools.getCurrentScheduleNumber(this.schedule), this.schedule.length > 0);
   }
@@ -331,7 +447,7 @@ export struct EmptyClassroomPage {
       return;
     }
     this.detailRoom = room;
-    this.selectDay(EasTimeTools.currentDOW());
+    this.selectDay(this.slot?.day ?? EasTimeTools.currentDOW());
     this.sheetVisible = true;
   }
 
@@ -353,7 +469,16 @@ export struct EmptyClassroomPage {
   private filterLabel(kind: number): string {
     if (kind === 0) { return this.buildings[this.buildingIndex]?.name || (this.loading ? '加载中' : '加载失败'); }
     if (kind === 1) { return this.terms.length === 0 && this.loading ? '加载中' : this.termLabel(); }
-    return '第 ' + this.selectedWeek.toString() + ' 周';
+    return this.selectedWeek > 0 ? '第 ' + this.selectedWeek.toString() + ' 周' : this.manualWeek ? '选择周次' : '—';
+  }
+
+  private periodLabel(): string {
+    if (!this.slot) return '';
+    return '第 ' + this.slot.start + (this.slot.start === this.slot.end ? '' : '–' + this.slot.end) + ' 节';
+  }
+
+  private inSelection(row: ClassroomScheduleRow): boolean {
+    return !!this.slot && this.detailDay === this.slot.day && row.number >= this.slot.start && row.number <= this.slot.end;
   }
 
   build() {
@@ -380,19 +505,33 @@ export struct EmptyClassroomPage {
           .attributeModifier(new CompatibleMaterialModifier(Color.Transparent, false,
             !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled()))
           .accessibilityText('刷新空教室').enabled(!this.loading && !this.querying)
-          .onClick(async () => { await this.loadOptions(); })
+          .onClick(async () => { await this.loadOptions(!!this.target); })
         }.width('100%').height(60).padding({ left: 4, right: 4 })
+      }
+      if (this.target) {
+        Row({ space: HitaDesign.spaceXs }) {
+          Text(ClassroomWindow.label(this.target))
+            .fontSize(HitaDesign.body).fontColor(TEXT).fontWeight(FontWeight.Medium).layoutWeight(1)
+          if (this.slot) {
+            HitaTag({ text: this.campusLabel + ' · ' + this.periodLabel(), tone: HitaTagTone.BRAND })
+          }
+        }.width('100%').padding({ left: HitaDesign.spaceXs, right: HitaDesign.spaceXs })
       }
       if (this.useSchoolRoomPage) {
         Button('在校方网页查看场地课表', { type: ButtonType.Capsule })
           .fontSize(HitaDesign.body).fontColor(PRIMARY).backgroundColor($r('app.color.hita_control'))
           .height(48).width('100%').margin({ top: 8 })
           .onClick(() => { void this.openGraduateRoomPage(); })
-      } else {
+      } else if (!this.target || (this.terms.length && this.buildings.length)) {
         Row({ space: 4 }) {
           this.selector(0, '选择教学楼', FlexAlign.Start, () => this.chooseBuilding())
           this.selector(1, '选择学期', FlexAlign.Center, () => this.chooseTerm())
-          this.selector(2, '选择周次', FlexAlign.End, () => this.chooseWeek())
+          if (this.target && !this.manualWeek) {
+            Text(this.filterLabel(2)).fontSize(HitaDesign.caption).fontColor(SECONDARY)
+              .margin({ left: HitaDesign.spaceXs })
+          } else {
+            this.selector(2, '选择周次', FlexAlign.End, () => this.chooseWeek())
+          }
         }.width('100%').padding({ left: 12, right: 12 })
           .backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.cardRadius)
       }
@@ -402,6 +541,9 @@ export struct EmptyClassroomPage {
       if (this.error.length > 0) {
         Text(this.error).fontSize(HitaDesign.caption).fontColor(SECONDARY).textAlign(TextAlign.Center)
           .width('100%').padding(20)
+        if (this.target && this.loginNeeded) {
+          HitaButton({ label: '教务认证', onTap: () => this.openLogin() })
+        }
       }
       Stack({ alignContent: Alignment.Center }) {
         Grid() {
@@ -413,7 +555,7 @@ export struct EmptyClassroomPage {
         if ((this.loading || this.querying) && this.rooms.length === 0) {
           LoadingProgress().width(40).height(40).color(PRIMARY)
         } else if (this.queried && this.rooms.length === 0 && this.error.length === 0) {
-          Text('该教学楼本周暂无教室数据').fontSize(HitaDesign.caption).fontColor(SECONDARY)
+          Text(this.emptyMessage).fontSize(HitaDesign.caption).fontColor(SECONDARY)
         }
       }.layoutWeight(1).width('100%')
     }.padding({ top: this.presentedAsSheet ? 0 : this.statusBarInset, left: 12, right: 12 })
@@ -477,7 +619,7 @@ export struct EmptyClassroomPage {
           })
         }.width('100%')
         Divider().color($r('app.color.hita_control'))
-        List({ space: 12 }) {
+        List({ space: 12, initialIndex: Math.max(0, (this.slot?.start ?? 1) - 2) }) {
           ForEach(this.detailRows, (row: ClassroomScheduleRow) => {
             ListItem() {
               Row({ space: 8 }) {
@@ -489,6 +631,8 @@ export struct EmptyClassroomPage {
                   .textAlign(TextAlign.Center).fontColor(row.state === '空' ? PRIMARY : SECONDARY)
                   .backgroundColor(row.state === '空' ? $r('app.color.hita_selected') : $r('app.color.hita_control'))
               }.width('100%').padding({ right: 12 })
+                .backgroundColor(this.inSelection(row) ? $r('app.color.hita_selected') : Color.Transparent)
+                .borderRadius(HitaDesign.radiusMd)
             }
           }, (row: ClassroomScheduleRow): string => this.detailDay.toString() + ':' + row.number.toString() + ':' + row.time + ':' + row.state)
         }.layoutWeight(1).width('100%').padding({ bottom: this.navBarInset + 16 })

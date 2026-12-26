@@ -1,3 +1,5 @@
+import { PhotoCropDialog } from '../common/components/PhotoCropDialog';
+import { PhotoCrop, CropBox } from '../common/util/PhotoCrop';
 import { HitaDesign } from '../common/theme/HitaDesign';
 import { CampusPortal } from '../feature/portal/CampusPortal';
 import { CampusCardClient } from '../feature/portal/CampusCard';
@@ -16,6 +18,7 @@ import { formInfo, formProvider } from '@kit.FormKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { AnimatorResult, curves, FrameCallback, FrameNode, KeyboardAvoidMode, SymbolGlyphModifier } from '@kit.ArkUI';
 import { HeaderBackButton } from '../common/components/HeaderBackButton';
+import { HeaderActionButton } from '../common/components/HeaderActionButton';
 import { ImmersiveHeader } from '../common/components/ImmersiveHeader';
 import { ImmersiveEventCard } from '../common/components/ImmersiveEventCard';
 import { HitaButton, HitaButtonVariant } from '../common/components/HitaButton';
@@ -55,6 +58,9 @@ import { LearningTask, LearningTaskKind, LearningTaskRules } from '../common/mod
 import { DOW_FULL, EasTimeTools } from '../common/util/EasTimeTools';
 import { ScheduleChangeSignal } from '../common/util/ScheduleChangeSignal';
 import { EasCampus, EasSession, EasStudentType } from '../feature/eas/EasSession';
+import { EasAvatarStore } from '../feature/eas/EasAvatarStore';
+import { EasNicknameProfile, EasNicknameStore } from '../feature/eas/EasNicknameStore';
+import { EasNicknameDialog } from '../feature/eas/EasNicknameDialog';
 import { EasCredentialEditor } from '../feature/eas/auth/EasCredentialEditor';
 import { EasCredentials, EasCredentialStore } from '../feature/eas/auth/EasCredentialStore';
 import { EasSessionStore, EAS_SESSION_REVISION_KEY } from '../feature/eas/EasSessionStore';
@@ -72,6 +78,7 @@ import { TimetableUpdateDialog } from '../feature/timetable/views/TimetableUpdat
 import { EasUserMessages } from '../feature/eas/EasUserMessages';
 import { EasLoginPage } from '../feature/eas/webLogin/EasLoginPage';
 import { TimetableResolver } from '../feature/timetable/data/TimetableResolver';
+import { CourseBlocks } from '../feature/timetable/data/CourseBlocks';
 import { TimetableTimeline } from '../feature/timetable/data/TimetableTimeline';
 import { TimetableSelectionStore } from '../feature/timetable/data/TimetableSelectionStore';
 import { hasEveningCourse, eveningHintVisible } from '../feature/timetable/data/EveningCourseHint';
@@ -89,7 +96,8 @@ import { taskFlipOpacity, taskFlipProjection, taskFlipRelease, taskFlipTarget } 
 import { ScorePage } from './ScorePage';
 import { CreditPage } from './CreditPage';
 import { EmptyClassroomPage } from './EmptyClassroomPage';
-import { ShenzhenSelectionPage } from './ShenzhenSelectionPage';
+import { FriendTimetablePanel } from '../feature/friends/FriendTimetablePanel';
+import { ShenzhenSelectionPanel } from '../feature/timetable/views/ShenzhenSelectionPanel';
 import { TimetableWallpaperSampler } from '../feature/timetable/data/TimetableWallpaperSampler';
 import { TimetableDisplayOptions } from '../feature/timetable/data/TimetableDisplayOptions';
 import { TimetableDisplayStore } from '../feature/timetable/data/TimetableDisplayStore';
@@ -198,6 +206,42 @@ class TimetableMarqueeCallback extends FrameCallback {
 }
 
 @Component
+struct AccountAvatar {
+  @Prop uri: string = '';
+  @Prop inactive: boolean = true;
+  avatarId: string = '';
+
+  build() {
+    Stack() {
+      if (this.uri.length > 0) {
+        Image(this.uri)
+          .width('100%')
+          .height('100%')
+          .objectFit(ImageFit.Cover)
+          .borderRadius(USER_AVATAR_SIZE / 2)
+          .border({ width: this.inactive ? HitaDesign.space2xs : 0, color: $r('app.color.hita_error_fill') })
+          .draggable(false)
+          .accessibilityLevel('no');
+      } else {
+        Image(this.inactive ? $r('app.media.eas_berry_red') : $r('app.media.eas_berry_blue'))
+          .width('80%')
+          .height('80%')
+          .objectFit(ImageFit.Contain)
+          .interpolation(ImageInterpolation.None)
+          .draggable(false)
+          .accessibilityLevel('no');
+      }
+    }
+    .width(USER_AVATAR_SIZE)
+    .height(USER_AVATAR_SIZE)
+    .borderRadius(USER_AVATAR_SIZE / 2)
+    .id(this.avatarId)
+    .backgroundColor(this.inactive ? $r('app.color.hita_error_fill') : $r('app.color.hita_primary_fill'))
+    .alignContent(Alignment.Center);
+  }
+}
+
+@Component
 struct MoreSettingChoice {
   group: string = '';
   value: string = '';
@@ -258,6 +302,7 @@ struct Home {
   @State backupBusy: boolean = false;
   @State academicPanelOpen: boolean = false;
   @State academicPanelKind: number = 0;
+  private friendPanelBack: (() => boolean) | undefined = undefined;
   @State learningBusy: boolean = false;
   @State private linkedTaskSheetVisible: boolean = false;
   private linkedTaskSheetExiting: boolean = false;
@@ -295,6 +340,10 @@ struct Home {
   @State activeClass: EasEventItem | undefined = undefined;
   @State nextClass: EasEventItem | undefined = undefined;
   @State nowTick: number = Date.now();
+  @State private avatarPaths: string[] = [];
+  @State private nicknameProfiles: EasNicknameProfile[] = [];
+  private nicknameDialog: CustomDialogController | undefined = undefined;
+  private avatarBusy: boolean = false;
   @State sessionInfo: EasSession | undefined = undefined;
   @StorageProp(EAS_SESSION_REVISION_KEY) @Watch('onSessionRevisionChanged') sessionRevision: number = 0;
   @State @Watch('updateTimetableSystemBars') activeSheetVisible: boolean = false;
@@ -351,6 +400,7 @@ struct Home {
   private timetableUpdateChecking: boolean = false;
   private timetableUpdatePrompting: boolean = false;
   private pendingTimetableUpdate: EasTimetableUpdate | undefined = undefined;
+  private photoCropDialog: CustomDialogController | undefined = undefined;
   private timetableUpdateDialog: CustomDialogController | undefined = undefined;
   private clockTimer: number = -1;
   @State @Watch('updateTimetableSystemBars') private pageVisible: boolean = false;
@@ -447,6 +497,8 @@ struct Home {
     this.assistantDockVisible = AppearanceStore.getInstance().showsAssistantDock();
     this.updateHomeKeyboardAvoidMode();
     const ctx: common.Context = this.getUIContext().getHostContext() as common.Context;
+    try { this.avatarPaths = EasAvatarStore.list(ctx); } catch (_) { this.avatarPaths = []; }
+    this.nicknameProfiles = EasNicknameStore.list(ctx);
     await EasSessionStore.getInstance().init(ctx);
     EasSessionStore.getInstance().bindCredentialRemoval(
       (campus: EasCampus) => EasCredentialStore.clear(campus),
@@ -569,9 +621,9 @@ struct Home {
 
   private updateHomeKeyboardAvoidMode(): void {
     if (!this.pageVisible) return;
-    // The school Web uses ArkUI avoidance while the Home dock keeps its own layout.
-    this.getUIContext().setKeyboardAvoidMode(
-      this.sessionSheetOpen && (this.sessionWebVisible || this.editingCredentials) ? KeyboardAvoidMode.OFFSET : KeyboardAvoidMode.NONE);
+    const friendInput = this.activeSheetVisible && this.academicPanelKind === 7;
+    const loginInput = this.sessionSheetOpen && (this.sessionWebVisible || this.editingCredentials);
+    this.getUIContext().setKeyboardAvoidMode(friendInput || loginInput ? KeyboardAvoidMode.OFFSET : KeyboardAvoidMode.NONE);
   }
 
   private async onSessionRevisionChanged(): Promise<void> {
@@ -682,6 +734,8 @@ struct Home {
 
   aboutToDisappear(): void {
     this.pageVisible = false;
+    this.photoCropDialog?.close();
+    this.nicknameDialog?.close();
     this.stopObservingTimetableFold?.();
     this.stopObservingTimetableFold = undefined;
     this.todayLearningGeneration++;
@@ -833,6 +887,7 @@ struct Home {
     this.hasTimetable = display !== undefined;
     this.timeline = timeline;
     void this.refreshTodayLearningTasks();
+    allEvents = CourseBlocks.display(allEvents);
     this.timetableEvents = allEvents;
     if (timeline) {
       const today = EasTimetable.mondayMsOf(this.nowTick);
@@ -895,7 +950,8 @@ struct Home {
       if (this.timeline) this.setTimelineMonday(this.timeline, EasTimetable.mondayMsOf(event.from));
       else this.timetableWeek = this.currentTimetable?.getWeekNumber(event.from) ?? 1;
       this.drawTimetableNow();
-      this.selectedCourse = this.timetableEvents.find((item: EasEventItem): boolean => item.id === id) ?? event;
+      this.selectedCourse = this.timetableEvents.find((item: EasEventItem): boolean =>
+        item.id === id || !!item.displayParts?.some((part: EasEventItem): boolean => part.id === id)) ?? event;
       this.courseColorEditing = false;
       this.courseSheetOpen = true;
       this.activeSheetVisible = true;
@@ -1237,12 +1293,13 @@ struct Home {
     this.summaryRequestGeneration++;
     const sheetGeneration: number = this.sheetRequestGeneration;
     const week: number = this.timetableWeek;
-    const ids: string[] = card === undefined ? [event.id] : card.eventIds.slice();
+    const ids: string[] = card === undefined ?
+      (event.displayParts?.map((part: EasEventItem): string => part.id) ?? [event.id]) : card.eventIds.slice();
     let confirmed: boolean = false;
     let deleted: boolean = false;
     try {
       const result = await this.getUIContext().getPromptAction().showDialog({
-        title: '确定要翘掉这节课吗？',
+        title: event.displayParts ? '确定要翘掉整段连堂课吗？' : '确定要翘掉这节课吗？',
         buttons: [
           { text: '我去上课', color: $r('app.color.hita_text_secondary') },
           { text: '我意已决', color: $r('app.color.hita_error') }
@@ -1710,12 +1767,41 @@ struct Home {
     }).catch(() => {});
   }
 
+  private async cropPhoto(uri: string, path: string, avatar: boolean, current: () => boolean): Promise<boolean> {
+    return PhotoCrop.write(uri, path, avatar, (preview, aspect) => {
+      return new Promise<CropBox | undefined>((resolve) => {
+        if (!current() || this.photoCropDialog) {
+          resolve(undefined);
+          return;
+        }
+        this.photoCropDialog = new CustomDialogController({
+          builder: PhotoCropDialog({
+            dismissCrop: (): void => { this.photoCropDialog?.close(); },
+            preview: preview, aspect: aspect, avatar: avatar,
+            frame: avatar ? 1 : this.timetableViewportW / this.timetableViewportH,
+            maskDepth: this.timetableMaskDepth,
+            finish: (box?: CropBox) => {
+              this.photoCropDialog = undefined;
+              resolve(current() ? box : undefined);
+            }
+          }),
+          customStyle: true, autoCancel: true, alignment: DialogAlignment.Center
+        });
+        try { this.photoCropDialog.open(); } catch (error) {
+          this.photoCropDialog = undefined;
+          throw new Error(String(error));
+        }
+      });
+    });
+  }
+
   private async pickTimetableBackground(video: boolean = false): Promise<void> {
     if (this.timetableBackgroundBusy) return;
     this.timetableBackgroundBusy = true;
     const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
     try {
-      const background = await TimetableBackgroundStore.pickAndSave(ctx, video);
+      const background = await TimetableBackgroundStore.pickAndSave(ctx, video,
+        (uri, path) => this.cropPhoto(uri, path, false, () => this.pageVisible));
       if (background === undefined) return;
       this.timetableVideoUri = '';
       this.timetableVideoFailed = false;
@@ -1815,12 +1901,13 @@ struct Home {
   }
 
   private openAcademicPanel(kind: number): void {
-    if (!this.canOpenSheet() || kind < 1 || kind > 6) {
+    if (!this.canOpenSheet() || kind < 1 || kind > 7) {
       return;
     }
     this.academicPanelKind = kind;
     this.academicPanelOpen = true;
     this.activeSheetVisible = true;
+    if (kind === 7) this.updateHomeKeyboardAvoidMode();
   }
 
   private onPendingLearningTaskChanged(): void { this.openPendingLearningTask(); }
@@ -2373,6 +2460,12 @@ struct Home {
     return HitaTagTone.BRAND;
   }
 
+  private static accountTitle(session: EasSession): string {
+    const name = session.name.trim();
+    if (name && !/^(?:null|undefined)$/i.test(name)) return name;
+    return session.stuId.trim() || session.username.trim() || '教务账号';
+  }
+
   private static campusName(campus: EasCampus): string {
     if (campus === EasCampus.SHENZHEN) {
       return '深圳校区';
@@ -2911,16 +3004,17 @@ struct Home {
       this.selectedNav = index;
     })
     .bindSheet($$this.activeSheetVisible, this.activeSheet(), CompatibleSheetMaterial.options({
-      height: this.backupSheetOpen || this.timetableEntry !== undefined ? SheetSize.MEDIUM :
+      height: this.backupSheetOpen || this.timetableEntry !== undefined || this.academicPanelKind === 7 ? SheetSize.MEDIUM :
         this.widgetBackgroundSheetOpen || this.importTimetableSheetOpen || this.academicPanelOpen || this.sessionWebVisible ? SheetSize.LARGE :
         SheetSize.FIT_CONTENT,
       // The first detent sets the opening height.
-      detents: this.backupSheetOpen || this.timetableEntry !== undefined ? [SheetSize.MEDIUM, SheetSize.LARGE] :
+      detents: this.backupSheetOpen || this.timetableEntry !== undefined || this.academicPanelKind === 7 ? [SheetSize.MEDIUM, SheetSize.LARGE] :
         this.widgetBackgroundSheetOpen || this.importTimetableSheetOpen || this.academicPanelOpen || this.sessionWebVisible ?
         [SheetSize.LARGE, SheetSize.MEDIUM] : undefined,
       scrollSizeMode: this.timetableEntry !== undefined || this.backupSheetOpen || this.widgetBackgroundSheetOpen || this.importTimetableSheetOpen || this.academicPanelOpen || this.sessionWebVisible ?
         ScrollSizeMode.CONTINUOUS : undefined,
-      keyboardAvoidMode: this.timetableEntry !== undefined ? SheetKeyboardAvoidMode.TRANSLATE_AND_SCROLL :
+      keyboardAvoidMode: this.academicPanelKind === 7 ? SheetKeyboardAvoidMode.TRANSLATE_AND_RESIZE :
+        this.timetableEntry !== undefined ? SheetKeyboardAvoidMode.TRANSLATE_AND_SCROLL :
         this.sessionSheetOpen ? (this.sessionWebVisible || this.editingCredentials ?
         SheetKeyboardAvoidMode.TRANSLATE_AND_SCROLL : SheetKeyboardAvoidMode.NONE) : undefined,
       dragBar: true,
@@ -2930,9 +3024,13 @@ struct Home {
       preferType: SheetType.BOTTOM,
       backgroundColor: COLOR_SURFACE,
       maskColor: $r('app.color.hita_sheet_mask'),
+      onWillDismiss: this.academicPanelKind === 7 ? (action: DismissSheetAction) => {
+        if (action.reason === DismissReason.PRESS_BACK && this.friendPanelBack?.()) return;
+        action.dismiss();
+      } : undefined,
       shouldDismiss: this.backupSheetOpen ? (sheetDismiss: SheetDismiss) => {
         if (!this.backupBusy) sheetDismiss.dismiss();
-      } : this.academicPanelOpen ? (sheetDismiss: SheetDismiss) => {
+      } : this.academicPanelOpen && this.academicPanelKind !== 7 ? (sheetDismiss: SheetDismiss) => {
         if (!this.learningBusy) sheetDismiss.dismiss();
       } : this.widgetBackgroundSheetOpen ? (sheetDismiss: SheetDismiss) => {
         this.confirmWidgetBackgroundDismiss(() => sheetDismiss.dismiss());
@@ -2967,6 +3065,7 @@ struct Home {
         const examsClosed: boolean = this.academicPanelOpen && this.academicPanelKind === 1;
         this.academicPanelOpen = false;
         this.academicPanelKind = 0;
+        this.friendPanelBack = undefined;
         this.learningBusy = false;
         this.widgetBackgroundDirty = false;
         this.widgetBackgroundBusy = false;
@@ -3220,12 +3319,19 @@ struct Home {
       } else if (this.academicPanelOpen && this.academicPanelKind === 5) {
         this.learningPanel(false);
       } else if (this.academicPanelOpen && this.academicPanelKind === 6) {
-        ShenzhenSelectionPage({
+        ShenzhenSelectionPanel({
           timetableId: this.timeline?.termAt(this.nowTick)?.id ?? this.timeline?.anchor.id ?? this.currentTimetable?.id ?? '',
           timetableCode: this.timeline ? this.timeline.termAt(this.nowTick)?.code ?? '' : this.currentTimetable?.code ?? '',
           calendarDay: this.dayKey,
           onClose: () => this.closeActiveSheet(),
           onSynced: () => { void this.refreshSummaries(true); }
+        }).width('100%').height('100%');
+      } else if (this.academicPanelOpen && this.academicPanelKind === 7) {
+        FriendTimetablePanel({
+          visible: this.activeSheetVisible && this.pageVisible,
+          defaultNickname: EasNicknameStore.shareName(this.nicknameProfiles, this.sessionInfo),
+          onBackReady: (handler: () => boolean) => { this.friendPanelBack = handler; },
+          onClose: () => this.closeActiveSheet()
         }).width('100%').height('100%');
       } else if (this.timetableDisplayOpen) {
         TimetableDisplaySettings({
@@ -4315,6 +4421,10 @@ struct Home {
               subtitle: this.importing ? '正在从教务系统同步' : '从教务系统同步当前学期', divider: true, onTap: () => {
                 this.openImportTimetableSheet();
               } });
+            HitaListRow({ symbol: $r('sys.symbol.person_2_fill'), title: '好友课表',
+              subtitle: '分享课表口令，查找共同空闲', divider: true, onTap: () => {
+                this.openAcademicPanel(7);
+              } });
             if (this.sessionInfo?.campus === EasCampus.SHENZHEN && !this.sessionInfo?.demoMode) {
               HitaListRow({ symbol: $r('sys.symbol.square_grid_2x2'), title: '选课预览',
                 subtitle: '提前查看下学期已选课程与排课', divider: true, onTap: () => {
@@ -4631,41 +4741,93 @@ struct Home {
       onSelect: () => { void this.selectAppearance(mode); } });
   }
 
+  private editNickname(): void {
+    if (this.nicknameDialog || !this.sessionSheetInfo || !this.sessionSheetOpen || !this.activeSheetVisible) return;
+    const profile = EasNicknameStore.profile(this.nicknameProfiles, this.sessionSheetInfo);
+    const generation = this.sheetRequestGeneration;
+    this.nicknameDialog = new CustomDialogController({
+      builder: EasNicknameDialog({
+        initial: profile,
+        academicName: EasNicknameStore.academicName(this.sessionSheetInfo),
+        dismiss: (): void => { this.nicknameDialog?.close(); },
+        finish: (): void => { this.nicknameDialog = undefined; },
+        onSave: (nickname: string): void => {
+          if (!this.sessionSheetOpen || !this.activeSheetVisible || this.sessionWebVisible ||
+            generation !== this.sheetRequestGeneration || EasAvatarStore.owner(this.sessionSheetInfo) !== profile.owner) {
+            this.nicknameDialog?.close();
+            return;
+          }
+          try {
+            const ctx = this.getUIContext().getHostContext() as common.Context;
+            this.nicknameProfiles = EasNicknameStore.save(ctx, profile.owner, nickname);
+            this.nicknameDialog?.close();
+          } catch (_) {
+            this.getUIContext().getPromptAction().showToast({ message: '昵称保存失败，请重试' });
+          }
+        }
+      }),
+      customStyle: true, autoCancel: true, alignment: DialogAlignment.Center
+    });
+    try { this.nicknameDialog.open(); } catch (_) {
+      this.nicknameDialog = undefined;
+    }
+  }
+
+  private async changeAvatar(): Promise<void> {
+    if (this.avatarBusy || !this.sessionSheetInfo) return;
+    const owner = EasAvatarStore.owner(this.sessionSheetInfo);
+    const generation = this.sheetRequestGeneration;
+    const current = (): boolean => this.sessionSheetOpen && this.activeSheetVisible && !this.sessionWebVisible &&
+      generation === this.sheetRequestGeneration && EasAvatarStore.owner(this.sessionSheetInfo) === owner;
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.avatarBusy = true;
+    try {
+      let reset = false;
+      if (EasAvatarStore.uri(this.avatarPaths, this.sessionSheetInfo)) {
+        try {
+          const choice = await this.getUIContext().getPromptAction().showActionMenu({
+            title: '更换头像',
+            buttons: [{ text: '从相册选择', color: COLOR_PRIMARY },
+              { text: '恢复默认头像', color: COLOR_PRIMARY }]
+          });
+          if (!current() || (choice.index !== 0 && choice.index !== 1)) return;
+          reset = choice.index === 1;
+        } catch (_) { return; }
+      }
+      if (reset) {
+        EasAvatarStore.remove(ctx, owner);
+      } else if (!await EasAvatarStore.pick(ctx, owner, current,
+        (uri, path) => this.cropPhoto(uri, path, true, current))) {
+        return;
+      }
+      this.avatarPaths = EasAvatarStore.list(ctx);
+    } catch (_) {
+      if (current()) this.getUIContext().getPromptAction().showToast({ message: '头像更新失败，请重试' });
+    } finally {
+      this.avatarBusy = false;
+    }
+  }
+
   @Builder
   userCard() {
     Row() {
-      Column() {
-        Text(this.sessionInfo === undefined ? '?' :
-          (this.sessionInfo.name.length > 0 ? this.sessionInfo.name.substring(0, 1) : 'U'))
-          .fontSize(HitaDesign.section)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.hita_on_primary'));
-      }
-      .width(USER_AVATAR_SIZE)
-      .height(USER_AVATAR_SIZE)
-      .borderRadius(USER_AVATAR_SIZE / 2)
-      .id('eas-account-avatar')
-      .backgroundColor(this.sessionInfo === undefined ? $r('app.color.hita_disabled_aab4c1') :
-        (this.sessionInfo.loginExpired ? $r('app.color.hita_error') : $r('app.color.hita_primary_fill')))
-      .justifyContent(FlexAlign.Center)
-      .alignItems(HorizontalAlign.Center);
+      AccountAvatar({ avatarId: 'eas-account-avatar',
+        inactive: this.sessionInfo === undefined || this.sessionInfo.loginExpired,
+        uri: EasAvatarStore.uri(this.avatarPaths, this.sessionInfo) })
       Column() {
         Text(this.sessionInfo === undefined ? '未登录教务' :
-          this.sessionInfo.demoMode ? '已登录' :
           this.sessionInfo.loginExpired ? '已过期教务' :
-          (this.sessionInfo.name.length > 0 ? this.sessionInfo.name :
-            (this.sessionInfo.username.length > 0 ? this.sessionInfo.username :
-              (this.sessionInfo.stuId.length > 0 ? this.sessionInfo.stuId : '已登录教务'))))
+          EasNicknameStore.displayOverride(this.nicknameProfiles, this.sessionInfo) ||
+            (this.sessionInfo.demoMode ? '已登录' : Home.accountTitle(this.sessionInfo)))
           .fontSize(HitaDesign.section)
           .fontWeight(FontWeight.Medium)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .fontColor(COLOR_TEXT_PRIMARY);
         Text(this.sessionInfo === undefined ? '点击进行教务登录' :
           this.sessionInfo.demoMode ? '本地数据' :
           this.sessionInfo.loginExpired ? Home.campusName(this.sessionInfo.campus) + ' · 点击重新登录' :
-          ((this.sessionInfo.stuId.length > 0 ? this.sessionInfo.stuId + '\n' : '') +
-            Home.campusName(this.sessionInfo.campus) +
-            (this.sessionInfo.school.length > 0 ? ' · ' + this.sessionInfo.school : '') +
-            (this.sessionInfo.major.length > 0 ? ' · ' + this.sessionInfo.major : '')))
+          Home.campusName(this.sessionInfo.campus))
           .fontSize(HitaDesign.caption)
           .fontColor(COLOR_TEXT_SECONDARY)
           .margin({ top: HitaDesign.space2xs })
@@ -4762,6 +4924,19 @@ struct Home {
 
   private async editCourse(event: EasEventItem): Promise<void> {
     if (this.skippingCourse) return;
+    const parts = event.displayParts;
+    if (parts) {
+      this.getUIContext().showTextPickerDialog({
+        range: parts.map((part: EasEventItem): string =>
+          '编辑 ' + EasTimeTools.printTime(part.from) + ' – ' + EasTimeTools.printTime(part.to)),
+        selected: 0, canLoop: false,
+        onAccept: (result: TextPickerResult) => {
+          const part = parts[Number(result.index)];
+          if (part && this.courseSheetOpen && this.selectedCourse?.id === event.id) void this.editCourse(part);
+        }
+      });
+      return;
+    }
     await this.closeCourseSheetBeforeSkip();
     if (!this.pageVisible) return;
     this.returningFromCourseEditor = true;
@@ -4874,18 +5049,28 @@ struct Home {
           Column() {
             Text(this.sessionDemoVisible ? '使用本地数据' : '教务认证')
               .fontSize(HitaDesign.title)
+              .maxFontSize(HitaDesign.title)
+              .minFontSize(HitaDesign.body)
+              .maxLines(1)
               .fontWeight(FontWeight.Medium)
               .fontColor(COLOR_TEXT_PRIMARY);
             Text(this.sessionDemoVisible ? '载入内置课表与示例数据' :
               this.sessionSheetInfo === undefined ? '请登录教务账号以继续' :
                 this.sessionSheetInfo.demoMode ? '当前账号' : '当前教务会话')
               .fontSize(HitaDesign.caption)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
               .fontColor(COLOR_TEXT_SECONDARY)
               .margin({ top: HitaDesign.space2xs });
           }
           .layoutWeight(1)
           .alignItems(HorizontalAlign.Start);
 
+          if (!this.sessionDemoVisible && !this.sessionSheetLoading && this.sessionSheetInfo !== undefined) {
+            HeaderActionButton({ label: '更改头像', onTap: () => { void this.changeAvatar(); } })
+              .margin({ right: HitaDesign.spaceXs })
+            HeaderActionButton({ label: '修改昵称', onTap: () => this.editNickname() })
+          }
         }
         .width('100%')
         .alignItems(VerticalAlign.Center);
@@ -4943,32 +5128,34 @@ struct Home {
           .margin({ top: HitaDesign.spaceMd });
         } else if (this.sessionSheetInfo !== undefined) {
           Row() {
-            Stack() {
-              Text(this.sessionSheetInfo.name.length > 0 ?
-                this.sessionSheetInfo.name.substring(0, 1) : 'U')
-                .fontSize(HitaDesign.section)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.hita_on_primary'));
+            Stack({ alignContent: Alignment.BottomEnd }) {
+              AccountAvatar({ avatarId: 'eas-sheet-avatar',
+                inactive: this.sessionSheetInfo.loginExpired,
+                uri: EasAvatarStore.uri(this.avatarPaths, this.sessionSheetInfo) })
+              Stack() {
+                SymbolGlyph($r('sys.symbol.pencil_line'))
+                  .fontSize(HitaDesign.iconXs)
+                  .fontColor([COLOR_PRIMARY]);
+              }
+              .width(HitaDesign.iconMd)
+              .height(HitaDesign.iconMd)
+              .backgroundColor(COLOR_CARD)
+              .borderRadius(HitaDesign.iconMd / 2)
+              .alignContent(Alignment.Center);
             }
-            .width(USER_AVATAR_SIZE)
-            .height(USER_AVATAR_SIZE)
-            .borderRadius(USER_AVATAR_SIZE / 2)
-            .backgroundColor($r('app.color.hita_primary_fill'))
-            .alignContent(Alignment.Center);
+            .accessibilityGroup(true)
+            .accessibilityText('更换教务头像')
+            .onClick(() => { void this.changeAvatar(); });
             Column() {
-              Text(this.sessionSheetInfo.demoMode ? '本地账号' :
-                this.sessionSheetInfo.name.length > 0 ? this.sessionSheetInfo.name :
-                (this.sessionSheetInfo.stuId.length > 0 ? this.sessionSheetInfo.stuId : '教务账号'))
+              Text(EasNicknameStore.displayOverride(this.nicknameProfiles, this.sessionSheetInfo) ||
+                (this.sessionSheetInfo.demoMode ? '本地账号' : Home.accountTitle(this.sessionSheetInfo)))
                 .fontSize(HitaDesign.body)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(COLOR_TEXT_PRIMARY)
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis });
               Text(this.sessionSheetInfo.demoMode ? '本地数据' :
-                Home.campusName(this.sessionSheetInfo.campus) +
-                  (this.sessionSheetInfo.campus !== EasCampus.SHENZHEN ?
-                    (this.sessionSheetInfo.stutype === EasStudentType.GRAD ? ' · 研究生' : ' · 本科') : '') +
-                  (this.sessionSheetInfo.stuId.length > 0 ? ' · ' + this.sessionSheetInfo.stuId : ''))
+                Home.campusName(this.sessionSheetInfo.campus))
                 .fontSize(HitaDesign.caption)
                 .fontColor(COLOR_TEXT_SECONDARY)
                 .margin({ top: HitaDesign.space2xs });

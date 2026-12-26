@@ -41,8 +41,10 @@ export class ShenzhenSelectionSync {
       if (event.type === EasEventType.CLASS) occupied.add(TimetableUpdateDiff.keyOf(event));
     }
     // 教学班标识只用于匹配预览科目，不拿它当本地数据库主键。
+    const used: number[] = [];
     const subjects = new Map<string, EasTermSubject>();
     for (const subject of saved ? await db.getSubjectsOfTimetable(table.id, true) : []) {
+      used.push(subject.color);
       if (subject.key) subjects.set(subject.key, subject);
     }
     const prefix = 'SZ-SELECT:' + term.getCode() + ':';
@@ -59,6 +61,7 @@ export class ShenzhenSelectionSync {
           if (!rows.length || rows.some((e: EasEventItem) => e.type !== EasEventType.CLASS ||
             e.from < table.startTime || e.to > preview.table.endTime || occupied.has(TimetableUpdateDiff.keyOf(e)))) continue;
           legacySubjects.push(subject);
+          used.push(subject.color);
           legacyEvents.push(...rows);
           subjects.set(subject.key, subject);
           for (const event of rows) occupied.add(TimetableUpdateDiff.keyOf(event));
@@ -85,7 +88,8 @@ export class ShenzhenSelectionSync {
         subject.name = course.name;
         subject.code = course.code;
         subject.credit = course.credits;
-        subject.color = event.color;
+        subject.color = EasTermSubject.nextColor(used);
+        used.push(subject.color);
         subjects.set(key, subject);
         additions.push(subject);
       }
@@ -98,7 +102,9 @@ export class ShenzhenSelectionSync {
     if (!inserts.length && !legacyEvents.length && !linkLocal) return '已排课课程均在时间表中，保留本地修改';
     table.endTime = Math.max(previousEnd, preview.table.endTime);
     await db.syncSelectionTerm({ source, target: table, create: !saved, previousEnd, subjects: additions, inserts,
-      legacySubjects, legacyEvents, base: saved ? [] : TimetableUpdateDiff.baseOf(preview.events) });
+      expectedClasses: existing.filter((event: EasEventItem): boolean => event.type === EasEventType.CLASS),
+      // 追加的课次同样记录导入基准，用户删除后再次同步不能把它补回来。
+      legacySubjects, legacyEvents, base: TimetableUpdateDiff.baseOf(saved ? inserts : preview.events) }, stillActive);
     if (!inserts.length) return legacyEvents.length ? '已将旧版同步的课程移到' + table.name : '已接入该学期课表';
     return '已添加 ' + addedCourses.size.toString() + ' 门课程，共 ' + inserts.length.toString() + ' 个课次' +
       (preview.incomplete.length ? '，跳过 ' + preview.incomplete.length.toString() + ' 门排课不完整的课程' : '');

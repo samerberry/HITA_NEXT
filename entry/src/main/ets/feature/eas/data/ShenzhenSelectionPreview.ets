@@ -1,5 +1,4 @@
-import { EasEventItem, EasTimePeriodInDay, EasTimetable, WEEK_MILLIS } from '../../../common/model/timetable/TimetableModels';
-import { CourseColorModel } from '../../timetable/views/CourseColorModel';
+import { EasTermSubject, EasEventItem, EasTimePeriodInDay, EasTimetable, WEEK_MILLIS } from '../../../common/model/timetable/TimetableModels';
 import { EasTermItem } from '../model/EasModels';
 import { ShenzhenSelectedCourse } from './ShenzhenWebTimetableParser';
 
@@ -97,11 +96,12 @@ export class ShenzhenSelectionPreview {
     result.defaultSchedule = schedule.length === 0 || schedule.some((period: EasTimePeriodInDay, i: number): boolean =>
       period.getLengthInMinutes() <= 0 || (i > 0 && period.from.before(schedule[i - 1].to)));
     if (!result.defaultSchedule) table.scheduleStructure = schedule;
+    const used: number[] = [];
     let maxWeek = 0;
     for (let i = 0; i < courses.length; i++) {
       const course = courses[i];
       result.credits += course.credits;
-      const color = CourseColorModel.toColor(211 + i * 137, 0.72, 0.78);
+      const color = EasTermSubject.nextColor(used);
       const events: EasEventItem[] = [];
       for (const line of course.lines) {
         const meetings = meetingEvents(line, course, table, color);
@@ -119,6 +119,7 @@ export class ShenzhenSelectionPreview {
       for (const event of events) {
         maxWeek = Math.max(maxWeek, Math.floor((event.from - table.startTime) / WEEK_MILLIS) + 1);
       }
+      used.push(color);
       result.events.push(...events);
     }
     result.credits = Number(result.credits.toFixed(2));

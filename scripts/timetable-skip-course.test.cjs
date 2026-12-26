@@ -359,12 +359,12 @@ function refreshHarness() {
     ${slice(home, '  async refreshSummaries(', '  private classReminderSubtitle()')}
   }`;
   const page = new Function('table', 'state', 'RdbHelper', 'EasSessionStore', 'TimetableResolver',
-    'TimetableSelectionStore', 'EasEventType', 'DAY_MS', 'NextClassWidgetService', 'CalendarSyncStore',
+    'TimetableSelectionStore', 'EasEventType', 'DAY_MS', 'NextClassWidgetService', 'CalendarSyncStore', 'CourseBlocks',
     compile(code) + '; return new Home();')(
     table, state, { getInstance: () => rdb }, { getInstance: () => ({ loadPreferred: async () => undefined }) },
     { getRecent: async () => table, getReal: async () => table },
     { getInstance: () => ({ load: async () => 'table' }) }, { EXAM: 'EXAM' }, 86400000, { scheduleRefresh() {} },
-    { getInstance: () => ({ enabled: async () => false }) });
+    { getInstance: () => ({ enabled: async () => false }) }, { display: events => events });
   return { page, state };
 }
 
@@ -394,4 +394,17 @@ test('an in-flight refresh cannot resurrect a skipped class or interrupt its ani
   await page.refreshSummaries(true);
   assert.deepEqual(page.timetableEvents, []);
   assert.equal(state.redraws, 1);
+});
+
+test('skipping a joined course from Today confirms the whole block and removes only its members', async () => {
+  const {page, state, course} = harness();
+  page.currentTab = 0;
+  course.displayParts = [{id:'lesson'}, {id:'second'}];
+  const pending = page.confirmSkipCourse(course);
+  await flush();
+  assert.match(state.dialogs[0].title, /整段连堂课/);
+  assert.deepEqual(state.writes, [[['lesson','second'], 'table']]);
+  page.disappear();
+  await pending;
+  assert.deepEqual(page.timetableEvents.map(e => e.id), ['next-week','exam']);
 });

@@ -152,7 +152,7 @@ export class EasTimetableImporter {
           result.message = '当前课表已关联其他教务学期，不能合并';
           return result;
         } else {
-          const owner: EasTimetable | undefined = await rdb.getTimetableByEasCode(code);
+          const owner: EasTimetable | undefined = await rdb.getTimetableByEasCode(code, true);
           if (owner !== undefined) {
             result.message = '这个学期已有教务课表“' + owner.name + '”，请直接重新导入';
             return result;
@@ -199,7 +199,7 @@ export class EasTimetableImporter {
       if (target !== undefined) {
         overlay = await EasTimetableImporter.overlay(rdb, plan);
       } else if (plan.replaceCourses) {
-        outcome = await EasTimetableImporter.reimport(rdb, plan, confirm);
+        outcome = await EasTimetableImporter.reimport(rdb, plan, confirm, provider.importWarnings.length > 0);
         if (outcome === EasReimportOutcome.CANCELLED) {
           result.cancelled = true;
           result.message = '已取消导入';
@@ -214,7 +214,7 @@ export class EasTimetableImporter {
       }
       const timetable: EasTimetable = plan.timetable;
       result.timetable = timetable;
-      const readback: EasEventItem[] = await rdb.getEventsOfTimetable(timetable.id);
+      const readback: EasEventItem[] = await rdb.getEventsOfTimetable(timetable.id, true);
       result.eventCount = readback.length;
       hilog.info(DOMAIN, TAG, 'RDB readback timetable=%{public}s subjects/events=%{public}d',
         timetable.id, readback.length);
@@ -287,7 +287,7 @@ export class EasTimetableImporter {
           result.message = '当前课表已关联其他教务学期，不能合并';
           return result;
         } else {
-          const owner: EasTimetable | undefined = await rdb.getTimetableByEasCode(code);
+          const owner: EasTimetable | undefined = await rdb.getTimetableByEasCode(code, true);
           if (owner !== undefined) {
             result.message = '这个学期已有教务课表“' + owner.name + '”，请直接重新导入';
             return result;
@@ -320,7 +320,7 @@ export class EasTimetableImporter {
       }
       const timetable: EasTimetable = plan.timetable;
       result.timetable = timetable;
-      const readback: EasEventItem[] = await rdb.getEventsOfTimetable(timetable.id);
+      const readback: EasEventItem[] = await rdb.getEventsOfTimetable(timetable.id, true);
       result.eventCount = readback.length;
       if (readback.length === 0) {
         result.message = '课表保存失败，请重试';
@@ -415,7 +415,7 @@ export class EasTimetableImporter {
     if (await store.loadSeen(timetable.id) === fingerprint) {
       return undefined;
     }
-    const local: EasEventItem[] = await rdb.getEventsOfTimetable(timetable.id);
+    const local: EasEventItem[] = await rdb.getEventsOfTimetable(timetable.id, true);
     const merge: TimetableMergePlan = TimetableUpdateDiff.merge(plan.timetable.startTime, local,
       TimetableUpdateDiff.baseMap(recorded), plan.events);
     hilog.info(DOMAIN, TAG, 'timetable update check term=%{public}s changes=%{public}d',
@@ -426,7 +426,7 @@ export class EasTimetableImporter {
       await store.saveSeen(timetable.id, fingerprint);
       return undefined;
     }
-    const existing: Set<string> = new Set<string>((await rdb.getSubjectsOfTimetable(timetable.id))
+    const existing: Set<string> = new Set<string>((await rdb.getSubjectsOfTimetable(timetable.id, true))
       .map((subject: EasTermSubject): string => subject.id));
     const update: EasTimetableUpdate = new EasTimetableUpdate();
     update.timetable = timetable;
@@ -517,36 +517,49 @@ export class EasTimetableImporter {
    * 只有 confirm 同意才按教务课表整体重建。
    */
   private static async reimport(rdb: RdbHelper, plan: EasImportPlan,
-    confirm?: EasReimportConfirm): Promise<EasReimportOutcome> {
+    confirm?: EasReimportConfirm, incomplete: boolean = false): Promise<EasReimportOutcome> {
     const id: string = plan.timetable.id;
     const saved: EasTimetable | undefined = await rdb.getTimetableById(id, true);
-    if ((await rdb.getEventsOfTimetable(id)).every((event: EasEventItem): boolean => event.type !== EasEventType.CLASS)) {
-      // 本地没有课程，没有要保留的修改。
-      await EasTimetableImporter.savePlan(rdb, plan);
+    const classes = (await rdb.getEventsOfTimetable(id, true)).filter((event: EasEventItem): boolean =>
+      event.type === EasEventType.CLASS);
+    const recorded: EasImportBaseEntry[] = await rdb.getImportBase(id);
+    // 有导入基准时，空课表也可能是用户主动删除了所有课次。
+    if (!classes.length && !recorded.length) {
+      await EasTimetableImporter.savePlan(rdb, plan, classes);
       return EasReimportOutcome.FRESH;
     }
-    const recorded: EasImportBaseEntry[] = await rdb.getImportBase(id);
     const reason: string = recorded.length === 0 ? '这张课表是旧版本导入的，分不清哪些课你改过。' :
       saved === undefined || !EasTimetableImporter.sameSchedule(saved.scheduleStructure,
         plan.timetable.scheduleStructure) ? '节次时间和这张课表不一样。' : '';
     if (reason.length > 0) {
+      if (incomplete) throw new Error('课表未完整读取，已停止重建课表');
       if (confirm === undefined) {
         return EasReimportOutcome.NEEDS_CONFIRM;
       }
       if (!await confirm.replaceAll(reason + '继续会按教务课表重建全部课程，你添加、修改和翘掉的课都会恢复成教务版本。')) {
         return EasReimportOutcome.CANCELLED;
       }
-      await EasTimetableImporter.savePlan(rdb, plan);
+      await EasTimetableImporter.savePlan(rdb, plan, classes);
       return EasReimportOutcome.REPLACED;
     }
     const current: EasTimetable = saved as EasTimetable;
     if (current.startTime !== plan.timetable.startTime) {
+      if (incomplete) throw new Error('课表未完整读取，已停止重建课表');
       // 开学日期改了：先把课程和导入基准一起平移，再在同一时间轴上合并。
       await rdb.shiftTimetableStart(id, current.startTime, current.endTime, plan.timetable.startTime);
     }
-    const base: Map<string, string> = TimetableUpdateDiff.baseMap(await rdb.getImportBase(id));
-    const local: EasEventItem[] = await rdb.getEventsOfTimetable(id);
+    const prior = current.startTime === plan.timetable.startTime ? recorded : await rdb.getImportBase(id);
+    const base: Map<string, string> = TimetableUpdateDiff.baseMap(prior);
+    const local: EasEventItem[] = await rdb.getEventsOfTimetable(id, true);
     const merge: TimetableMergePlan = TimetableUpdateDiff.merge(plan.timetable.startTime, local, base, plan.events);
+    if (incomplete) {
+      // 补充课表暂时缺失时保留原课次及其基准，待下次完整同步再判断退课。
+      merge.deletes = [];
+      const received = TimetableUpdateDiff.baseMap(merge.base);
+      for (const entry of prior) {
+        if (!received.has(TimetableUpdateDiff.slotKey(entry.name, entry.from, entry.to))) merge.base.push(entry);
+      }
+    }
     const edits: TimetableMergePlan = TimetableUpdateDiff.userEdits(plan.timetable.startTime, local, base,
       plan.events);
     let outcome: EasReimportOutcome = EasReimportOutcome.MERGED;
@@ -554,7 +567,7 @@ export class EasTimetableImporter {
       merge.updates = merge.updates.concat(edits.updates);
       outcome = EasReimportOutcome.EDITS_UPDATED;
     }
-    const existing: Set<string> = new Set<string>((await rdb.getSubjectsOfTimetable(id))
+    const existing: Set<string> = new Set<string>((await rdb.getSubjectsOfTimetable(id, true))
       .map((subject: EasTermSubject): string => subject.id));
     const newSubjects: EasTermSubject[] = plan.subjects.filter((subject: EasTermSubject): boolean =>
       !existing.has(subject.id) && merge.inserts.some((event: EasEventItem): boolean => event.subjectId === subject.id));
@@ -572,7 +585,7 @@ export class EasTimetableImporter {
     const local: EasEventItem[] = await rdb.getEventsOfTimetable(id, true);
     const merge: TimetableMergePlan = TimetableUpdateDiff.overlay(local, plan.events);
     const saved: Map<string, EasTermSubject> = new Map<string, EasTermSubject>();
-    for (const subject of await rdb.getSubjectsOfTimetable(id)) {
+    for (const subject of await rdb.getSubjectsOfTimetable(id, true)) {
       saved.set(subject.id, subject);
     }
     const subjects: EasTermSubject[] = plan.subjects.filter((subject: EasTermSubject): boolean => {
@@ -596,9 +609,9 @@ export class EasTimetableImporter {
   }
 
   /** 按教务课表写入；已有课表时替换全部课程。 */
-  private static async savePlan(rdb: RdbHelper, plan: EasImportPlan): Promise<void> {
+  private static async savePlan(rdb: RdbHelper, plan: EasImportPlan, expectedLocal?: EasEventItem[]): Promise<void> {
     await rdb.saveImportedTimetable(plan.timetable, plan.subjects, plan.events, plan.replaceCourses,
-      TimetableUpdateDiff.baseOf(plan.events));
+      TimetableUpdateDiff.baseOf(plan.events), expectedLocal);
   }
 
   private static sameSchedule(a: EasTimePeriodInDay[], b: EasTimePeriodInDay[]): boolean {
@@ -610,7 +623,7 @@ export class EasTimetableImporter {
     courses: EasCourseItem[], schedule: EasTimePeriodInDay[], startTimeMs: number,
     target?: EasTimetable): Promise<EasImportPlan> {
     const code: string = EasTimetableImporter.timetableCode(session, term);
-    let timetable: EasTimetable | undefined = target !== undefined ? target : await rdb.getTimetableByEasCode(code);
+    let timetable: EasTimetable | undefined = target !== undefined ? target : await rdb.getTimetableByEasCode(code, true);
     const replaceCourses: boolean = timetable !== undefined;
     if (timetable === undefined) {
       timetable = new EasTimetable();
@@ -631,7 +644,7 @@ export class EasTimetableImporter {
     timetable.endTime = timetable.startTime + maxWeek * 7 * 24 * 60 * 60 * 1000 - 1;
     timetable.createdAt = Date.now();
     timetable.scheduleStructure = schedule.length > 0 ? schedule : EasTimetableImporter.scheduleStructure(session.campus);
-    const subjects: EasTermSubject[] = await rdb.getSubjectsOfTimetable(timetable.id);
+    const subjects: EasTermSubject[] = await rdb.getSubjectsOfTimetable(timetable.id, true);
     let validCourseCount: number = 0;
     let savedEventCount: number = 0;
     // 教务会把多位教师/多个教室同时段授课的同一门课拆成多条，同名同时段只保留一个课次。
@@ -662,6 +675,7 @@ export class EasTimetableImporter {
       }
       if (subject === undefined) {
         subject = new EasTermSubject();
+        subject.color = EasTermSubject.nextColor(subjects.map((s: EasTermSubject): number => s.color));
         subject.timetableId = timetable.id;
         subject.name = course.name;
         subject.code = course.code;
@@ -680,9 +694,12 @@ export class EasTimetableImporter {
         }
       }
       const weeks: number[] = dated ? [1] : course.weekNumbers;
+      if (!weeks.length) throw new Error('课程排课信息不完整，已停止导入');
       for (let w: number = 0; w < weeks.length; w++) {
         const week: number = weeks[w];
-        if (!Number.isInteger(week) || week < 1 || week > maxWeek) continue;
+        if (!Number.isInteger(week) || week < 1 || week > maxWeek) {
+          throw new Error('课程排课信息不完整，已停止导入');
+        }
         let timestamps: number[];
         if (freeTime) {
           const date: Date = new Date(dated ? scheduledMs : timetable.startTime);
@@ -725,6 +742,7 @@ export class EasTimetableImporter {
     if (courses.length > 0 && validCourseCount === 0) {
       throw new Error('课表已获取，但课程节次无法解析');
     }
+    if (validCourseCount !== courses.length) throw new Error('课程排课信息不完整，已停止导入');
     if (validCourseCount > 0 && savedEventCount === 0) {
       throw new Error('课表已解析，但本地没有写入任何课次');
     }

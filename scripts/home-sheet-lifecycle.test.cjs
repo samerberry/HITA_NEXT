@@ -121,7 +121,7 @@ function harness() {
       async checkSessionStatus(session) { state.checks.push(session); return state.verify(session); }
     }, class {}, Status, { clear: async () => { state.webCleared++; } },
     { FIT_CONTENT: 'fit', MEDIUM: 'medium', LARGE: 'large' }, { CONTINUOUS: 'continuous' },
-    { TRANSLATE_AND_SCROLL: 'translate-and-scroll', NONE: 'none' }, { spaceLg: 24 }, { GRAD: 'GRAD' },
+    { TRANSLATE_AND_SCROLL: 'translate-and-scroll', TRANSLATE_AND_RESIZE: 'translate-and-resize', NONE: 'none' }, { spaceLg: 24 }, { GRAD: 'GRAD' },
     { clearShenzhenLogin: async () => { state.cardCleared++; } });
   return { page, state };
 }
@@ -456,6 +456,24 @@ test('campus notice is reachable before selecting a campus and normal login open
   assert.doesNotMatch(account, /label: '使用本地数据'/);
   assert.match(account, /Text\(this\.sessionSheetInfo\.demoMode \? '本地数据'/);
   assert.match(home, /this\.sessionInfo\.demoMode \? '本地数据'/);
+});
+
+test('friend timetable opens at medium height, avoids the keyboard and restores the dock policy on dismissal', () => {
+  const { page, state } = harness();
+  page.openAcademicPanel(7);
+  const layout = page.sheetLayout();
+  assert.equal(layout.height, 'medium');
+  assert.deepEqual(layout.detents, ['medium', 'large']);
+  assert.equal(layout.keyboardAvoidMode, 'translate-and-resize');
+  assert.equal(state.keyboardModes.at(-1), 'offset');
+  page.friendPanelBack = () => true;
+  page.willDisappear();
+  page.didDisappear();
+  assert.equal(page.friendPanelBack, undefined);
+  assert.equal(state.keyboardModes.at(-1), 'none');
+  page.openAcademicPanel(6);
+  assert.equal(page.sheetLayout().height, 'large');
+  assert.equal(page.sheetLayout().keyboardAvoidMode, undefined);
 });
 
 test('the account panel stays compact and does not change Home keyboard avoidance', async () => {

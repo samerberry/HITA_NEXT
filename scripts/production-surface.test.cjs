@@ -241,6 +241,11 @@ test('timetable parsing retains week expansion and metadata lookup', () => {
   assert.equal(result[0].weekNumbers.length, 16);
   // Shenzhen's week bitset reserves index zero, matching the Android parser.
   assert.deepEqual(result[1].weekNumbers, [1]);
+  const ok = { KSJC: 1, JSJC: 2, XQJ: 1, ZC: '1-4', KCMC: 'Math' };
+  for (const bad of [{ ZC: '1-2,8-4' }, { JSJC: 0 }, { XQJ: 8 }, { KSJC: 1.5 }]) {
+    assert.equal(parser.parseShenzhenWebTimetable([ok, { ...ok, KCMC:'Art', ...bad }]), undefined);
+  }
+  assert.equal(parser.parseShenzhenWebTimetable([ok, {}, { KCMC: '备注' }]).length, 1);
   assert.equal(parser.parseShenzhenWebTimetable('invalid', []), undefined);
   assert.equal(parser.testShenzhenTimetableParser, undefined);
 });
@@ -275,8 +280,10 @@ test('the window fills the status bar instead of leaving a white top inset', () 
   const systemInsets = fs.readFileSync(path.join(etsRoot, 'common/theme/StatusBarInset.ets'), 'utf8');
   assert.match(systemInsets, /NAV_BAR_INSET_FALLBACK: number = 28;/);
   assert.match(ability, /AppStorage\.setOrCreate\(NAV_BAR_INSET_KEY, Math\.max\(NAV_BAR_INSET_FALLBACK, bottomVp\)\)/);
-  // The school Web and Shenzhen credential editor use system keyboard avoidance.
-  assert.match(home, /setKeyboardAvoidMode\(\s*this\.sessionSheetOpen && \(this\.sessionWebVisible \|\| this\.editingCredentials\) \? KeyboardAvoidMode\.OFFSET : KeyboardAvoidMode\.NONE\)/);
+  // Login and friend timetable inputs must remain above the keyboard.
+  assert.match(home, /const loginInput = this\.sessionSheetOpen && \(this\.sessionWebVisible \|\| this\.editingCredentials\)/);
+  assert.match(home, /const friendInput = this\.activeSheetVisible && this\.academicPanelKind === 7/);
+  assert.match(home, /setKeyboardAvoidMode\(friendInput \|\| loginInput \? KeyboardAvoidMode\.OFFSET : KeyboardAvoidMode\.NONE\)/);
   assert.match(home, /setKeyboardAvoidMode\(KeyboardAvoidMode\.OFFSET\)/);
   assert.match(home, /SafeAreaType\.KEYBOARD/);
   assert.match(home, /padding\(\{ top: this\.statusBarInset \}\)/);

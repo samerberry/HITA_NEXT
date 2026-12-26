@@ -1,3 +1,4 @@
+import { CropWriter } from '../../../common/util/PhotoCrop';
 import { common } from '@kit.AbilityKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { media } from '@kit.MediaKit';
@@ -42,7 +43,8 @@ export class TimetableBackgroundStore {
   }
 
   // Publish only after copying and decoding succeeds; cancellation leaves the old wallpaper intact.
-  static async pickAndSave(context: common.UIAbilityContext, video: boolean = false): Promise<TimetableBackground | undefined> {
+  static async pickAndSave(context: common.UIAbilityContext, video: boolean = false,
+    crop?: CropWriter): Promise<TimetableBackground | undefined> {
     const options = new picker.PhotoSelectOptions();
     options.MIMEType = video ? picker.PhotoViewMIMETypes.VIDEO_TYPE : picker.PhotoViewMIMETypes.IMAGE_TYPE;
     options.maxSelectNumber = 1;
@@ -50,17 +52,24 @@ export class TimetableBackgroundStore {
     if (!picked || !picked.photoUris || picked.photoUris.length === 0) return undefined;
     const base = context.filesDir + '/timetable-background-' + Date.now().toString();
     const next = new TimetableBackground();
-    next.imagePath = base + '.jpg';
+    next.imagePath = base + (!video && crop ? '.webp' : '.jpg');
     next.videoPath = video ? base + '.video' : '';
     const temporaryManifest = context.filesDir + MANIFEST + '.tmp';
     try {
-      const source = await fileIo.open(picked.photoUris[0], fileIo.OpenMode.READ_ONLY);
-      try {
-        const target = await fileIo.open(video ? next.videoPath : next.imagePath,
-          fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-        try { await fileIo.copyFile(source.fd, target.fd); } finally { await fileIo.close(target); }
-      } finally { await fileIo.close(source); }
-      if (video) await TimetableBackgroundStore.createCover(next);
+      if (!video && crop) {
+        if (!await crop(picked.photoUris[0], next.imagePath)) {
+          TimetableBackgroundStore.deleteFile(next.imagePath);
+          return undefined;
+        }
+      } else {
+        const source = await fileIo.open(picked.photoUris[0], fileIo.OpenMode.READ_ONLY);
+        try {
+          const target = await fileIo.open(video ? next.videoPath : next.imagePath,
+            fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+          try { await fileIo.copyFile(source.fd, target.fd); } finally { await fileIo.close(target); }
+        } finally { await fileIo.close(source); }
+        if (video) await TimetableBackgroundStore.createCover(next);
+      }
       const previous = TimetableBackgroundStore.load(context);
       const manifest = fileIo.openSync(temporaryManifest,
         fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);

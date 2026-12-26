@@ -82,6 +82,7 @@ interface SelectionTermWrite {
   inserts: EasEventItem[];
   legacySubjects: EasTermSubject[];
   legacyEvents: EasEventItem[];
+  expectedClasses: EasEventItem[];
   base: EasImportBaseEntry[];
 }
 
@@ -401,12 +402,27 @@ export class RdbHelper {
     };
   }
 
+  private static async assertClassesUnchanged(transaction: relationalStore.Transaction, timetableId: string,
+    expectedLocal: EasEventItem[]): Promise<void> {
+    const current: EasEventItem[] = RdbHelper.readRows(await transaction.query(
+      new relationalStore.RdbPredicates('events').equalTo('timetableId', timetableId)
+        .equalTo('type', EasEventType.CLASS)), RdbHelper.eventMapper, true);
+    const expected: Map<string, EasEventItem> = new Map<string, EasEventItem>();
+    for (const item of expectedLocal) expected.set(item.id, item);
+    if (current.length !== expected.size || current.some((item: EasEventItem): boolean => {
+      const before: EasEventItem | undefined = expected.get(item.id);
+      return before === undefined || RdbHelper.occurrenceChanged(before, item);
+    })) {
+      throw new Error(RdbHelper.STALE_MERGE);
+    }
+  }
+
   /**
    * Publish a complete import together; re-importing courses must retain exams and other events.
    * The school version of the imported classes becomes the base for later merge updates.
    */
   async saveImportedTimetable(timetable: EasTimetable, subjects: EasTermSubject[], events: EasEventItem[],
-    replaceCourses: boolean, base: EasImportBaseEntry[] = []): Promise<void> {
+    replaceCourses: boolean, base: EasImportBaseEntry[] = [], expectedLocal?: EasEventItem[]): Promise<void> {
     if (timetable.id.length === 0 || !Number.isFinite(timetable.startTime) ||
       !Number.isFinite(timetable.endTime) || timetable.endTime <= timetable.startTime || events.length === 0 ||
       subjects.some((subject: EasTermSubject): boolean => subject.timetableId !== timetable.id) ||
@@ -418,6 +434,9 @@ export class RdbHelper {
     let finalEnd: number = timetable.endTime;
     await this.writeTransaction(async (transaction: relationalStore.Transaction): Promise<void> => {
       if (replaceCourses) {
+        if (expectedLocal !== undefined) {
+          await RdbHelper.assertClassesUnchanged(transaction, timetable.id, expectedLocal);
+        }
         const changed: number = await transaction.update(RdbHelper.timetableValues(timetable),
           new relationalStore.RdbPredicates('timetable').equalTo('id', timetable.id));
         if (changed !== 1) throw new Error('Timetable no longer exists');
@@ -455,7 +474,7 @@ export class RdbHelper {
   }
 
   /** 一次提交新学期和旧版追加的选课，保留旧课次 ID、颜色、手动修改及关联任务。 */
-  async syncSelectionTerm(plan: SelectionTermWrite): Promise<void> {
+  async syncSelectionTerm(plan: SelectionTermWrite, stillActive: () => boolean): Promise<void> {
     const source = plan.source;
     const target = plan.target;
     if (!target.code.startsWith('SHENZHEN:') || target.startTime <= 0 || target.endTime <= target.startTime ||
@@ -465,6 +484,7 @@ export class RdbHelper {
       throw new Error('Invalid selection sync');
     }
     await this.writeTransaction(async (tx: relationalStore.Transaction): Promise<void> => {
+      if (!stillActive()) throw new Error(RdbHelper.STALE_MERGE);
       const from = new relationalStore.RdbPredicates('timetable').equalTo('id', source.id)
         .equalTo('code', source.code).equalTo('startTime', source.startTime).equalTo('endTime', source.endTime);
       const origin = await tx.query(from, ['id']);
@@ -478,6 +498,7 @@ export class RdbHelper {
         } finally { owners.close(); }
         if (await tx.insert('timetable', RdbHelper.timetableValues(target)) < 0) throw new Error('Term insert failed');
       } else {
+        await RdbHelper.assertClassesUnchanged(tx, target.id, plan.expectedClasses);
         const changed = await tx.update({ endTime: target.endTime }, new relationalStore.RdbPredicates('timetable')
           .equalTo('id', target.id).equalTo('code', target.code).equalTo('startTime', target.startTime)
           .equalTo('endTime', plan.previousEnd));
@@ -494,9 +515,13 @@ export class RdbHelper {
         }
         const rows = RdbHelper.readRows(await tx.query(new relationalStore.RdbPredicates('events')
           .equalTo('timetableId', source.id).in('subjectId', ids)), RdbHelper.eventMapper, true);
-        const original = new Set<string>(plan.legacyEvents.map((event: EasEventItem) => event.id));
-        if (rows.length !== original.size || rows.some((event: EasEventItem) => !original.has(event.id) ||
-          event.type !== EasEventType.CLASS || event.from < target.startTime || event.to > target.endTime)) {
+        const original = new Map<string, EasEventItem>();
+        for (const event of plan.legacyEvents) original.set(event.id, event);
+        if (rows.length !== original.size || rows.some((event: EasEventItem): boolean => {
+          const before = original.get(event.id);
+          return !before || RdbHelper.occurrenceChanged(before, event) || event.type !== EasEventType.CLASS ||
+            event.from < target.startTime || event.to > target.endTime;
+        })) {
           throw new Error(RdbHelper.STALE_MERGE);
         }
         if (await tx.update({ timetableId: target.id }, new relationalStore.RdbPredicates('subject')
@@ -523,7 +548,8 @@ export class RdbHelper {
       for (const event of plan.inserts) {
         if (await tx.insert('events', RdbHelper.eventValues(event)) < 0) throw new Error('Event insert failed');
       }
-      if (plan.create) await RdbHelper.replaceImportBase(tx, target.id, plan.base);
+      await RdbHelper.appendImportBase(tx, target.id, plan.base);
+      if (!stillActive()) throw new Error(RdbHelper.STALE_MERGE);
     });
   }
 
@@ -593,18 +619,7 @@ export class RdbHelper {
         if (linked !== 1) throw new Error('Timetable no longer exists');
       }
       if (expectedLocal !== undefined) {
-        // 计划按检查时的本地课程生成；之后改过、删过或重新导入过，就整份作废，不按旧快照覆盖。
-        const current: EasEventItem[] = RdbHelper.readRows(await transaction.query(
-          new relationalStore.RdbPredicates('events').equalTo('timetableId', timetableId)
-            .equalTo('type', EasEventType.CLASS)), RdbHelper.eventMapper, true);
-        const expected: Map<string, EasEventItem> = new Map<string, EasEventItem>();
-        for (const item of expectedLocal) expected.set(item.id, item);
-        if (current.length !== expected.size || current.some((item: EasEventItem): boolean => {
-          const before: EasEventItem | undefined = expected.get(item.id);
-          return before === undefined || RdbHelper.occurrenceChanged(before, item);
-        })) {
-          throw new Error(RdbHelper.STALE_MERGE);
-        }
+        await RdbHelper.assertClassesUnchanged(transaction, timetableId, expectedLocal);
       }
       for (const subject of newSubjects) {
         // 关联学期时也会带上要修正类型的已有科目。
@@ -684,6 +699,11 @@ export class RdbHelper {
   private static async replaceImportBase(transaction: relationalStore.Transaction, timetableId: string,
     base: EasImportBaseEntry[]): Promise<void> {
     await transaction.delete(new relationalStore.RdbPredicates('import_base').equalTo('timetableId', timetableId));
+    await RdbHelper.appendImportBase(transaction, timetableId, base);
+  }
+
+  private static async appendImportBase(transaction: relationalStore.Transaction, timetableId: string,
+    base: EasImportBaseEntry[]): Promise<void> {
     for (const entry of base) {
       const row: relationalStore.ValuesBucket = {
         'timetableId': timetableId,
@@ -745,10 +765,10 @@ export class RdbHelper {
     return RdbHelper.firstRow(await (strict ? this.s().query(pred) : this.qry(pred)), RdbHelper.timetableMapper, strict);
   }
 
-  async getTimetableByEasCode(easCode: string): Promise<EasTimetable | undefined> {
+  async getTimetableByEasCode(easCode: string, strict: boolean = false): Promise<EasTimetable | undefined> {
     const pred: relationalStore.RdbPredicates = new relationalStore.RdbPredicates('timetable');
     pred.equalTo('code', easCode);
-    return RdbHelper.firstRow(await this.qry(pred), RdbHelper.timetableMapper);
+    return RdbHelper.firstRow(await (strict ? this.s().query(pred) : this.qry(pred)), RdbHelper.timetableMapper, strict);
   }
 
   async deleteTimetablesInIds(ids: string[]): Promise<void> {
@@ -850,6 +870,22 @@ export class RdbHelper {
     if (changed !== 1) {
       throw new Error('Course no longer exists');
     }
+  }
+
+  /** 整张课表一次提交。若确认期间课程被删除或改色，回滚整批。 */
+  async recolorSubjects(timetableId: string, subjects: EasTermSubject[]): Promise<void> {
+    if (!timetableId || subjects.length === 0) return;
+    const colors = EasTermSubject.rearrange(subjects.map((s: EasTermSubject): number => s.color));
+    await this.writeTransaction(async (transaction: relationalStore.Transaction) => {
+      for (let i = 0; i < subjects.length; i++) {
+        const subject = subjects[i];
+        const predicate = new relationalStore.RdbPredicates('subject').equalTo('timetableId', timetableId)
+          .equalTo('id', subject.id).equalTo('color', subject.color);
+        if (await transaction.update({ 'color': colors[i] }, predicate) !== 1) {
+          throw new Error('Course changed during recoloring');
+        }
+      }
+    });
   }
 
   async changeSubjectColor(id: string, color: number): Promise<void> {

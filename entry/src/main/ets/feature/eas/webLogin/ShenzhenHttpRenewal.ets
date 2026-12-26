@@ -106,11 +106,12 @@ export async function tryRenewShenzhenHttp(previous: EasSession, base: string = 
       });
       const verifyBudget: number = deadline - Date.now();
       if (verifyBudget <= 0) return undefined;
-      const account: string = await verifyShenzhenWebSession(base, scoped[0], verifyBudget);
-      if (account !== previous.stuId) return undefined;
+      const profile = await verifyShenzhenWebSession(base, scoped[0], verifyBudget);
+      if (!profile || profile.account !== previous.stuId) return undefined;
       const renewed: EasSession = new EasSession();
       renewed.campus = EasCampus.SHENZHEN;
-      renewed.stuId = account;
+      renewed.stuId = profile.account;
+      renewed.name = profile.name;
       renewed.stutype = previous.stutype;
       renewed.webBaseUrl = base;
       renewed.webCookies = scoped[0];

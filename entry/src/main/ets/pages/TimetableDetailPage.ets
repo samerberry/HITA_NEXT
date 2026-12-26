@@ -3,6 +3,7 @@ import { CourseDetailContent } from '../feature/timetable/views/CourseDetailCont
 import { SheetContent } from '../common/components/SheetContent';
 /** Android HITA-style timetable detail and course management. */
 import { common } from '@kit.AbilityKit';
+import { HeaderActionButton } from '../common/components/HeaderActionButton';
 import { HeaderBackButton } from '../common/components/HeaderBackButton';
 import { ImmersiveHeader } from '../common/components/ImmersiveHeader';
 import { CompatibleMaterialModifier } from '../common/theme/CompatibleMaterialModifier';
@@ -48,6 +49,7 @@ class TimetableSubjectRow {
 struct TimetableDetailPage {
   @StorageProp('hita_status_bar_vp') statusBarInset: number = STATUS_BAR_INSET_FALLBACK;
   @State timetable: EasTimetable | undefined = undefined;
+  @State recoloring: boolean = false;
   @State subjectRows: TimetableSubjectRow[] = [];
   @State eventRows: EasEventItem[] = [];
   @State loading: boolean = true;
@@ -96,6 +98,38 @@ struct TimetableDetailPage {
 
   aboutToDisappear(): void {
     this.deleteEffects.pause();
+  }
+
+  private async recolorCourses(): Promise<void> {
+    if (this.recoloring || this.pendingDeleteCourseId || !this.timetable) return;
+    this.recoloring = true;
+    const id = this.timetable.id;
+    const rows = this.subjectRows.slice().sort((a: TimetableSubjectRow, b: TimetableSubjectRow): number =>
+      (a.sessions[0]?.from ?? Number.MAX_VALUE) - (b.sessions[0]?.from ?? Number.MAX_VALUE));
+    const prompt = this.getUIContext().getPromptAction();
+    let confirmed = false;
+    let saved = false;
+    try {
+      const result = await prompt.showDialog({
+        title: '重新分配课程颜色？',
+        message: '将替换这张课表中所有课程的颜色，包括手动设置的颜色。考试和其他课表不受影响。',
+        buttons: [{ text: '取消', color: $r('app.color.hita_text_secondary') },
+          { text: '重新配色', color: HitaColors.primary }]
+      });
+      if (result.index !== 1 || this.timetable?.id !== id) return;
+      confirmed = true;
+      await RdbHelper.getInstance().recolorSubjects(id,
+        rows.map((row: TimetableSubjectRow): EasTermSubject => row.subject));
+      saved = true;
+      await this.load();
+      prompt.showToast({ message: '课程颜色已更新' });
+    } catch (_) {
+      if (confirmed) {
+        prompt.showToast({ message: saved ? '配色已保存，请重新打开课表' : '配色未保存，请刷新后重试' });
+      }
+    } finally {
+      this.recoloring = false;
+    }
   }
 
   private async load(): Promise<void> {
@@ -824,6 +858,14 @@ struct TimetableDetailPage {
                 Text(this.subjectRows.length.toString() + ' 门')
                   .fontSize(HitaDesign.caption)
                   .fontColor($r('app.color.hita_text_hint_9aa2b1'))
+                  .margin({ right: HitaDesign.spaceXs })
+                if (this.subjectRows.length > 0) {
+                  HeaderActionButton({
+                    label: '重新配色', materialEnabled: false,
+                    disabled: this.recoloring || this.pendingDeleteCourseId.length > 0,
+                    onTap: () => { void this.recolorCourses(); }
+                  })
+                }
               }
               .width('100%')
               .margin({ top: HitaDesign.sectionGap, bottom: HitaDesign.spaceSm })

@@ -286,7 +286,7 @@ export class BackupService {
       const old = JSON.parse(journal.files[0].text) as Record<string, string>;
       for (const path of [old['imagePath'], old['videoPath']]) {
         if (typeof path === 'string' && path.startsWith(context.filesDir + '/') &&
-          /^(timetable-background-[a-z0-9-]+\.(jpg|video)|restored-[a-z0-9-]+-(poster\.jpg|video\.video))$/
+          /^(timetable-background-[a-z0-9-]+\.(jpg|webp|video)|restored-[a-z0-9-]+-(poster\.jpg|video\.video))$/
             .test(path.slice(context.filesDir.length + 1))) BackupService.unlink(path);
       }
     } catch (_) {}

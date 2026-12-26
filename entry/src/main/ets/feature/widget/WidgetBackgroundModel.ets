@@ -235,19 +235,6 @@ export class WidgetBackgroundModel {
     return Math.round(value + (255 - value) * alpha);
   }
 
-  /** EXIF Orientation 可能是数字或文本描述（如 "Right-top"），统一为 1–8。 */
-  static orientationCode(raw: string): number {
-    const text = (raw ?? '').trim().toLowerCase().replace(/[\s_]/g, '-');
-    const numeric = Number(text);
-    if (Number.isInteger(numeric) && numeric >= 1 && numeric <= 8) {
-      return numeric;
-    }
-    const names: string[] = ['top-left', 'top-right', 'bottom-right', 'bottom-left',
-      'left-top', 'right-top', 'right-bottom', 'left-bottom'];
-    const index = names.indexOf(text);
-    return index >= 0 ? index + 1 : 1;
-  }
-
   static parseState(raw: string): WidgetBackgroundState | undefined {
     try {
       const value = JSON.parse(raw) as WidgetBackgroundState;

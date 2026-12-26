@@ -538,7 +538,9 @@ test('duplicate page-end events run one cookie exchange and finish once', async 
   ctrl.notifyPageEnd(url);
   await flush();
   assert.equal(state.exchanges, 1);
-  assert.equal(state.requests, 2);
+  assert.equal(state.requests, 3);
+  assert.deepEqual(state.httpCalls.slice(1).map(call => call.url),
+    [url, urls.WEIHAI_EAS_PREFIX + '/xswhxx/queryXswhxx']);
   assert.equal(state.finished.length, 1);
 });
 
@@ -567,7 +569,8 @@ test('Weihai VPN-only browser cookies exchange the server-side session before va
   ctrl.start('WEIHAI', '1');
   await page(urls.WEIHAI_JWTS);
   assert.equal(state.exchanges, 1);
-  assert.equal(state.requests, 2);
+  assert.equal(state.requests, 3);
+  assert.equal(state.httpCalls[2].url, urls.WEIHAI_EAS_PREFIX + '/xswhxx/queryXswhxx');
   assert.equal(state.finished.length, 1);
   assert.equal(state.finished[0].webCookies.get('JSESSIONID'), 'inner-session');
 });
@@ -1301,8 +1304,8 @@ test('Weihai WebVPN landing on direct loginCAS verifies terms on the landed host
   await h.page(base + '/loginCAS');
   assert.equal(h.state.httpCalls.length, 0);
   await h.tick(850);
-  assert.equal(h.state.httpCalls.length, 1);
-  assert.equal(h.state.httpCalls[0].url, base + '/kbcx/queryGrkb');
+  assert.deepEqual(h.state.httpCalls.map(call => call.url),
+    [base + '/kbcx/queryGrkb', base + '/xswhxx/queryXswhxx']);
   assert.equal(h.state.finished[0].webBaseUrl, base);
   assert.equal(h.state.exchanges, 0);
   h.ctrl.stop();
@@ -1349,4 +1352,87 @@ test('CAS retries only known public CAS assets, without a session or redirects',
   const before = h.state.requests;
   assert.equal(await loadLoginAsset(url),undefined);
   assert.equal(h.state.requests - before,3);
+});
+
+test('Shenzhen keeps the name from the verified profile without treating an account ID as a name', async () => {
+  for (const [fields, expected] of [[{xm:'  示例同学 '},'示例同学'], [{yhmc:'王同学'},'王同学'],
+      [{xm:'student-1',name:'null'},''], [{XM:'123456'},''], [{},'']]) {
+    const {ctrl, state, urls, page} = setup();
+    state.cookie = 'SESSION=current';
+    state.onHttp = url => url.endsWith('/user/me') ?
+      {responseCode:200,result:JSON.stringify({code:200,content:{yhdm:'student-1',...fields}})} : undefined;
+    ctrl.start('SHENZHEN','1');
+    await page(urls.SHENZHEN_DIRECT_BASE + '/student_index');
+    await flush();
+    assert.equal(state.finished.length, 1);
+    assert.equal(state.finished[0].stuId, 'student-1');
+    assert.equal(state.finished[0].name, expected);
+  }
+});
+
+test('Benbu and Weihai read only the verified undergraduate profile, including input values', async () => {
+  for (const campus of ['BENBU','WEIHAI']) {
+    const h = setup();
+    const base = campus === 'BENBU' ? h.urls.JWTS_BASE : h.urls.WEIHAI_EAS_PREFIX;
+    h.state.cookie = campus === 'BENBU' ? 'JSESSIONID=current; HIT=gateway' : 'wengine_vpn_ticket_test=ticket';
+    h.state.onHttp = url => url.endsWith('/xswhxx/queryXswhxx') ? {responseCode:200,result:
+      '<table><tr><td><table class="addlist detail"><tr><th>姓&nbsp;名：</th><td><span>示例同学</span></td>' +
+      '<th>学号</th><td><input value="20261234"></td><th>专业</th><td>其他</td></tr></table></td></tr></table>'} : undefined;
+    h.ctrl.start(campus,'1');
+    await h.page(campus === 'BENBU' ? h.urls.BENBU_JWTS : h.urls.WEIHAI_JWTS);
+    if (campus === 'BENBU') { await completeSjjxPage(h); await h.tick(10001); }
+    const calls = h.state.httpCalls.filter(call => call.url.endsWith('/xswhxx/queryXswhxx'));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, base + '/xswhxx/queryXswhxx');
+    assert.equal(calls[0].options.maxRedirects, 0);
+    assert.equal(calls[0].options.usingCache, false);
+    assert.equal(calls[0].options.header.Cookie, h.state.httpCalls.find(c => c.url.endsWith('/kbcx/queryGrkb')).options.header.Cookie);
+    assert.equal(h.state.finished.length, 1);
+    assert.equal(h.state.finished[0].name, '示例同学');
+    assert.equal(h.state.finished[0].stuId, '20261234');
+    assert.equal(h.state.finished[0].major, '');
+  }
+});
+
+test('a late undergraduate profile never blocks login or fills the next account', async () => {
+  const h = setup();
+  let finish;
+  h.state.cookie = 'wengine_vpn_ticket_test=ticket';
+  h.state.onHttp = url => url.endsWith('/xswhxx/queryXswhxx') ? new Promise(r => {finish = r;}) : undefined;
+  h.ctrl.start('WEIHAI','1');
+  await h.page(h.urls.WEIHAI_JWTS);
+  assert.equal(h.state.finished.length, 0);
+  await h.tick(2501);
+  assert.equal(h.state.finished.length, 1);
+  h.ctrl.start('SHENZHEN','1');
+  finish({responseCode:200,result:'<table class="addlist"><tr><th>姓名</th><td>旧账号</td></tr></table>'});
+  await flush();
+  assert.equal(h.state.finished[0].name, '');
+  assert.equal(h.ctrl.session.name, '');
+});
+
+test('account headers use status-colored berries and a single identity above the campus', () => {
+  const home = fs.readFileSync(path.join(root, 'pages/Home.ets'), 'utf8');
+  const methods = home.slice(home.indexOf('  private static accountTitle('),home.indexOf('  private static campusFromCode('));
+  const campus = {SHENZHEN:'SHENZHEN', BENBU:'BENBU', WEIHAI:'WEIHAI'};
+  const Home = new Function('EasCampus',ts.transpileModule('class Home{'+methods+'}',
+    {compilerOptions:{target:ts.ScriptTarget.ES2020}}).outputText+';return Home')(campus);
+  for (const [key,label] of [['BENBU','本部'],['WEIHAI','威海校区'],['SHENZHEN','深圳校区']]) {
+    assert.equal(Home.campusName(key),label);
+    assert.equal(Home.accountTitle({name:'示例',stuId:'123456'}),'示例');
+    assert.equal(Home.accountTitle({name:'',stuId:'123456'}),'123456');
+  }
+  for (const prop of ['sessionInfo','sessionSheetInfo']) {
+    assert.ok(home.includes('Home.accountTitle(this.'+prop+')'));
+    assert.ok(!home.includes('this.'+prop+'.name.substring'));
+  }
+  assert.match(home, /AccountAvatar\(\{ avatarId: 'eas-account-avatar',\s*inactive: this\.sessionInfo === undefined \|\| this\.sessionInfo\.loginExpired,/);
+  assert.match(home, /AccountAvatar\(\{ avatarId: 'eas-sheet-avatar',\s*inactive: this\.sessionSheetInfo\.loginExpired,/);
+  const avatar = home.slice(home.indexOf('struct AccountAvatar {'), home.indexOf('struct MoreSettingChoice {'));
+  assert.ok(avatar.includes("inactive ? $r('app.media.eas_berry_red') : $r('app.media.eas_berry_blue')"));
+  assert.ok(avatar.includes("inactive ? $r('app.color.hita_error_fill') : $r('app.color.hita_primary_fill')"));
+  for (const color of ['blue', 'red']) {
+    const png = fs.readFileSync(path.join(root, '../resources/base/media/eas_berry_' + color + '.png'));
+    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [160, 160]);
+  }
 });

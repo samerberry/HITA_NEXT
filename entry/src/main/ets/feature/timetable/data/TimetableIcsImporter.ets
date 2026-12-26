@@ -100,6 +100,7 @@ export class TimetableIcsImporter {
         let subject: EasTermSubject | undefined = subjects.get(ics.summary);
         if (subject === undefined) {
           subject = new EasTermSubject();
+          subject.color = EasTermSubject.nextColor(Array.from(subjects.values()).map((s: EasTermSubject): number => s.color));
           subject.timetableId = timetable.id;
           subject.name = ics.summary;
           // ICS 不携带课程性质与考核方式，标记为“其他”，可在课表详情中修改。
@@ -144,7 +145,7 @@ export class TimetableIcsImporter {
       }
     }
     const subjects: Map<string, EasTermSubject> = new Map<string, EasTermSubject>();
-    for (const subject of await rdb.getSubjectsOfTimetable(timetableId)) {
+    for (const subject of await rdb.getSubjectsOfTimetable(timetableId, true)) {
       if (!subjects.has(subject.name)) {
         subjects.set(subject.name, subject);
       }
@@ -201,6 +202,7 @@ export class TimetableIcsImporter {
         let subject: EasTermSubject | undefined = subjects.get(ics.summary);
         if (subject === undefined) {
           subject = new EasTermSubject();
+          subject.color = EasTermSubject.nextColor(Array.from(subjects.values()).map((s: EasTermSubject): number => s.color));
           subject.timetableId = timetableId;
           subject.name = ics.summary;
           subject.type = EasSubjectType.TAG;

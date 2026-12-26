@@ -15,6 +15,7 @@ function load(file) {
   return mod.exports;
 }
 const { WidgetBackgroundModel: M } = load('feature/widget/WidgetBackgroundModel.ets');
+const { ImageOrientation } = load('common/util/ImageOrientation.ets');
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} != ${b}`);
 
 test('the card surface and custom-image preview use a readable light and dark palette', () => {
@@ -87,10 +88,10 @@ test('the same frame gives the same framing in the preview and the baked output'
 });
 
 test('orientation, veil and stored state are parsed defensively', () => {
-  assert.equal(M.orientationCode('6'), 6);
-  assert.equal(M.orientationCode('Right-top'), 6);
-  assert.equal(M.orientationCode('Left-bottom'), 8);
-  assert.equal(M.orientationCode('?'), 1);
+  assert.equal(ImageOrientation.orientationCode('6'), 6);
+  assert.equal(ImageOrientation.orientationCode('Right-top'), 6);
+  assert.equal(ImageOrientation.orientationCode('Left-bottom'), 8);
+  assert.equal(ImageOrientation.orientationCode('?'), 1);
   assert.equal(M.veilChannel(0, 30), 77);
   assert.equal(M.veilChannel(200, 0), 200);
   assert.equal(M.parseState('{"revision":1,"source":"../x","sourceWidth":1,"sourceHeight":1}'), undefined);

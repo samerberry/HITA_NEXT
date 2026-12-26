@@ -766,6 +766,7 @@ export struct EventEditorForm {
       const newSubject: boolean = matched === undefined;
       if (matched === undefined) {
         matched = new EasTermSubject();
+        matched.color = EasTermSubject.nextColor(subjects.map((s: EasTermSubject): number => s.color));
         matched.name = ev.name;
         matched.timetableId = timetable.id;
         matched.type = EasSubjectType.COM_B;

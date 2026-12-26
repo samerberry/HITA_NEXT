@@ -188,9 +188,7 @@ function parseWeeks(raw: string): number[] {
         }
         const start: number = Number(range[1]);
         const end: number = range[2] === undefined ? start : Number(range[2]);
-        if (start < 1 || end < start || end > 33) {
-          continue;
-        }
+        if (start < 1 || end < start || end > 33) return [];
         for (let week = start; week <= end; week++) {
           result.add(week);
         }
@@ -422,10 +420,6 @@ export function parseShenzhenWebTimetable(body: string | Array<Record<string, Ob
     const endValue: number | undefined = numberValue(row, ['JSJC', 'jsjc', 'endPeriod']);
     const weekday: number | undefined = parseWeekday(row);
     const weeks: number[] = parseWeeks(textValue(row, ['ZC', 'zc', 'weeks', 'SKZC', 'skzc']));
-    if (beginValue === undefined || endValue === undefined || weekday === undefined ||
-      beginValue < 1 || endValue < beginValue || weeks.length === 0) {
-      continue;
-    }
     const task: string = textValue(row, ['RWH', 'rwh', 'taskId']);
     const detailLines: string[] = scheduleLines(textValue(row, ['SKSJ', 'sksj', 'schedule']));
     const meta: ShenzhenSubjectMeta | undefined = metadata.get(task) ||
@@ -435,9 +429,12 @@ export function parseShenzhenWebTimetable(body: string | Array<Record<string, Ob
       meta === undefined ? '' : meta.name,
       detailLines.length > 0 ? detailLines[0] : ''
     ]);
-    if (rawName.length === 0 || rawName === '备注' || rawName === '说明') {
-      continue;
-    }
+    if (rawName === '备注' || rawName === '说明') continue;
+    // 空白网格不算课程。已有排课信息的条目解析失败时，不能把部分结果交给删课逻辑。
+    if (!rawName && !task && !textValue(row, ['KCDM', 'kcdm'])) continue;
+    if (!rawName || beginValue === undefined || endValue === undefined || weekday === undefined ||
+      !Number.isInteger(beginValue) || !Number.isInteger(endValue) ||
+      beginValue < 1 || endValue < beginValue || weeks.length === 0) return undefined;
     const bracketValues: string[] = [];
     for (let j = 0; j < detailLines.length; j++) {
       const matches: RegExpMatchArray | null = detailLines[j].match(/[\[【]([^\]】]+)[\]】]/g);
@@ -506,7 +503,8 @@ export function parseShenzhenWebTimetable(body: string | Array<Record<string, Ob
   return result.length > 0 ? result : undefined;
 }
 
-export function parseShenzhenWebScheduleStructure(body: string): EasTimePeriodInDay[] | undefined {
+export function parseShenzhenWebScheduleStructure(body: string,
+  strict: boolean = false): EasTimePeriodInDay[] | undefined {
   const root: Object | undefined = parseRoot(body);
   if (root === undefined) {
     return undefined;
@@ -515,18 +513,24 @@ export function parseShenzhenWebScheduleStructure(body: string): EasTimePeriodIn
   const result: SchedulePeriodEntry[] = [];
   for (let i = 0; i < rows.length; i++) {
     const row: Record<string, Object> = rows[i];
-    const order: number | undefined = numberValue(row, ['XJ', 'xj', 'KS', 'ks', 'DJ', 'dj']);
+    const order: number | undefined = numberValue(row, strict ? ['XJ', 'xj'] : ['XJ', 'xj', 'KS', 'ks', 'DJ', 'dj']);
     const start: string = textValue(row, ['KSSJ', 'kssj', 'startTime']);
     const end: string = textValue(row, ['JSSJ', 'jssj', 'endTime']);
     const from: number[] = parseClock(start);
     const to: number[] = parseClock(end);
     if (order === undefined || from.length < 2 || to.length < 2) {
+      if (strict) return undefined;
       continue;
     }
+    if (strict && !Number.isInteger(order)) return undefined;
     result.push(new SchedulePeriodEntry(Math.trunc(order),
       EasTimePeriodInDay.ofHour(from[0], from[1], to[0], to[1])));
   }
   result.sort((a, b) => a.order - b.order);
+  // 教室占用表直接按 XJ 取值。缺节时不能把其后的课次前移，否则会将占用误判为空闲。
+  if (strict && result.some((item: SchedulePeriodEntry, i: number): boolean => item.order !== i + 1)) {
+    return undefined;
+  }
   return result.length === 0 ? undefined : result.map((item) => item.period);
 }
 

@@ -270,6 +270,7 @@ function importSetup({ remote = date(2026, 8, 24), savedDate, selectedTerms = [t
     init: async () => {},
     getTimetableByEasCode: async () => timetable,
     getTimetableById: async () => timetable,
+    getImportBase: async () => [],
     getSubjectsOfTimetable: async () => [],
     saveImportedTimetable: async (item, subjects, incoming, replaceCourses) => {
       assert.equal(replaceCourses, timetable !== undefined);

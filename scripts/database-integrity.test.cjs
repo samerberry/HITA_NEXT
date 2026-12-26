@@ -550,6 +550,102 @@ test('start date changes move classes only, roll back partial shifts and reject 
   } finally { f.sql.close(); }
 });
 
+test('a failed local read cannot turn reimport into a silent full replacement', async () => {
+  const f = database();
+  try {
+    await seed(f.db);
+    const before = f.snapshot();
+    const plan = { timetable: table(), subjects: [], events: [event('remote')], replaceCourses: true };
+    const query = f.db.store.query;
+    f.db.store.query = async (pred, ...args) => {
+      if (pred.table === 'events') throw Error('read interrupted');
+      return query(pred, ...args);
+    };
+    await assert.rejects(EasTimetableImporter.reimport(f.db, plan), /read interrupted/);
+    assert.deepEqual(f.snapshot(), before);
+  } finally { f.sql.close(); }
+});
+
+test('replacement aborts when another edit arrives while confirmation is open', async () => {
+  const f = database();
+  try {
+    await seed(f.db);
+    const plan = { timetable: table(), subjects: [], events: [event('remote')], replaceCourses: true };
+    await assert.rejects(EasTimetableImporter.reimport(f.db, plan, {
+      replaceAll: async () => { await f.db.saveEvent(event('new-local')); return true; }
+    }), {message: RdbHelper.STALE_MERGE});
+    assert.ok(await f.db.getEventById('new-local'));
+    assert.ok(await f.db.getEventById('old-one'));
+    assert.equal(await f.db.getEventById('remote'), undefined);
+  } finally { f.sql.close(); }
+});
+
+test('a deliberately cleared term stays empty when the same official schedule is reimported', async () => {
+  const f = database();
+  try {
+    await f.db.saveTimetable(table());
+    const t = await f.db.getTimetableById('a');
+    const { TimetableUpdateDiff } = load('feature/timetable/data/TimetableUpdateDiff.ets');
+    const events = [event('old-one')];
+    await f.db.saveImportBase('a', TimetableUpdateDiff.baseOf(events));
+    await EasTimetableImporter.reimport(f.db, {timetable:t, subjects:[], events, replaceCourses:true});
+    assert.deepEqual(await f.db.getEventsOfTimetable('a'), []);
+  } finally { f.sql.close(); }
+});
+
+test('a failed experiment source cannot remove previously imported classes', async () => {
+  const f = database();
+  try {
+    await seed(f.db);
+    const t = await f.db.getTimetableById('a');
+    const { TimetableUpdateDiff } = load('feature/timetable/data/TimetableUpdateDiff.ets');
+    await f.db.saveImportBase('a', TimetableUpdateDiff.baseOf(await f.db.getEventsOfTimetable('a')));
+    const plan = { timetable: t, subjects: [], events: [event('old-one'),event('extra')], replaceCourses: true };
+    await EasTimetableImporter.reimport(f.db, plan, undefined, true);
+    assert.ok(await f.db.getEventById('old-two'));
+    assert.ok(await f.db.getEventById('extra'));
+    assert.equal((await f.db.getImportBase('a')).length, 3);
+    const before = f.snapshot();
+    plan.timetable.startTime += 7 * day;
+    await assert.rejects(EasTimetableImporter.reimport(f.db, plan, undefined, true), /未完整/);
+    assert.deepEqual(f.snapshot(), before);
+  } finally { f.sql.close(); }
+});
+
+test('selection additions remember deleted occurrences and ignore stale queued writes', async () => {
+  const f = database();
+  const { ShenzhenSelectionPreview } = load('feature/eas/data/ShenzhenSelectionPreview.ets');
+  const { ShenzhenSelectionSync } = load('feature/eas/data/ShenzhenSelectionSync.ets');
+  const term = Object.assign(new EasTermItem(), { yearCode: '2026-2027', termCode: '2', termName: '春季' });
+  const spring = new Date(2027, 1, 22).getTime();
+  let active = true;
+  const sync = weeks => ShenzhenSelectionSync.append(f.db, 'a', term, ShenzhenSelectionPreview.build([
+    { key:'math', name:'Math', code:'M', teacher:'Teacher', credits:3, lines:['1-' + weeks + '周,星期一第1节 A101'] }
+  ], spring, []), () => active);
+  try {
+    await f.db.saveTimetable(Object.assign(table(), { code: 'SHENZHEN:2026-20271' }));
+    await sync(2);
+    await sync(3);
+    const id = (await f.db.getTimetableByEasCode('SHENZHEN:2026-20272')).id;
+    const latest = (await f.db.getEventsOfTimetable(id)).sort((a,b) => b.from-a.from)[0];
+    await f.db.deleteEvent(latest.id);
+    await sync(3);
+    assert.equal((await f.db.getEventsOfTimetable(id)).length, 2);
+    assert.equal((await f.db.getImportBase(id)).length, 3);
+    const begin = f.db.store.createTransaction;
+    f.db.store.createTransaction = async () => {
+      await f.ops.update({place: 'changed locally'}, new Predicates('events').equalTo('timetableId', id));
+      return begin();
+    };
+    await assert.rejects(sync(4), {message: RdbHelper.STALE_MERGE});
+    const before = f.snapshot();
+    assert.equal((await f.db.getEventsOfTimetable(id)).length, 2);
+    f.db.store.createTransaction = async () => { active = false; return begin(); };
+    await assert.rejects(sync(4));
+    assert.deepEqual(f.snapshot(), before);
+  } finally { f.sql.close(); }
+});
+
 test('invalid academic courses leave existing data intact and duplicate teaching rows merge before committing', async () => {
   const f = database();
   try {
@@ -560,7 +656,10 @@ test('invalid academic courses leave existing data intact and duplicate teaching
       name: 'Math', dayOfWeek: 1, beginSection: 1, sectionCount: 2, weekNumbers: [1, 2], teacher: 'Teacher A', classroom: 'A101'
     });
     const before = f.snapshot();
-    for (const override of [{ dayOfWeek: 8 }, { beginSection: 99 }, { weekNumbers: [] }]) {
+    for (const override of [{ dayOfWeek: 8 }, { beginSection: 99 }, { weekNumbers: [] }, {weekNumbers:[1,0]}]) {
+      await assert.rejects(EasTimetableImporter.saveCourses(f.db, session, term, [course(), Object.assign(course(), override)],
+        EasTimetableImporter.scheduleStructure(EasCampus.BENBU), start));
+      assert.deepEqual(f.snapshot(), before);
       await assert.rejects(EasTimetableImporter.saveCourses(f.db, session, term, [Object.assign(course(), override)],
         EasTimetableImporter.scheduleStructure(EasCampus.BENBU), start));
       assert.deepEqual(f.snapshot(), before);
