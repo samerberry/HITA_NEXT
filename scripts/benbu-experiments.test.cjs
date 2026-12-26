@@ -268,9 +268,9 @@ test('SSO redirects forward the laboratory cookie without replacing the EAS sess
   try {
     assert.equal((await service.getExperiments(s)).length, 1);
     assert.equal(calls.length, 4);
-    assert.equal(calls[0].target, 'http://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/loginsysj/loginSygl');
-    assert.equal(calls[1].target, 'http://sjjx-hit-edu-cn.vpn.hit.edu.cn:1080/sso?ticket=fixture');
-    assert.equal(calls[3].target, 'http://sjjx-hit-edu-cn.vpn.hit.edu.cn:1080/xskb/queryXszkb');
+    assert.equal(calls[0].target, 'https://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/loginsysj/loginSygl');
+    assert.equal(calls[1].target, 'https://sjjx-hit-edu-cn.vpn.hit.edu.cn:1080/sso?ticket=fixture');
+    assert.equal(calls[3].target, 'https://sjjx-hit-edu-cn.vpn.hit.edu.cn:1080/xskb/queryXszkb');
     assert.ok(calls.every(x => x.followRedirects === false));
     assert.doesNotMatch(calls[1].cookie, /JSESSIONID=/, 'do not send the teaching system session to the laboratory');
     assert.match(calls[2].cookie, /JSESSIONID=lab/); assert.match(calls[3].cookie, /JSESSIONID=lab/);
@@ -291,11 +291,27 @@ test('an SSO request failure still attempts the laboratory schedule like Android
   } finally { api.doHttp = original; }
 });
 
+test('legacy http Benbu VPN redirects in experiment SSO are upgraded to https', async () => {
+  const original = api.doHttp; const calls = [];
+  api.doHttp = async target => {
+    calls.push(target);
+    if (target.endsWith('/loginsysj/loginSygl')) {
+      return { statusCode: 302, location: 'http://sjjx-hit-edu-cn.vpn.hit.edu.cn:1080/sso?ticket=legacy' };
+    }
+    return { statusCode: 200, body: fixture };
+  };
+  try {
+    assert.equal((await service.getExperiments(session())).length, 1);
+    assert.equal(calls[1], 'https://sjjx-hit-edu-cn.vpn.hit.edu.cn:1080/sso?ticket=legacy');
+  } finally { api.doHttp = original; }
+});
+
 test('the migrated bridge does not forward cookies to unconfigured VPN origins', async () => {
   const original = api.doHttp;
   try {
     for (const location of [
       'http://unrelated.vpn.hit.edu.cn:1080/sso',
+      'https://unrelated.vpn.hit.edu.cn:1080/sso',
       'http://jwts-hit-edu-cn.vpn.hit.edu.cn:1081/sso',
       'http://jwts-hit-edu-cn.vpn.hit.edu.cn.evil.example:1080/sso'
     ]) {

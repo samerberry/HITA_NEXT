@@ -6,7 +6,7 @@ import { EasCampus, EasSession } from '../EasSession';
 import { EasSessionStore } from '../EasSessionStore';
 import { benbuGraduateRedirectEvidence, expiredEvidence, isBenbuGcourseNoAuthPage, isExpiredEasResponse } from '../EasSessionStatus';
 import { EasCourseItem, EasCourseScoreItem, EasTermItem } from '../model/EasModels';
-import { easWebLoginConfigFor, EasCampusUrls } from '../webLogin/EasWebLoginConfig';
+import { easWebLoginConfigFor, EasCampusUrls, secureBenbuVpnUrl } from '../webLogin/EasWebLoginConfig';
 import { EasLegacyTimetableParser } from './EasLegacyTimetableParser';
 import { parseLegacyScores } from './ScoreData';
 
@@ -511,8 +511,9 @@ export class BenbuGraduateData {
         }
         return response.body;
       }
-      const location: string = response.location.trim();
-      if (location.length === 0 || /[\\\x00-\x20]/.test(location)) break;
+      const rawLocation: string = response.location.trim();
+      if (rawLocation.length === 0 || /[\\\x00-\x20]/.test(rawLocation)) break;
+      const location: string = secureBenbuVpnUrl(rawLocation);
       let destination: string = '';
       if (location === COURSE_ORIGIN || location.startsWith(COURSE_ORIGIN + '/')) {
         base = COURSE_ORIGIN;
@@ -599,17 +600,17 @@ export class BenbuGraduateData {
 
   private static extractHtmlRedirect(html: string): string {
     const jsLoc: RegExpExecArray | null =
-      /(?:window\.)?location(?:\.href)?\s*=\s*["'](http:\/\/gcourse-hit-edu-cn\.vpn\.hit\.edu\.cn:1080\/[^"']+)["']/i.exec(html);
-    if (jsLoc !== null) return jsLoc[1];
+      /(?:window\.)?location(?:\.href)?\s*=\s*["'](https?:\/\/gcourse-hit-edu-cn\.vpn\.hit\.edu\.cn:1080\/[^"']+)["']/i.exec(html);
+    if (jsLoc !== null) return secureBenbuVpnUrl(jsLoc[1]);
     const jsCall: RegExpExecArray | null =
-      /(?:location\.(?:replace|assign)|window\.open)\s*\(\s*["'](http:\/\/gcourse-hit-edu-cn\.vpn\.hit\.edu\.cn:1080\/[^"']+)["']/i.exec(html);
-    if (jsCall !== null) return jsCall[1];
+      /(?:location\.(?:replace|assign)|window\.open)\s*\(\s*["'](https?:\/\/gcourse-hit-edu-cn\.vpn\.hit\.edu\.cn:1080\/[^"']+)["']/i.exec(html);
+    if (jsCall !== null) return secureBenbuVpnUrl(jsCall[1]);
     const formAction: RegExpExecArray | null =
-      /<form\b[^>]*action\s*=\s*["'](http:\/\/gcourse-hit-edu-cn\.vpn\.hit\.edu\.cn:1080\/[^"']+)["']/i.exec(html);
-    if (formAction !== null) return formAction[1];
+      /<form\b[^>]*action\s*=\s*["'](https?:\/\/gcourse-hit-edu-cn\.vpn\.hit\.edu\.cn:1080\/[^"']+)["']/i.exec(html);
+    if (formAction !== null) return secureBenbuVpnUrl(formAction[1]);
     const meta: RegExpExecArray | null =
-      /<meta\b[^>]*content\s*=\s*["'][^"']*url\s*=\s*(http:\/\/gcourse-hit-edu-cn\.vpn\.hit\.edu\.cn:1080\/[^"';\s]+)/i.exec(html);
-    return meta !== null ? meta[1] : '';
+      /<meta\b[^>]*content\s*=\s*["'][^"']*url\s*=\s*(https?:\/\/gcourse-hit-edu-cn\.vpn\.hit\.edu\.cn:1080\/[^"';\s]+)/i.exec(html);
+    return meta !== null ? secureBenbuVpnUrl(meta[1]) : '';
   }
 
   private static portalHeaders(ajaxPost: boolean): Map<string, string> {

@@ -577,7 +577,11 @@ test('Benbu graduate redirect evidence flags VPN verify and CAS login while allo
   assert.equal(benbuGraduateRedirectEvidence({ statusCode: 302, body: '',
     location: 'https://ids.hit.edu.cn/authserver/login?service=x' }), 'login-redirect');
   assert.equal(benbuGraduateRedirectEvidence({ statusCode: 302, body: '',
+    location: 'https://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080/common/casLogin' }), 'login-redirect');
+  assert.equal(benbuGraduateRedirectEvidence({ statusCode: 302, body: '',
     location: 'http://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080/common/casLogin' }), 'login-redirect');
+  assert.equal(benbuGraduateRedirectEvidence({ statusCode: 302, body: '',
+    location: 'https://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080/to-welcome?ticket=ok' }), '');
   assert.equal(benbuGraduateRedirectEvidence({ statusCode: 302, body: '',
     location: 'http://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080/to-welcome?ticket=ok' }), '');
   assert.equal(benbuGraduateRedirectEvidence({ statusCode: 200, body: '', location: '' }), '');

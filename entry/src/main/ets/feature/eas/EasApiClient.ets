@@ -352,8 +352,7 @@ export class EasApiClient {
   static async requestFirstHop(url: string, method: EasHttpMethod, header: Map<string, string>, body: string,
     timeoutMs: number): Promise<EasApiResponse> {
     const out: EasApiResponse = new EasApiResponse();
-    // The Benbu graduate VPN bridge is the only first-hop flow that uses plaintext HTTP.
-    if (!url.startsWith('https://') && !isBenbuGraduateUrl(url)) return out;
+    if (!url.startsWith('https://')) return out;
     let session: rcp.Session | undefined;
     try {
       const connectMs: number = shenzhenTeachingBase(url).length > 0 ? Math.min(timeoutMs, 3000) : timeoutMs;

@@ -1,6 +1,6 @@
 import { EasApiClient, EasApiResponse, EasHttpMethod, EasUserAgentFallback } from './EasApiClient';
 import { EasSession } from './EasSession';
-import { EasCampusUrls } from './webLogin/EasWebLoginConfig';
+import { EasCampusUrls, secureBenbuVpnUrl } from './webLogin/EasWebLoginConfig';
 import { EasCourseItem } from './model/EasModels';
 import { BenbuExperimentParser } from './data/BenbuExperimentParser';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -63,7 +63,7 @@ export class BenbuExperimentService {
       BenbuExperimentService.mergeCookies(cookies, response.cookies || '');
       if (![301, 302, 303, 307, 308].includes(response.statusCode)) return response;
       if (!response.location) break;
-      target = new url.URL(response.location, endpoint).toString();
+      target = secureBenbuVpnUrl(new url.URL(response.location, endpoint).toString());
     }
     return new EasApiResponse();
   }

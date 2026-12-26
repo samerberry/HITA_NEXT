@@ -157,24 +157,40 @@ function setup(apiVersion = 26) {
 
 test('Benbu undergraduate login and cookie probes use the new VPN EAS address', () => {
   const h = setup();
-  const { easWebLoginConfigFor } = h.load('feature/eas/webLogin/EasWebLoginConfig.ets');
+  const { easWebLoginConfigFor, secureBenbuVpnUrl } = h.load('feature/eas/webLogin/EasWebLoginConfig.ets');
   const cfg = easWebLoginConfigFor('BENBU', '1');
-  const base = 'http://jwts-hit-edu-cn.vpn.hit.edu.cn:1080';
+  const base = 'https://jwts-hit-edu-cn.vpn.hit.edu.cn:1080';
   assert.equal(cfg.loginUrl, base + '/loginCAS');
   assert.equal(cfg.jwtsUrl, cfg.loginUrl);
   assert.ok(cfg.cookieProbeUrls.includes(base + '/kbcx/queryGrkb'));
   assert.ok(cfg.cookieDomains.includes('jwts-hit-edu-cn.vpn.hit.edu.cn'));
   assert.equal(easWebLoginConfigFor('BENBU', '2').loginUrl, h.urls.BENBU_LOGIN);
-  for (const key of ['BENBU_BASE', 'GRADUATE_BASE', 'EELABINFO_URL', 'SJJX_BASE']) {
-    assert.ok(new URL(h.urls[key]).hostname.endsWith('.vpn.hit.edu.cn'), key);
+  for (const key of ['BENBU_BASE', 'JWTS_BASE', 'GRADUATE_BASE', 'GRADUATE_COURSE_BASE', 'EELABINFO_URL', 'SJJX_BASE',
+    'BENBU_LOGIN', 'BENBU_JWTS', 'BENBU_GRADUATE_JWTS']) {
+    const parsed = new URL(h.urls[key]);
+    assert.equal(parsed.protocol, 'https:', key);
+    assert.ok(parsed.hostname.endsWith('.vpn.hit.edu.cn'), key);
+    assert.equal(parsed.port, '1080', key);
   }
   for (const type of ['1', '2']) {
     const campusConfig = easWebLoginConfigFor('BENBU', type);
     for (const url of [campusConfig.loginUrl, campusConfig.jwtsUrl, ...campusConfig.cookieProbeUrls]) {
-      assert.ok(new URL(url).hostname.endsWith('.vpn.hit.edu.cn'), url);
+      const parsed = new URL(url);
+      assert.equal(parsed.protocol, 'https:', url);
+      assert.ok(parsed.hostname.endsWith('.vpn.hit.edu.cn'), url);
     }
     assert.ok(campusConfig.cookieDomains.every(host => host.endsWith('.vpn.hit.edu.cn')));
   }
+  assert.equal(secureBenbuVpnUrl('http://i-hit-edu-cn.vpn.hit.edu.cn:1080/portal/home/'),
+    'https://i-hit-edu-cn.vpn.hit.edu.cn:1080/portal/home/');
+  assert.equal(secureBenbuVpnUrl('http://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080/common/casLogin?ticket=1'),
+    'https://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080/common/casLogin?ticket=1');
+  assert.equal(secureBenbuVpnUrl('https://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/loginCAS'),
+    'https://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/loginCAS');
+  assert.equal(secureBenbuVpnUrl('http://jwts-hit-edu-cn.vpn.hit.edu.cn:1081/loginCAS'),
+    'http://jwts-hit-edu-cn.vpn.hit.edu.cn:1081/loginCAS');
+  assert.equal(secureBenbuVpnUrl('http://jwts-hit-edu-cn.vpn.hit.edu.cn.evil.example:1080/loginCAS'),
+    'http://jwts-hit-edu-cn.vpn.hit.edu.cn.evil.example:1080/loginCAS');
 });
 
 test('Benbu recognizes the new VPN gateway without accepting lookalike or other-campus hosts', () => {
@@ -663,8 +679,8 @@ test('Shenzhen does not complete if the term probe fails or if the user returns 
 test('Weihai reauthentication and unrelated sites cannot be success pages even with old cookies', () => {
   const { load, urls } = setup();
   const { isWeihaiAuthenticatedPage, logUrl } = load('feature/eas/webLogin/EasWebLoginProbe.ets');
-  assert.equal(logUrl('http://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/loginCAS;jsessionid=abc?ticket=ST-1#top'),
-    'http://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/loginCAS', 'logs never carry tickets or session ids');
+  assert.equal(logUrl('https://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/loginCAS;jsessionid=abc?ticket=ST-1#top'),
+    'https://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/loginCAS', 'logs never carry tickets or session ids');
   const cookies = new Map([['wengine_vpn_ticket_test', 'ticket'], ['JSESSIONID', 'session']]);
   for (const url of [urls.WEIHAI_JWTS, urls.WEIHAI_EAS_PREFIX + '/reAuth',
     'https://other.example/index', 'https://webvpn.hitwh.edu.cn/authserver/reAuthCheck/index']) {
@@ -804,7 +820,7 @@ test('Benbu loginCAS can finish after the timetable endpoint verifies the curren
     h.ctrl.start('BENBU', '1');
     await h.page(h.urls.BENBU_JWTS);
     assert.equal(h.state.benbuRequests, 1);
-    assert.equal(h.state.benbuRequest.url, 'http://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/kbcx/queryGrkb');
+    assert.equal(h.state.benbuRequest.url, 'https://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/kbcx/queryGrkb');
     assert.equal(h.state.navigations.at(-1), h.urls.JWTS_BASE + '/loginsysj/loginSygl');
     await completeSjjxPage(h);
     assert.ok(h.state.navigations.some(url => url.startsWith(h.urls.EELABINFO_URL)));
@@ -898,11 +914,11 @@ test('Benbu verification timeout stays bounded and late results cannot finish a 
 test('Benbu authentication, unrelated hosts and graduate pages never use undergraduate verification', async () => {
   for (const [type, url] of [
     ['1', 'https://ids.hit.edu.cn/authserver/login'],
-    ['1', 'http://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/authserver/reAuthCheck/'],
+    ['1', 'https://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/authserver/reAuthCheck/'],
     ['1', 'https://jwts-hit-edu-cn.vpn.hit.edu.cn.evil.example/index'],
-    ['1', 'http://jwts-hit-edu-cn.ivpn.hit.edu.cn:1080/index'],
+    ['1', 'https://jwts-hit-edu-cn.ivpn.hit.edu.cn:1080/index'],
     ['1', 'https://unrelated.hit.edu.cn/index'],
-    ['2', 'http://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080/xs/index']
+    ['2', 'https://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080/xs/index']
   ]) {
     const h = setup();
     h.state.cookie = 'JSESSIONID=stale; HIT=stale';
