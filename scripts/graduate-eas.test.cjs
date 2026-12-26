@@ -56,7 +56,7 @@ function reply(body, statusCode = 200, location = '', cookies = '') {
 }
 
 const profile = { isSuccess: true, module: { data: { XH: 'SYNTH101' } } };
-const origin = 'http://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080';
+const origin = 'https://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080';
 const monday = {
   JCMC: '5,6',
   MON: '<a>计算方法</a>◇教师甲[1-5周(单)]虚构楼101，教师乙[2-6周(双)]虚构楼202[5,6]节',
@@ -571,4 +571,42 @@ test('graduate bridge rejects another portal identity or missing session',async(
     assert.equal(await Benbu.verifiedWebStudent(s,cookies),'studentB');
     assert.equal(await Benbu.verifiedWebStudent(s,new Map()),'');
   }finally{Benbu.verifyLogin=original;}
+});
+
+test('Benbu graduate bridge upgrades legacy http gcourse Location and HTML redirects to https', async () => {
+  const originalHttp = Client.doHttp;
+  const s = session(EasCampus.BENBU);
+  const calls = [];
+  const api = {
+    async request(_s, _c, path) {
+      if (path.includes('getXsJbxx')) return reply(profile);
+      if (path.includes('/yjsgl/outInterface/grkb')) {
+        return reply('', 302, 'http://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080/to-welcome?credential=ok');
+      }
+      if (path.includes('/yjsgl/outInterface/cjcx')) {
+        return reply('<script>window.location.href="http://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080/to-welcome?credential=html"</script>', 200);
+      }
+      throw new Error('unexpected portal path: ' + path);
+    }
+  };
+  Client.doHttp = async target => {
+    calls.push(target);
+    if (target.includes('/to-welcome')) return reply('<html>课程系统</html>', 200, '', 'JSESSIONID=gc-https; Path=/');
+    if (target.includes('/kbgl/queryXsckcb')) return reply([monday]);
+    if (target.includes('/xscjb/queryXscjbByXh')) {
+      return reply('<table><tr><th>课程名称</th><th>成绩</th></tr><tr><td>甲</td><td>90</td></tr></table>');
+    }
+    throw new Error('unexpected doHttp target: ' + target);
+  };
+  try {
+    const grad = new Benbu(api);
+    const courses = await grad.courses(s, currentTerm());
+    assert.ok(courses.length > 0);
+    s.gcourseCookies.clear();
+    const scores = await grad.grades(s, currentTerm());
+    assert.equal(scores.items.length, 1);
+    assert.ok(calls.includes('https://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080/to-welcome?credential=ok'));
+    assert.ok(calls.includes('https://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080/to-welcome?credential=html'));
+    assert.ok(calls.every(target => target.startsWith('https://')));
+  } finally { Client.doHttp = originalHttp; }
 });

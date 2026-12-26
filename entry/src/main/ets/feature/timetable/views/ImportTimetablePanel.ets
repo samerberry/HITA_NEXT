@@ -20,7 +20,7 @@ import { EasSessionStore } from '../../eas/EasSessionStore';
 import { EasDataProvider } from '../../eas/EasDataProvider';
 import { isWeihaiGraduate } from '../../eas/data/WeihaiGraduateTimetable';
 import { BenbuGcourseBridgeNeededError, BenbuGraduateData, isBenbuGraduate } from '../../eas/data/BenbuGraduateData';
-import { EasCampusUrls, EasUserAgent } from '../../eas/webLogin/EasWebLoginConfig';
+import { EasCampusUrls, EasUserAgent, secureBenbuVpnUrl } from '../../eas/webLogin/EasWebLoginConfig';
 import { EasWebLoginController } from '../../eas/webLogin/EasWebLoginController';
 import { hostOf, pathOf } from '../../eas/webLogin/EasWebLoginProbe';
 import { EasUserMessages } from '../../eas/EasUserMessages';
@@ -745,10 +745,21 @@ export struct ImportTimetablePanel {
               } catch (_) {
               }
             })
+            .onOverrideUrlLoading((request: WebResourceRequest): boolean => {
+              if (!request.isMainFrame()) return false;
+              const target: string = request.getRequestUrl();
+              const secure: string = secureBenbuVpnUrl(target);
+              if (secure === target) return false;
+              try {
+                this.webCtrl?.loadUrl(secure);
+              } catch (_) {
+              }
+              return true;
+            })
             .onWindowNew((event) => {
               if (event && event.targetUrl && event.targetUrl.length > 0) {
                 try {
-                  this.webCtrl?.loadUrl(event.targetUrl);
+                  this.webCtrl?.loadUrl(secureBenbuVpnUrl(event.targetUrl));
                 } catch (_) {
                 }
               }

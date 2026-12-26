@@ -17,7 +17,8 @@ import { EasCampus, EasSession } from '../EasSession';
 import { EasAccess } from '../auth/EasAccess';
 import { EasSessionStore } from '../EasSessionStore';
 import { EasWebLoginController } from './EasWebLoginController';
-import { easWebLoginConfigFor, EasCampusConfig, EasCampusUrls, isDirectEasBase, secureShenzhenDirectUrl } from './EasWebLoginConfig';
+import { easWebLoginConfigFor, EasCampusConfig, EasCampusUrls, isDirectEasBase, secureBenbuVpnUrl,
+  secureShenzhenDirectUrl } from './EasWebLoginConfig';
 import { isAuthenticationPage, isBenbuEasPage, isMfaPage, isPortalHomePage } from './EasWebLoginProbe';
 import { resolveEasLoginRoute } from './EasLoginRoute';
 import { HitaColors } from '../../../common/theme/HitaColors';
@@ -570,10 +571,11 @@ export struct EasLoginPage {
             .multiWindowAccess(true)
             .allowWindowOpenMethod(true)
             .onOverrideUrlLoading((request: WebResourceRequest): boolean => {
-              if (this.campusCode !== 'SHENZHEN' || !this.pageActive || this.loginCompleted || this.recoveryBusy ||
-                !request.isMainFrame()) return false;
+              if ((this.campusCode !== 'SHENZHEN' && this.campusCode !== 'BENBU') || !this.pageActive ||
+                this.loginCompleted || this.recoveryBusy || !request.isMainFrame()) return false;
               const target: string = request.getRequestUrl();
-              const secure: string = secureShenzhenDirectUrl(target);
+              const secure: string = this.campusCode === 'SHENZHEN' ?
+                secureShenzhenDirectUrl(target) : secureBenbuVpnUrl(target);
               if (secure === target) return false;
               this.webController.loadUrl(secure);
               return true;
@@ -581,8 +583,11 @@ export struct EasLoginPage {
             .onWindowNew((event) => {
               if (!this.pageActive || this.loginCompleted || this.recoveryBusy) return;
               if (event && event.targetUrl && event.targetUrl.length > 0) {
+                const target: string = this.campusCode === 'BENBU' ?
+                  secureBenbuVpnUrl(event.targetUrl) : this.campusCode === 'SHENZHEN' ?
+                  secureShenzhenDirectUrl(event.targetUrl) : event.targetUrl;
                 try {
-                  this.webController.loadUrl(event.targetUrl);
+                  this.webController.loadUrl(target);
                 } catch (e) {}
               }
             })

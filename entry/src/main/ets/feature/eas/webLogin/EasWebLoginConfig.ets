@@ -15,16 +15,16 @@ export class EasCampusUrls {
   static readonly SHENZHEN_JWTS: string = 'https://jw-hitsz-edu-cn.hitsz.edu.cn/authentication/main';
 
   // —— 本部（VPN）——
-  static readonly BENBU_BASE: string = 'http://i-hit-edu-cn.vpn.hit.edu.cn:1080';
-  static readonly JWTS_BASE: string = 'http://jwts-hit-edu-cn.vpn.hit.edu.cn:1080';
-  static readonly GRADUATE_BASE: string = 'http://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080';
-  static readonly GRADUATE_COURSE_BASE: string = 'http://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080';
-  static readonly EELABINFO_URL: string = 'http://eelabinfo-hit-edu-cn.vpn.hit.edu.cn:1080';
+  static readonly BENBU_BASE: string = 'https://i-hit-edu-cn.vpn.hit.edu.cn:1080';
+  static readonly JWTS_BASE: string = 'https://jwts-hit-edu-cn.vpn.hit.edu.cn:1080';
+  static readonly GRADUATE_BASE: string = 'https://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080';
+  static readonly GRADUATE_COURSE_BASE: string = 'https://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080';
+  static readonly EELABINFO_URL: string = 'https://eelabinfo-hit-edu-cn.vpn.hit.edu.cn:1080';
   /** 实验教学管理系统（sjjx）：经 jwts 的 /loginsysj/loginSygl 桥接后使用 */
-  static readonly SJJX_BASE: string = 'http://sjjx-hit-edu-cn.vpn.hit.edu.cn:1080';
-  static readonly BENBU_LOGIN: string = 'http://i-hit-edu-cn.vpn.hit.edu.cn:1080/portal/home/';
+  static readonly SJJX_BASE: string = 'https://sjjx-hit-edu-cn.vpn.hit.edu.cn:1080';
+  static readonly BENBU_LOGIN: string = 'https://i-hit-edu-cn.vpn.hit.edu.cn:1080/portal/home/';
   static readonly BENBU_JWTS: string = EasCampusUrls.JWTS_BASE + '/loginCAS';
-  static readonly BENBU_GRADUATE_JWTS: string = 'http://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080/common/casLogin';
+  static readonly BENBU_GRADUATE_JWTS: string = 'https://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080/common/casLogin';
 
   // —— 威海（webvpn）——
   static readonly WEIHAI_BASE: string = 'https://webvpn.hitwh.edu.cn';
@@ -92,6 +92,11 @@ export function shenzhenTeachingBase(url: string): string {
 
 export function secureShenzhenDirectUrl(url: string): string {
   return /^http:\/\/jw\.hitsz\.edu\.cn\/(?:authentication\/require|casLogin)(?:[/?#;]|$)/i.test(url) ?
+    'https://' + url.substring('http://'.length) : url;
+}
+
+export function secureBenbuVpnUrl(url: string): string {
+  return /^http:\/\/[a-z0-9-]+\.vpn\.hit\.edu\.cn:1080(?:[/?#;]|$)/i.test(url) ?
     'https://' + url.substring('http://'.length) : url;
 }
 

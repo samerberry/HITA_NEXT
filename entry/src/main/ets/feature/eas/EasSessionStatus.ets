@@ -90,7 +90,7 @@ export function benbuGraduateRedirectEvidence(response: EasSessionResponse): str
   }
   let path: string = location;
   const benbuGradHost: RegExpExecArray | null =
-    /^http:\/\/(?:yjsgl|gcourse)-hit-edu-cn\.vpn\.hit\.edu\.cn:1080(\/[\s\S]*)$/i.exec(location);
+    /^https?:\/\/(?:yjsgl|gcourse)-hit-edu-cn\.vpn\.hit\.edu\.cn:1080(\/[\s\S]*)$/i.exec(location);
   if (benbuGradHost !== null) {
     path = benbuGradHost[1];
   }

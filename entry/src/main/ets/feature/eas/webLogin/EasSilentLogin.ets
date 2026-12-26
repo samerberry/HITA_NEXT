@@ -9,7 +9,8 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EasCas } from '../auth/EasCas';
 import { EasCampus, EasSession } from '../EasSession';
 import { EasWebLoginController } from './EasWebLoginController';
-import { EasCampusConfig, easWebLoginConfigFor, isDirectEasBase, secureShenzhenDirectUrl } from './EasWebLoginConfig';
+import { EasCampusConfig, easWebLoginConfigFor, isDirectEasBase, secureBenbuVpnUrl,
+  secureShenzhenDirectUrl } from './EasWebLoginConfig';
 import { ignoresLoginFormDuringRenewal, isCredentialPromptPage } from './EasWebLoginProbe';
 
 const TAG: string = 'HitaSilentLogin';
@@ -177,9 +178,10 @@ export class EasSilentLogin {
     this.fail('page load failed');
   }
 
-  redirectInsecureShenzhenPage(url: string): boolean {
-    if (this.cfg.campus !== EasCampus.SHENZHEN) return false;
-    const secure: string = secureShenzhenDirectUrl(url);
+  redirectInsecurePage(url: string): boolean {
+    if (this.cfg.campus !== EasCampus.SHENZHEN && this.cfg.campus !== EasCampus.BENBU) return false;
+    const secure: string = this.cfg.campus === EasCampus.SHENZHEN ?
+      secureShenzhenDirectUrl(url) : secureBenbuVpnUrl(url);
     if (secure === url) return false;
     this.windowNew(secure);
     return true;
@@ -189,8 +191,11 @@ export class EasSilentLogin {
     if (this.done || url.length === 0) {
       return;
     }
+    const target: string = this.cfg.campus === EasCampus.BENBU ?
+      secureBenbuVpnUrl(url) : this.cfg.campus === EasCampus.SHENZHEN ?
+      secureShenzhenDirectUrl(url) : url;
     try {
-      this.webController.loadUrl(url);
+      this.webController.loadUrl(target);
     } catch (e) {}
   }
 

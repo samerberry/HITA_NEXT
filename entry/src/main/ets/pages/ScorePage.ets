@@ -19,7 +19,7 @@ import { EasApiClient } from '../feature/eas/EasApiClient';
 import { EasCourseScoreItem, EasTermItem } from '../feature/eas/model/EasModels';
 import { ScoreService } from '../feature/eas/ScoreService';
 import { BenbuGcourseBridgeNeededError, BenbuGraduateData, BenbuGraduateScores, isBenbuGraduate } from '../feature/eas/data/BenbuGraduateData';
-import { EasCampusUrls, EasUserAgent } from '../feature/eas/webLogin/EasWebLoginConfig';
+import { EasCampusUrls, EasUserAgent, secureBenbuVpnUrl } from '../feature/eas/webLogin/EasWebLoginConfig';
 import { EasWebLoginController } from '../feature/eas/webLogin/EasWebLoginController';
 import { hostOf, pathOf } from '../feature/eas/webLogin/EasWebLoginProbe';
 import { ScoreTestType, OfficialScoreSummary, LocalScoreStatistics, localScoreStatistics,
@@ -529,10 +529,21 @@ export struct ScorePage {
               } catch (_) {
               }
             })
+            .onOverrideUrlLoading((request: WebResourceRequest): boolean => {
+              if (!request.isMainFrame()) return false;
+              const target: string = request.getRequestUrl();
+              const secure: string = secureBenbuVpnUrl(target);
+              if (secure === target) return false;
+              try {
+                this.webCtrl?.loadUrl(secure);
+              } catch (_) {
+              }
+              return true;
+            })
             .onWindowNew((event) => {
               if (event && event.targetUrl && event.targetUrl.length > 0) {
                 try {
-                  this.webCtrl?.loadUrl(event.targetUrl);
+                  this.webCtrl?.loadUrl(secureBenbuVpnUrl(event.targetUrl));
                 } catch (_) {
                 }
               }
