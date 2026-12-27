@@ -1,0 +1,362 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const ts = require('typescript');
+
+const root = path.resolve(__dirname, '../entry/src/main/ets/feature/learning/platform');
+const compiled = new Map();
+const origin = 'https://geniusta.hitsz.edu.cn:10086';
+const login = origin + '/api/v1/auth/login';
+const courses = origin + '/api/v1/courses';
+const alias = map => Buffer.from(map.get('ALIAS')).toString();
+const missing = () => Object.assign(new Error('missing fixture'), { code: 24000002 });
+
+// No platform accounts, network, real application database or device storage are used.
+function harness() {
+  const state = { now: 1000000, active: true, calls: [], closed: 0, entries: new Map(), queries: [], removed: [],
+    boards: new Map(), reads: 0 };
+  const rcp = {
+    Request: class {
+      constructor(url, method, headers, body) { Object.assign(this, { url, method, headers, body }); }
+    },
+    createSession: config => ({
+      async fetch(request) {
+        state.calls.push({ transfer: config.requestConfiguration.transfer, request });
+        return state.respond(request);
+      },
+      close() { state.closed++; }
+    })
+  };
+  const asset = {
+    Tag: { ALIAS: 'ALIAS', SECRET: 'SECRET', SYNC_TYPE: 'SYNC', ACCESSIBILITY: 'ACCESS', RETURN_TYPE: 'RETURN' },
+    Accessibility: { DEVICE_UNLOCKED: 6 }, SyncType: { NEVER: 7 }, ReturnType: { ALL: 8 },
+    async add(map) {
+      const key = alias(map);
+      if (key === state.failKey || state.entries.has(key)) throw new Error('cannot save fixture');
+      state.entries.set(key, new Map(map));
+      if (state.cancelAfterSave) state.active = false;
+    },
+    async query(map) {
+      state.queries.push(map);
+      if (state.locked) throw Object.assign(new Error('locked'), { code: 24000003 });
+      const value = state.entries.get(alias(map));
+      if (!value) throw missing();
+      return [new Map(value)];
+    },
+    async remove(map) {
+      state.removed.push(alias(map));
+      if (!state.entries.delete(alias(map))) throw missing();
+    }
+  };
+  const db = {
+    async getHomeworkBoards() {
+      const { HomeworkBoard } = load(path.join(root, 'HomeworkBoard.ets'));
+      return Array.from(state.boards.values(), raw => HomeworkBoard.decode(raw)).filter(Boolean);
+    },
+    async storeHomeworkBoard(board) {
+      if (state.failCommit) throw new Error('failed commit');
+      state.boards.set(board.platform, JSON.stringify(board));
+    },
+    async removeHomeworkBoard(platform) { state.boards.delete(platform); }
+  };
+  const read = async auth => { state.reads++; return state.remote(auth); };
+  const kits = {
+    '@kit.ArkTS': { buffer: Buffer, util: { TextEncoder: class { encodeInto(s) { return new TextEncoder().encode(s); } } } },
+    '@kit.RemoteCommunicationKit': { rcp }, '@kit.AssetStoreKit': { asset }, '@kit.BasicServicesKit': {},
+    '../../../common/db/RdbHelper': { RdbHelper: { getInstance: () => db } },
+    './GeniusTa': { GeniusTa: { ORIGIN: origin, read, login: async accountId => ({
+      platform: 'genius', origin, cookie: 'fixture-credential', accountId, expiresAt: 0
+    }) } },
+    './Grader': { Grader: { read, DIRECT: 'https://grader.hitsz.edu.cn', GATEWAY: 'https://grader-hitsz-edu-cn-s.hitsz.edu.cn' } },
+    './RainClass': { RainClass: { read, ORIGIN: 'https://www.yuketang.cn' } }
+  };
+  const clock = class extends Date { static now() { return state.now; } };
+  const modules = new Map();
+  function load(file) {
+    if (modules.has(file)) return modules.get(file);
+    const mod = {};
+    modules.set(file, mod);
+    if (!compiled.has(file)) {
+      const { outputText } = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
+      });
+      compiled.set(file, new Function('require', 'exports', 'Date', outputText));
+    }
+    compiled.get(file)(name => {
+      if (name in kits) return kits[name];
+      assert.ok(name.startsWith('.'), name);
+      return load(path.resolve(path.dirname(file), name + '.ets'));
+    }, mod, clock);
+    return mod;
+  }
+  return Object.assign({ state }, ...['HomeworkTypes', 'HomeworkTransport', 'HomeworkVault', 'HomeworkBoard', 'HomeworkService']
+    .map(name => load(path.join(root, name + '.ets'))));
+}
+
+test('homework transport returns just the first hop, including repeated cookies, without caching or forwarding', async () => {
+  const { HomeworkTransport, state } = harness();
+  const http = new HomeworkTransport(origin, () => state.active);
+  const cookies = ['a=x; Secure; HttpOnly', 'b=y; Expires=Wed, 01 Jan 2031 00:00:00 GMT'];
+  const location = 'https://example.invalid/next';
+  state.respond = () => ({ statusCode: 302, headers: { 'SET-Cookie': cookies, LOCATION: location }, toString: () => 'hop' });
+  const result = await http.request(courses, new Map([['Cookie', 'a=fixture']]));
+  assert.deepEqual([result.status, result.body, result.cookies, result.location], [302, 'hop', cookies, location]);
+  assert.equal(state.calls.length, 1);
+  const { transfer, request } = state.calls[0];
+  assert.equal(transfer.autoRedirect, false);
+  assert.deepEqual(transfer.timeout, { connectMs: 9000, transferMs: 20000 });
+  assert.deepEqual([request.url, request.method, request.body], [courses, 'GET', undefined]);
+  assert.equal(request.headers.Cookie, 'a=fixture');
+  assert.match(request.headers['Cache-Control'], /no-store/);
+  state.respond = () => ({ statusCode: 200, headers: { 'Set-Cookie': cookies[0] }, toString: () => '{}' });
+  assert.deepEqual((await http.request(login, new Map(), '{}')).cookies, [cookies[0]]);
+  assert.equal(state.calls[1].request.method, 'POST');
+  assert.equal(state.calls[1].request.body, '{}');
+  assert.equal(state.closed, 2);
+});
+
+test('homework transport checks HTTPS, origin, headers and the sole POST endpoint before opening a session', async () => {
+  const { HomeworkTransport, state } = harness();
+  const http = new HomeworkTransport(origin, () => true);
+  const plain = origin.replace('https:', 'http:');
+  await assert.rejects(new HomeworkTransport(plain, () => true).request(plain + '/', new Map()), { reason: 'access' });
+  for (const url of [plain + '/', 'https://grader.hitsz.edu.cn/home', origin + '.invalid/', origin + '@invalid/',
+    origin + ':443/', origin + '/x\\y', origin + '/x\nz', origin + '/x y']) {
+    await assert.rejects(http.request(url, new Map()), { reason: 'access' });
+  }
+  for (const url of [courses, login + '?next=1', login + '/', login + '#fragment']) {
+    await assert.rejects(http.request(url, new Map(), ''), { reason: 'access' });
+  }
+  for (const header of [['HoSt', 'invalid'], ['A B', 'x'], ['Cookie', 'x\r\nX: x']]) {
+    await assert.rejects(http.request(courses, new Map([header])), { reason: 'format' });
+  }
+  assert.equal(state.calls.length, 0);
+});
+
+test('homework transport cancels before and during a query, closes failures and respects the shared deadline', async () => {
+  const { HomeworkTransport, state } = harness();
+  const http = new HomeworkTransport(origin, () => state.active);
+  const query = () => http.request(courses, new Map());
+  state.active = false;
+  await assert.rejects(query(), { reason: 'cancel' });
+  assert.equal(state.calls.length, 0);
+  state.active = true;
+  state.respond = () => { state.active = false; return { statusCode: 200 }; };
+  await assert.rejects(query(), { reason: 'cancel' });
+  state.active = true;
+  state.respond = () => ({ statusCode: 200, toString: () => 'a'.repeat(8 * 1024 * 1024 + 1) });
+  await assert.rejects(query(), { reason: 'format' });
+  state.now += 88000;
+  state.respond = () => { throw new Error('fixture transport failure'); };
+  await assert.rejects(query(), { reason: 'network' });
+  assert.deepEqual(state.calls.at(-1).transfer.timeout, { transferMs: 2000, connectMs: 2000 });
+  state.now += 2000;
+  await assert.rejects(query(), { reason: 'network' });
+  assert.equal(state.calls.length, 3);
+  assert.equal(state.closed, 3);
+});
+
+test('homework vault splits by UTF-8 bytes, supports split Unicode and marks every part unlocked and never synced', async () => {
+  const { HomeworkVault, HomeworkAuth, state } = harness();
+  const auth = new HomeworkAuth('genius', origin, 'PLACEHOLDER', '学生甲', 123456789);
+  const prefix = Buffer.byteLength(JSON.stringify(auth).split('PLACEHOLDER')[0]);
+  auth.cookie = 'x'.repeat(899 - prefix) + '学🎓' + 'z'.repeat(1500);
+  const parts = await HomeworkVault.save('group1', auth);
+  assert.equal(parts, 3);
+  assert.equal(state.entries.size, parts);
+  const entries = Array.from(state.entries.values());
+  assert.equal(entries[0].get('SECRET').at(-1), Buffer.from('学')[0]);
+  for (const [i, entry] of entries.entries()) {
+    assert.equal(alias(entry), 'hita.homework.v1.group1.' + i);
+    assert.equal(entry.get('ACCESS'), 6);
+    assert.equal(entry.get('SYNC'), 7);
+    assert.ok(entry.get('SECRET').byteLength <= 900);
+  }
+  assert.deepEqual(await HomeworkVault.read('group1', parts), { ...auth });
+  assert.ok(state.queries.every(q => q.get('RETURN') === 8));
+  await HomeworkVault.remove('group1', parts);
+  assert.equal(state.entries.size, 0);
+  await HomeworkVault.remove('group1', parts);
+  await assert.rejects(HomeworkVault.read('group1', parts), { reason: 'auth' });
+});
+
+test('failed vault writes roll back only newly saved parts and never displace a previous binding', async () => {
+  const { HomeworkVault, HomeworkAuth, state } = harness();
+  const old = new HomeworkAuth('grader', 'https://grader.hitsz.edu.cn', 'sessionid=test', 'one');
+  await HomeworkVault.save('previous', old);
+  state.failKey = 'hita.homework.v1.next.2';
+  const next = new HomeworkAuth('grader', origin, 'b'.repeat(3000), 'two');
+  await assert.rejects(HomeworkVault.save('next', next), { reason: 'storage' });
+  assert.deepEqual(state.removed.sort(), ['hita.homework.v1.next.0', 'hita.homework.v1.next.1']);
+  assert.deepEqual(await HomeworkVault.read('previous', 1), { ...old });
+  assert.equal(state.entries.size, 1);
+  next.cookie = 'a'.repeat(24 * 900);
+  await assert.rejects(HomeworkVault.save('oversized', next), { reason: 'storage' });
+  assert.equal(state.entries.size, 1);
+});
+
+test('vault distinguishes unavailable storage from absent or invalid credentials', async () => {
+  const { HomeworkVault, HomeworkAuth, state } = harness();
+  const auth = new HomeworkAuth('grader', origin, 'sessionid=synthetic', 'account');
+  const count = await HomeworkVault.save('test', auth);
+  for (const parts of [0, 0.5, 25, NaN]) {
+    await assert.rejects(HomeworkVault.read('test', parts), { reason: 'auth' });
+  }
+  assert.equal(state.queries.length, 0);
+  state.locked = true;
+  await assert.rejects(HomeworkVault.read('test', count), { reason: 'storage' });
+  state.locked = false;
+  const part = state.entries.values().next().value;
+  for (const content of [Buffer.alloc(0), Buffer.alloc(901), Buffer.from('{}'), Buffer.from('broken'), Buffer.from('null'),
+    Buffer.from(JSON.stringify({ ...auth, cookie: true })), Buffer.from(JSON.stringify({ ...auth, accountId: 1 }))]) {
+    part.set('SECRET', content);
+    await assert.rejects(HomeworkVault.read('test', count), { reason: 'auth' });
+  }
+});
+
+test('board retains only failed courses on partial refresh, prefers new rows and accepts an empty successful list', () => {
+  const { HomeworkBoard, HomeworkSnapshot, HomeworkItem } = harness();
+  const row = (id, course) => new HomeworkItem(id, '任务' + id, course, 1, course);
+  const previous = new HomeworkBoard('genius', 'current', 1, [row('a', '1'), row('b', '2'), row('c', '2')]);
+  const fresh = new HomeworkSnapshot('fixture-account', [row('c', '3'), row('d', '3')], ['2']);
+  const partial = HomeworkBoard.merge('genius', 'current', fresh, previous);
+  assert.equal(partial.warning, 'partial');
+  assert.deepEqual(partial.items.map(r => [r.id, r.courseId]), [['c', '3'], ['d', '3'], ['b', '2']]);
+  assert.equal(previous.items.length, 3);
+  assert.equal(fresh.items.length, 2);
+  const empty = HomeworkBoard.merge('genius', 'current', new HomeworkSnapshot('fixture-account', []), partial);
+  assert.deepEqual(empty.items, []);
+  assert.equal(empty.warning, '');
+});
+
+test('board excludes stale bindings, other platforms, invalid records and duplicate IDs', () => {
+  const { HomeworkBoard, HomeworkSnapshot, HomeworkItem } = harness();
+  const row = new HomeworkItem('1', '题目', '课程', 12345, '42');
+  const old = new HomeworkBoard('grader', 'first', 1234, [row]);
+  old.parts = 1;
+  const failed = new HomeworkSnapshot('another-account', [], ['42']);
+  for (const [platform, binding] of [['grader', 'second'], ['rain', 'first']]) {
+    assert.deepEqual(HomeworkBoard.merge(platform, binding, failed, old).items, []);
+  }
+  for (const items of [[row, row], [{ ...row, dueAt: -1 }], [{ ...row, title: ' ' }], [null]]) {
+    assert.throws(() => HomeworkBoard.merge('grader', 'first', new HomeworkSnapshot('account', items)), { reason: 'format' });
+  }
+  for (const corrupt of ['{', 'null', JSON.stringify({ ...old, platform: 'other' }), JSON.stringify({ ...old, items: [{}] }),
+    JSON.stringify({ ...old, binding: 2 }), JSON.stringify({ ...old, parts: 0 }), JSON.stringify({ ...old, parts: 25 })]) {
+    assert.equal(HomeworkBoard.decode(corrupt), undefined);
+  }
+});
+
+test('board projects stable per-account tasks without leaking account credentials or editing cached records', () => {
+  const { HomeworkBoard, HomeworkSnapshot, HomeworkItem, platformName } = harness();
+  const row = new HomeworkItem('same', '报告', '课程', 123456, 'course', origin + '/courses/');
+  const snapshot = new HomeworkSnapshot('private-account', [row]);
+  const boards = [['genius', 'a'], ['rain', 'b'], ['grader', 'c'], ['grader', 'd']].map(([source, binding]) => {
+    const board = HomeworkBoard.merge(source, binding, snapshot);
+    board.parts = 2;
+    const raw = JSON.stringify(board);
+    assert.doesNotMatch(raw, /private-account|accountId|cookie/);
+    return HomeworkBoard.decode(raw);
+  });
+  const tasks = HomeworkBoard.tasks(boards);
+  assert.deepEqual(tasks.map(t => platformName(t.platform)), ['GeniusTA', '雨课堂', 'Grader', 'Grader']);
+  assert.equal(new Set(tasks.map(t => t.id)).size, 4);
+  assert.deepEqual(tasks.map(t => t.id), HomeworkBoard.tasks(boards).map(t => t.id));
+  for (const task of tasks) {
+    assert.equal(task.kind, 'HOMEWORK');
+    assert.equal(task.courseName, row.course);
+    assert.equal(task.dueAt, row.dueAt);
+    assert.equal(task.platformLink, row.link);
+    assert.equal(task.showInToday, true);
+    assert.equal(task.completedAt, 0);
+  }
+  tasks[0].title = '改名';
+  assert.equal(boards[0].items[0].title, '报告');
+});
+
+test('reconnecting checks the old vault identity before keeping any failed courses, and replaces the old binding', async () => {
+  const { state, HomeworkService, HomeworkVault, HomeworkSnapshot, HomeworkItem } = harness();
+  const connect = user => HomeworkService.connectGenius(user, 'synthetic', () => true);
+  const row = new HomeworkItem('old', '报告', '实验', 123, 'class');
+  state.remote = auth => new HomeworkSnapshot(auth.accountId, [row]);
+  await connect('account-one');
+  const [first] = await HomeworkService.boards();
+  assert.doesNotMatch(state.boards.get('genius'), /account-one|fixture-credential|synthetic/);
+  state.remote = auth => new HomeworkSnapshot(auth.accountId, [], ['class']);
+  await connect('account-one');
+  const [second] = await HomeworkService.boards();
+  assert.notEqual(second.binding, first.binding);
+  assert.deepEqual(second.items.map(i => i.id), ['old']);
+  assert.equal(second.warning, 'partial');
+  await assert.rejects(HomeworkVault.read(first.binding, first.parts), { reason: 'auth' });
+  await connect('account-two');
+  const [third] = await HomeworkService.boards();
+  assert.deepEqual(third.items, []);
+  assert.equal((await HomeworkVault.read(third.binding, third.parts)).accountId, 'account-two');
+  assert.equal(state.entries.size, third.parts);
+});
+
+test('a failed board commit or cancelled bind rolls back the new secret without losing the previous board', async () => {
+  const { state, HomeworkService, HomeworkAuth, HomeworkSnapshot } = harness();
+  const connect = () => HomeworkService.connectWeb(
+    new HomeworkAuth('grader', 'https://grader.hitsz.edu.cn', 'b'.repeat(2500), ''), () => state.active);
+  state.remote = () => new HomeworkSnapshot('account', []);
+  await connect();
+  const first = state.boards.get('grader');
+  const previous = Array.from(state.entries.keys());
+  assert.ok(previous.length > 1);
+  state.failCommit = true;
+  await assert.rejects(connect(), /failed commit/);
+  assert.equal(state.boards.get('grader'), first);
+  assert.deepEqual(Array.from(state.entries.keys()), previous);
+  state.failCommit = false;
+  state.cancelAfterSave = true;
+  await assert.rejects(connect(), { reason: 'cancel' });
+  assert.equal(state.boards.get('grader'), first);
+  assert.deepEqual(Array.from(state.entries.keys()), previous);
+  await HomeworkService.disconnect('grader');
+  assert.equal(state.boards.size, 0);
+  assert.equal(state.entries.size, 0);
+});
+
+test('automatic sync is throttled, avoids expired credentials and never replaces a cache with another identity', async () => {
+  const { state, HomeworkService, HomeworkSnapshot, HomeworkItem } = harness();
+  state.remote = () => new HomeworkSnapshot('account', [new HomeworkItem('old', '报告', '实验', 123, '42')]);
+  await HomeworkService.connectGenius('account', 'synthetic', () => true);
+  await HomeworkService.refresh('genius', true);
+  assert.equal(state.reads, 1);
+  state.now += 11 * 60 * 1000;
+  state.remote = () => new HomeworkSnapshot('other', []);
+  await assert.rejects(HomeworkService.refresh('genius', true), { reason: 'auth' });
+  const [failed] = await HomeworkService.boards();
+  assert.equal(failed.warning, 'auth');
+  assert.deepEqual(failed.items.map(item => item.id), ['old']);
+  state.now += 11 * 60 * 1000;
+  await HomeworkService.refresh('genius', true);
+  assert.equal(state.reads, 2);
+  state.remote = () => new HomeworkSnapshot('account', []);
+  await HomeworkService.refresh('genius');
+  const [fresh] = await HomeworkService.boards();
+  assert.deepEqual(fresh.items, []);
+  assert.equal(fresh.warning, '');
+  assert.equal(fresh.binding, failed.binding);
+  assert.equal(fresh.parts, failed.parts);
+});
+
+test('same-platform operations are serialized while another platform can still connect and disconnect', async () => {
+  const { state, HomeworkService, HomeworkAuth, HomeworkSnapshot } = harness();
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  state.remote = auth => auth.platform === 'genius' ? pending : new HomeworkSnapshot('fixture-grader', []);
+  const connecting = HomeworkService.connectGenius('fixture-genius', 'synthetic', () => true);
+  await assert.rejects(HomeworkService.refresh('genius'), { reason: 'busy' });
+  await assert.rejects(HomeworkService.disconnect('genius'), { reason: 'busy' });
+  await HomeworkService.connectWeb(new HomeworkAuth('grader', 'https://grader.hitsz.edu.cn', 'sessionid=x', ''), () => true);
+  finish(new HomeworkSnapshot('fixture-genius', []));
+  await connecting;
+  assert.equal(state.boards.size, 2);
+  await HomeworkService.disconnect('grader');
+  assert.deepEqual(Array.from(state.boards.keys()), ['genius']);
+  assert.equal(state.entries.size, 1);
+});

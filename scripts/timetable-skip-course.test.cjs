@@ -305,13 +305,15 @@ test('skip UI exists only in timetable class details and uses the red material h
 
 test('database deletion is scoped to explicit occurrence IDs, timetable and CLASS type', async () => {
   const source = fs.readFileSync(path.join(root, 'common/db/RdbHelper.ets'), 'utf8');
-  const method = slice(source, '  async deleteClassOccurrences(', '  /** 删除某科目');
+  const method = slice(source, '  private async writeTransaction(', '  private static async upsertRow(') +
+    slice(source, '  async deleteClassOccurrences(', '  /** 删除某科目');
   class Predicate {
     constructor() { this.filters = []; }
     equalTo(key, value) { this.filters.push(row => row[key] === value); return this; }
     in(key, values) { this.filters.push(row => values.includes(row[key])); return this; }
   }
   let widgetRefreshes = 0;
+  const versions = [];
   const db = new Function('relationalStore', 'EasEventType', 'ScheduleChangeSignal',
     compile(`class Db { ${method} };`) + '; return new Db();')(
     { RdbPredicates: Predicate }, { CLASS: 'CLASS' }, { notify: () => widgetRefreshes++ });
@@ -322,20 +324,25 @@ test('database deletion is scoped to explicit occurrence IDs, timetable and CLAS
     { id: 'exam', timetableId: 'a', type: 'EXAM' },
     { id: 'one', timetableId: 'b', type: 'CLASS' }
   ];
-  db.s = () => ({ delete: async pred => {
+  db.recordHistory = async (tx, id) => { tx.owner = id; };
+  db.s = () => ({ createTransaction: async () => ({
+    commit() { versions.push(this.owner); }, rollback() {},
+    delete: async pred => {
     const before = rows.length;
     rows = rows.filter(row => !pred.filters.every(filter => filter(row)));
     return before - rows.length;
-  } });
+  } }) });
   await db.deleteClassOccurrences(['one', 'co-teacher', 'exam'], 'a');
+  assert.deepEqual(versions, ['a']);
   assert.equal(widgetRefreshes, 1);
   assert.deepEqual(rows.map(row => row.id), ['next-week', 'exam', 'one']);
   await assert.rejects(db.deleteClassOccurrences([], 'a'), /identity/);
   await assert.rejects(db.deleteClassOccurrences(['one'], ''), /identity/);
   await assert.rejects(db.deleteClassOccurrences(['missing'], 'a'), /no longer exists/);
-  db.s = () => ({ delete: async () => { throw Error('disk full'); } });
+  db.s = () => ({ createTransaction: async () => ({ rollback() {}, delete: async () => { throw Error('disk full'); } }) });
   await assert.rejects(db.deleteClassOccurrences(['one'], 'b'), /disk full/);
   assert.equal(widgetRefreshes, 1, 'failed deletes must not refresh cards');
+  assert.deepEqual(versions, ['a']);
 });
 
 function refreshHarness() {

@@ -5,6 +5,7 @@ export interface EasSessionResponse {
   location?: string;
   shenzhenBase?: string;
   weihaiDirect?: boolean;
+  benbuTeaching?: boolean;
 }
 
 export enum EasSessionStatus {
@@ -71,11 +72,8 @@ export function isShenzhenTeachingLoginRedirect(response: EasSessionResponse, ba
   return /^\/(?:authentication\/require|session\/invalid|cas)(?:[/?#;]|$)/i.test(path);
 }
 
-/**
- * 本部研究生门户（yjsgl）和课程系统（gcourse）均通过不跟随重定向的首跳请求访问，
- * 3xx 跳转到 VPN 校验页或 CAS/门户登录页时必须直接识别为认证失效证据。
- */
-export function benbuGraduateRedirectEvidence(response: EasSessionResponse): string {
+/** 本部网关明确要求重新认证时，识别首跳即可，无需把教务 Cookie 发往认证站。 */
+function benbuGatewayRedirectEvidence(response: EasSessionResponse): string {
   if (response.statusCode < 300 || response.statusCode >= 400) return '';
   const location: string = response.location?.trim() ?? '';
   if (location.length === 0) return '';
@@ -85,12 +83,21 @@ export function benbuGraduateRedirectEvidence(response: EasSessionResponse): str
   if (/^https?:\/\/(?:ids\.hit\.edu\.cn|ids-hit-edu-cn\.vpn\.hit\.edu\.cn(?::\d+)?)\/authserver\/login(?:[/?#;]|$)/i.test(location)) {
     return 'login-redirect';
   }
-  if (/^https?:\/\/(?:ivpn|vpn)\.hit\.edu\.cn(?::\d+)?\/.*(?:login|auth)/i.test(location)) {
+  if (/^https?:\/\/(?:ivpn|vpn)\.hit\.edu\.cn(?::\d+)?\/(?:[^?#]*\/)?(?:login|auth|authserver)(?:[/?#;]|$)/i.test(location)) {
     return 'login-redirect';
   }
+  return '';
+}
+
+/** 本部研究生门户与课程系统还可能跳回各自系统的登录页。 */
+export function benbuGraduateRedirectEvidence(response: EasSessionResponse): string {
+  if (response.statusCode < 300 || response.statusCode >= 400) return '';
+  const gateway = benbuGatewayRedirectEvidence(response);
+  if (gateway) return gateway;
+  const location = response.location?.trim() ?? '';
   let path: string = location;
   const benbuGradHost: RegExpExecArray | null =
-    /^http:\/\/(?:yjsgl|gcourse)-hit-edu-cn\.vpn\.hit\.edu\.cn:1080(\/[\s\S]*)$/i.exec(location);
+    /^https?:\/\/(?:yjsgl|gcourse)-hit-edu-cn\.vpn\.hit\.edu\.cn:1080(\/[\s\S]*)$/i.exec(location);
   if (benbuGradHost !== null) {
     path = benbuGradHost[1];
   }
@@ -158,6 +165,10 @@ function evidenceSnippet(match: RegExpExecArray | null): string {
 export function expiredEvidence(response: EasSessionResponse): string {
   if (response.statusCode === 401) {
     return 'http-401';
+  }
+  if (response.benbuTeaching) {
+    const redirect = benbuGatewayRedirectEvidence(response);
+    if (redirect) return redirect;
   }
   if (response.weihaiDirect && response.statusCode >= 300 && response.statusCode < 400 &&
     /^(?:https?:)?\/\/ids\.hit(?:wh)?\.edu\.cn\/authserver\/login(?:[/?#]|$)/i.test((response.location ?? '').trim())) {

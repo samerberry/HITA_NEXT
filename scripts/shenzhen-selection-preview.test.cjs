@@ -91,21 +91,49 @@ test('ordinary Shenzhen schedule imports keep legacy index fallbacks and best-ef
   assert.deepEqual(periods.map(p => [p.from.hour, p.from.minute]), [[8, 30], [10, 30]]);
 });
 
-test('only Shenzhen More opens the shared academic sheet; loading never imports courses', () => {
+test('Shenzhen selection lives beside import, targets the selected term and never writes while loading', () => {
   const home = read('pages/Home.ets');
-  const menu = home.slice(home.indexOf('  tabMine() {'), home.indexOf('@Builder', home.indexOf('  tabMine() {')));
-  assert.match(menu, /课表工具[\s\S]*?campus === EasCampus\.SHENZHEN && !this\.sessionInfo\?\.demoMode\) \{\s*HitaListRow\([^\n]*'选课预览'[\s\S]*?openAcademicPanel\(6\)/);
-  assert.match(home, /academicPanelKind === 6\) \{\s*ShenzhenSelectionPanel\(\{[\s\S]*?this\.currentTimetable\?\.id[\s\S]*?this\.closeActiveSheet\(\)[\s\S]*?this\.refreshSummaries\(true\)/);
+  assert.doesNotMatch(home, /title:\s*'选课预览'|ShenzhenSelectionPanel\(\{/);
+  const importer = read('feature/timetable/views/ImportTimetablePanel.ets');
+  assert.match(importer, /if \(this\.canPreviewSelection\(\)\) \{\s*HeaderActionButton\(\{\s*label:\s*'选课预览'[\s\S]*?HeaderActionButton\(\{\s*label:\s*this\.importing/);
+  assert.match(importer, /ShenzhenSelectionPanel\(\{[\s\S]*?selectedTerm:\s*this\.selectedTerm\(\)/);
+  assert.match(importer, /selectedStartTime:\s*this\.startTime/);
+  assert.match(importer, /selectedSchedule:\s*this\.schedule/);
   assert.doesNotMatch(read('../resources/base/profile/main_pages.json'), /ShenzhenSelection(?:Page|Panel)/);
   const page = read('feature/timetable/views/ShenzhenSelectionPanel.ets');
-  assert.doesNotMatch(page, /@Entry|onPageShow|chooseTerm|刷新选课预览|arrow_clockwise|getRouter\(/);
+  assert.doesNotMatch(page, /@Entry|onPageShow|chooseTerm|nextTerm\(|getShenzhenTeachingTerms\(|刷新选课预览|arrow_clockwise|getRouter\(/);
   assert.match(page, /aboutToAppear\(\)[\s\S]*?void this\.load\(\)/);
-  assert.match(page, /@Watch\('load'\) timetableCode/);
+  assert.match(page, /@Watch\('load'\) selectedTerm/);
   assert.doesNotMatch(page.slice(page.indexOf('private async load'), page.indexOf('private switchView')), /Sync\.append|RdbHelper/);
   assert.match(page, /HeaderBackButton[\s\S]*?Text\('选课预览'\)[\s\S]*?CourseModeSegment/);
   const actions = page.slice(page.indexOf('private actions()'), page.indexOf('private courses()'));
   assert.match(actions, /HeaderActionButton\(\{ label: '第 '[\s\S]*?this\.chooseWeek\(\)[\s\S]*?Blank\(\)[\s\S]*?HeaderActionButton\([\s\S]*?'同步到时间表'[\s\S]*?void this\.sync\(\)/);
   assert.doesNotMatch(actions, /chevron_down|\.backgroundColor\(|\.border\(/);
+});
+
+test('import hides preview for other campuses, demo, missing terms, pending details and near-term classes', t => {
+  const importer = read('feature/timetable/views/ImportTimetablePanel.ets');
+  const methods = importer.slice(importer.indexOf('  private selectedTerm()'), importer.indexOf('  private openSubview()'));
+  const script = ts.transpileModule('class Importer {' + methods + '}', {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 }
+  }).outputText;
+  const page = new Function('EasCampus', 'ShenzhenSelectionPreview', script + ';return new Importer()')(EasCampus, Preview);
+  t.mock.method(Date, 'now', () => new Date(2027, 1, 22, 16).getTime());
+  const valid = {
+    session: session(), terms: terms(), selectedTermIndex: 1, startTime: new Date(2027, 2, 1).getTime(),
+    loading: false, detailsLoading: false
+  };
+  for (const invalid of [
+    { session: undefined }, { session: { campus: EasCampus.SHENZHEN, demoMode: true } },
+    { session: { campus: EasCampus.BENBU } }, { session: { campus: EasCampus.WEIHAI } },
+    { selectedTermIndex: -1 }, { loading: true }, { detailsLoading: true }, { startTime: 0 },
+    { startTime: new Date(2027, 1, 28).getTime() }
+  ]) {
+    Object.assign(page, valid, invalid);
+    assert.equal(page.canPreviewSelection(), false);
+  }
+  Object.assign(page, valid);
+  assert.equal(page.canPreviewSelection(), true);
 });
 
 test('the view toggle animates both directions and preserves the week and selection', () => {
@@ -145,30 +173,28 @@ test('the compact preview uses the shared segment and a single week picker, with
   assert.match(page.scheduleNotice(), /1 门.*校历.*默认作息/);
 });
 
-test('next teaching term follows autumn, spring, summer and crosses years without changing server codes', () => {
-  const rows = parseShenzhenWebTerms(JSON.stringify([
-    { xn: '2026-2027', xq: '1' }, { xn: '2025-2026', xq: '3' },
-    { xn: '2026-2027', xq: '2', xqmc: '夏季学期' }, { xn: '2025-2026', xq: '1' },
-    { xn: '2025-2026', xq: '2' }, { xn: '2026-2027', xq: '3', xqmc: '春季学期', xnxq: '2026-2027-3' }
-  ]));
-  for (const [current, next] of [[3, 4], [4, 1], [1, 0], [0, 5], [5, 2], [2, -1]]) {
-    rows[current].isCurrent = true;
-    assert.equal(Preview.nextTerm(rows, ''), rows[next]);
-    rows[current].isCurrent = false;
+test('selection opens at least seven local calendar days before the chosen start, including the full seventh day', () => {
+  const start = new Date(2027, 0, 4).getTime();
+  const boundary = new Date(2026, 11, 28, 23, 59, 59, 999).getTime();
+  for (const invalid of [undefined, NaN, Infinity, -1, 0, boundary - 1, boundary]) {
+    assert.equal(Preview.canPreview(invalid, boundary), false);
   }
-  assert.equal(Preview.nextTerm(rows, '', new Date(2026, 11, 25)).selectionCode, '2026-2027-3');
-  assert.equal(Preview.nextTerm(rows, 'SHENZHEN:2025-20263', new Date(2026, 7, 1)), rows[0]);
-  assert.equal(Preview.nextTerm([], ''), undefined);
+  assert.equal(Preview.canPreview(start, boundary), true);
+  assert.equal(Preview.canPreview(start, boundary + 1), false);
+  assert.equal(Preview.canPreview(start, new Date(2026, 11, 10).getTime()), true);
+  assert.equal(Preview.canPreview(new Date(2027, 0, 3, 23, 59).getTime(), boundary), false);
+  assert.equal(Preview.canPreview(start, NaN), false);
 });
 
-test('preview reads uncached teaching terms and does not advance an already shifted selection term', async () => {
+test('uncached teaching terms preserve the server selection code even if another term is current', async () => {
   const provider = new Provider({ async request(s, config, path, options) {
     assert.equal(path, '/component/queryXnxq');
     assert.equal(options.useCache, false);
     return { statusCode: 200, body: JSON.stringify([{ ...termRows[0], sfdqxq: 1 }, termRows[1]]) };
   } });
   const rows = await provider.getShenzhenTeachingTerms(Object.assign(session(), { stuId: 'test-student' }));
-  assert.equal(Preview.nextTerm(rows, '').termCode, '2');
+  assert.equal(rows.find(term => term.isCurrent).termCode, '1');
+  assert.equal(rows.find(term => term.termCode === '2').selectionCode, '2026-2027-2');
 });
 
 test('week picker animates to the target and ignores stale or out-of-range choices', () => {
@@ -297,32 +323,74 @@ test('incomplete courses stay in the list with credits, not a misleading partial
   assert.deepEqual(preview.weeks, []);
 });
 
+test('preview and sync use the exact selected semester, date and edited bells without refetching import details', async t => {
+  const account = session();
+  t.mock.method(EasSessionStore, 'getInstance', () => ({ init: async () => {}, loadPreferred: async () => account }));
+  const requested = [];
+  const clicked = [];
+  const first = parseShenzhenWebTerms(JSON.stringify([
+    { xn: '2027-2028', xq: '3', xqmc: '春季学期', xnxq: '2027-2028-3' }
+  ]))[0];
+  const start = new Date(2028, 2, 6).getTime();
+  const calls = ['getShenzhenTeachingTerms', 'getStartDate', 'getShenzhenScheduleStructure']
+    .map(name => t.mock.method(Provider.prototype, name, async () => []));
+  t.mock.method(Provider.prototype, 'getShenzhenSelection', async (_, term) => {
+    requested.push(term);
+    return selected([{ ...row, pkjgmx: '1周,星期一第1节 A101' }]);
+  });
+  const page = new Page();
+  const busy = [];
+  page.getUIContext = () => ({ getHostContext() {}, getPromptAction: () => ({ showToast() {} }) });
+  page.onBusy = value => busy.push(value);
+  page.timetableId = 'active';
+  page.selectedStartTime = start;
+  page.selectedSchedule = [Period.ofHour(10, 45, 11, 35)];
+  await page.load();
+  assert.equal(page.preview.events.length, 0);
+  assert.match(page.error, /学期/);
+  page.selectedTerm = first;
+  await page.load();
+  assert.deepEqual(requested, [first]);
+  assert.ok(calls.every(call => call.mock.callCount() === 0));
+  assert.equal(page.term.selectionCode, '2027-2028-3');
+  assert.equal(page.preview.table.startTime, start);
+  assert.equal(page.preview.events[0].from, new Date(2028, 2, 6, 10, 45).getTime());
+  const { RdbHelper } = load('common/db/RdbHelper.ets');
+  t.mock.method(RdbHelper, 'getInstance', () => ({}));
+  t.mock.method(Sync, 'append', async (_, id, term, preview, active) => {
+    clicked.push([id, term, preview, active()]);
+    return 'ok';
+  });
+  await page.sync();
+  assert.deepEqual(clicked, [['active', first, page.preview, true]]);
+  assert.deepEqual(busy, [true, false]);
+  page.visible = false;
+  await page.sync();
+  assert.equal(clicked.length, 1);
+  assert.deepEqual(busy, [true, false]);
+});
+
 test('late term responses and account changes cannot replace the latest preview', async t => {
   let account = session();
   t.mock.method(EasSessionStore, 'getInstance', () => ({ init: async () => {}, loadPreferred: async () => account }));
   const choices = parseShenzhenWebTerms(JSON.stringify([...termRows, { xn: '2026-2027', xq: '3' }]));
-  let current = 0;
-  t.mock.method(Provider.prototype, 'getShenzhenTeachingTerms', async () => {
-    choices.forEach((term, i) => { term.isCurrent = i === current; });
-    return choices;
-  });
-  t.mock.method(Provider.prototype, 'getStartDate', async () => { throw new Error('unavailable'); });
-  t.mock.method(Provider.prototype, 'getShenzhenScheduleStructure', async () => []);
+  choices[1].isCurrent = true;
   let finish;
   const slow = new Promise(resolve => { finish = resolve; });
   t.mock.method(Provider.prototype, 'getShenzhenSelection', async (_, term) =>
     term.termCode === '3' ? slow : selected([row]));
   const page = new Page();
   page.getUIContext = () => ({ getHostContext() {} });
+  page.selectedTerm = choices[1];
   await page.load();
   assert.equal(page.term, choices[1]);
   page.week = 4;
   await page.load();
   assert.equal(page.week, 4);
-  current = 1;
+  page.selectedTerm = choices[2];
   const pending = page.load();
   await new Promise(resolve => setImmediate(resolve));
-  current = 0;
+  page.selectedTerm = choices[1];
   await page.load();
   finish([]);
   await pending;
@@ -453,6 +521,39 @@ test('timeline crosses holidays in both directions, isolates other campuses and 
   }
 });
 
+test('exam weeks 18 and 19 keep the displayed term after loading events, even when classes end in week 17', async () => {
+  const { TimetableTimeline } = load('feature/timetable/data/TimetableTimeline.ets');
+  const { WidgetWeek } = load('feature/widget/WidgetWeek.ets');
+  const week = 7 * 86400000;
+  const start = new Date(2026, 7, 31).getTime();
+  const day = n => start + (n - 1) * week;
+  for (const campus of ['WEIHAI', 'BENBU', 'SHENZHEN']) {
+    const { table } = destination();
+    Object.assign(table, { code: campus + ':2026-20271', startTime: start, endTime: day(20) - 1 });
+    const next = Object.assign(new EasTimetable(), { id: 'next', code: campus + ':2026-20272',
+      startTime: day(27), endTime: day(45) - 1 });
+    const at = (type, n) => ({ id: String(n), timetableId: table.id, type,
+      from: day(n) + 8 * 3600000, to: day(n) + 10 * 3600000, name: 'Math', place: '' });
+    for (const tables of [[table], [table, next]]) {
+      const timeline = TimetableTimeline.build(table, tables, day(17));
+      const rows = [at(EasEventType.CLASS, 17), at(EasEventType.EXAM, 19)];
+      for (const includeWeek18 of [false, true]) {
+        if (includeWeek18) rows.push(at(EasEventType.EXAM, 18));
+        assert.deepEqual(await timeline.events({ getTimelineEvents: async () => rows }), rows);
+        for (const n of [18, 19]) {
+          assert.equal(timeline.termAt(day(n)), table);
+          assert.equal(timeline.weekAt(day(n)), n);
+          assert.equal(timeline.weekAt(day(n + 1) - 1), n);
+        }
+        assert.equal(timeline.termAt(day(20)), undefined);
+        if (tables.length === 2) assert.equal(timeline.weekAt(day(27)), 1);
+        const packed = WidgetWeek.pack(rows, day(19), table, timeline);
+        assert.equal(WidgetWeek.view(packed, true, 'ready', day(19), true).days[1].teachingWeek, 19);
+      }
+    }
+  }
+});
+
 test('a late exam remains visible in a gap without extending teaching weeks or shadowing the new term', async () => {
   const { TimetableTimeline } = load('feature/timetable/data/TimetableTimeline.ets');
   const { db, table, tables, events } = destination();
@@ -468,6 +569,26 @@ test('a late exam remains visible in a gap without extending teaching weeks or s
   assert.equal(timeline.weekAt(exam.from), -1);
   assert.equal(timeline.weekAt(monday), 1);
   assert.equal(timeline.termAt(monday).id, tables[1].id);
+});
+
+test('a separate resit before spring leaves the autumn finals intact and a reload clears a stale break', async () => {
+  const { TimetableTimeline } = load('feature/timetable/data/TimetableTimeline.ets');
+  const { table } = destination();
+  const week = 7 * 86400000;
+  const date = n => table.startTime + (n - 1) * week;
+  const spring = Object.assign(new EasTimetable(), { id: 'spring', code: 'SHENZHEN:2026-20272',
+    startTime: date(26), endTime: date(44) - 1 });
+  table.endTime = spring.startTime - 1;
+  const timeline = TimetableTimeline.build(table, [table, spring], date(18));
+  const row = (n, type) => ({ timetableId: table.id, type, from: date(n) + 1000, to: date(n) + 2000 });
+  const resit = row(25, EasEventType.EXAM);
+  const rows = [resit, row(17, EasEventType.CLASS), row(19, EasEventType.EXAM)];
+  const db = { getTimelineEvents: async () => rows };
+  assert.ok((await timeline.events(db)).includes(resit));
+  assert.deepEqual([18, 19, 20, 25, 26].map(n => timeline.weekAt(date(n))), [18, 19, -1, -1, 1]);
+  rows.push(row(24, EasEventType.CLASS));
+  assert.deepEqual(await timeline.events(db), rows);
+  assert.deepEqual([24, 25, 26].map(n => timeline.weekAt(date(n))), [24, 25, 1]);
 });
 
 test('sync rejects placeholder and stale dates, changed accounts, other campuses and missing targets', async () => {

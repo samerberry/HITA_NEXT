@@ -1,14 +1,5 @@
 import { EasTermSubject, EasEventItem, EasTimePeriodInDay, EasTimetable, WEEK_MILLIS } from '../../../common/model/timetable/TimetableModels';
-import { EasTermItem } from '../model/EasModels';
 import { ShenzhenSelectedCourse } from './ShenzhenWebTimetableParser';
-
-// 教学年从秋季开始，次年春、夏仍属同一学年。优先用学期名称，保留接口原始代码。
-function termOrder(term: EasTermItem): number {
-  const year = parseInt(term.yearCode, 10);
-  const season = /[秋春夏冬寒]/.exec(term.termName);
-  const index = season ? '秋春夏'.indexOf(season[0]) : Number(term.termCode) - 1;
-  return index >= 0 && index < 3 ? year * 3 + index : -1;
-}
 
 function selectionWeeks(expression: string, parity: string): number[] {
   let source = expression.replace(/\s/g, '').replace(/[，、]/g, ',').replace(/[至到~～]/g, '-');
@@ -72,17 +63,13 @@ export class ShenzhenSelectionPreview {
   hasCalendar: boolean = false;
   defaultSchedule: boolean = false;
 
-  static nextTerm(terms: EasTermItem[], timetableCode: string, now: Date = new Date()): EasTermItem | undefined {
-    const current = terms.find((term: EasTermItem) => term.isCurrent);
-    const local = terms.find((term: EasTermItem) => timetableCode === 'SHENZHEN:' + term.getCode());
-    const month = now.getMonth() + 1;
-    const year = now.getFullYear() - (month < 9 ? 1 : 0);
-    const estimate = year * 3 + (month === 1 || month >= 9 ? 0 : month < 7 ? 1 : 2);
-    // 无教学学期标记时优先参考当前课表，但不让多年前的历史课表决定预览学期。
-    const order = current ? termOrder(current) :
-      local && Math.abs(termOrder(local) - estimate) <= 1 ? termOrder(local) : estimate;
-    if (order < 0) return undefined;
-    return terms.find((term: EasTermItem) => termOrder(term) === order + 1);
+  /** 按本地自然日比较，距离开学恰好七天时全天可预览。 */
+  static canPreview(startTime: number, now: number = Date.now()): boolean {
+    if (!Number.isFinite(startTime) || !Number.isFinite(now) || startTime <= 0) return false;
+    const threshold = new Date(now);
+    threshold.setHours(0, 0, 0, 0);
+    threshold.setDate(threshold.getDate() + 7);
+    return new Date(startTime).getTime() >= threshold.getTime();
   }
 
   static build(courses: ShenzhenSelectedCourse[], start: number | undefined,

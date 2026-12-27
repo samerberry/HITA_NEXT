@@ -225,6 +225,132 @@ test('single-date mode ignores weekly choices and uses the selected calendar day
   assert.equal(day.getTime(), form.todayBase + 10 * 86400000);
 });
 
+test('opening weeks 18 and 19 defaults a single class to the displayed week, including the last Sunday', async () => {
+  const { tt, db, commits } = formSetup();
+  tt.endTime = new Date(2027, 0, 11).getTime() - 1;
+  const { EventEditorForm } = load('pages/AddEventPage.ets', { db });
+  for (const [week, today, expectedDay] of [[18, 26, 2], [19, 27, 10]]) {
+    const form = Object.assign(new EventEditorForm(), { sheetMode: true, initialType: 'CLASS',
+      targetTimetableId: tt.id, targetWeek: week, todayBase: new Date(2026, 11, today).getTime(), name: '数学' });
+    form.getUIContext = () => ({ getHostContext: () => ({}), getPromptAction: () => ({ showToast() {} }) });
+    await form.aboutToAppear();
+    assert.equal(form.dateMode, 0);
+    assert.deepEqual(form.selectedWeeks, [week]);
+    assert.deepEqual(form.selectedWeekdays, [today === 26 ? 6 : 7]);
+    assert.equal(form.dateText(), '2027-01-' + String(expectedDay).padStart(2, '0'));
+    Object.assign(form, { fromPeriod: 1, toPeriod: 2 });
+    await form.save();
+    const events = commits.at(-1)[1];
+    assert.equal(events.length, 1);
+    assert.equal(events[0].timetableId, tt.id);
+    assert.equal(tt.getWeekNumber(events[0].from), week);
+    assert.equal(new Date(events[0].from).getDate(), expectedDay);
+  }
+});
+
+async function openGridDraft(targetSlot, initialType = 'CLASS') {
+  const { tt, db, commits } = formSetup();
+  tt.endTime = new Date(2027, 0, 11).getTime() - 1;
+  tt.scheduleStructure = EasTimetable.getWeihaiTimeStructure();
+  const { EventEditorForm } = load('pages/AddEventPage.ets', { db });
+  const form = Object.assign(new EventEditorForm(), {
+    sheetMode: true, initialType, targetTimetableId: tt.id, targetWeek: 19, targetSlot,
+    todayBase: new Date(2026, 11, 26).getTime()
+  });
+  form.getUIContext = () => ({ getHostContext: () => ({}), getPromptAction: () => ({ showToast() {} }) });
+  await form.aboutToAppear();
+  assert.equal(form.loadFailed, false);
+  assert.equal(commits.length, 0);
+  return { form, commits };
+}
+
+test('long pressing the last Sunday prefills Weihai periods 3–4 across date and time modes', async () => {
+  const { form, commits } = await openGridDraft({ weekday: 7, start: 605, end: 710 });
+  assert.equal(form.dateMode, 0);
+  assert.equal(form.dateText(), '2027-01-10');
+  assert.deepEqual(form.selectedWeeks, [19]);
+  assert.deepEqual(form.selectedWeekdays, [7]);
+  assert.deepEqual([form.timeMode, form.fromPeriod, form.toPeriod], [1, 3, 4]);
+  form.selectTimeMode(0);
+  assert.deepEqual(form.selectedTime(), [605, 710]);
+  form.selectTimeMode(1);
+  assert.deepEqual([form.fromPeriod, form.toPeriod], [3, 4]);
+  form.dateMode = 1;
+  form.name = '数学';
+  await form.save();
+  const events = commits[0][1];
+  assert.equal(events.length, 1);
+  assert.equal(events[0].from, new Date(2027, 0, 10, 10, 5).getTime());
+  assert.equal(events[0].to, new Date(2027, 0, 10, 11, 50).getTime());
+  assert.deepEqual([events[0].fromNumber, events[0].lastNumber], [3, 4]);
+});
+
+test('shortening a prefilled pair with the period picker saves just the selected period', async () => {
+  const { form, commits } = await openGridDraft({ weekday: 7, start: 605, end: 710 });
+  form.showCourseTextPicker = options => {
+    assert.equal(options.selected, 3);
+    options.onAccept({ index: 2 });
+  };
+  form.choosePeriod(false);
+  assert.deepEqual(form.selectedTime(), [605, 650]);
+  form.name = '数学';
+  await form.save();
+  const events = commits[0][1];
+  assert.equal(events.length, 1);
+  assert.equal(events[0].from, new Date(2027, 0, 10, 10, 5).getTime());
+  assert.equal(events[0].to, new Date(2027, 0, 10, 10, 50).getTime());
+  assert.deepEqual([events[0].fromNumber, events[0].lastNumber], [3, 3]);
+});
+
+test('long pressing a break uses clock times and saving keeps the manually revised date and times', async () => {
+  const { form, commits } = await openGridDraft({ weekday: 1, start: 585, end: 605 });
+  assert.equal(form.dateText(), '2027-01-04');
+  assert.equal(form.timeMode, 0);
+  assert.deepEqual(form.selectedTime(), [585, 605]);
+  form.name = '数学';
+  form.dayOffset += 1;
+  form.acceptTime(true, 9, 49);
+  form.acceptTime(false, 10, 2);
+  await form.save();
+  const events = commits[0][1];
+  assert.equal(events.length, 1);
+  assert.equal(events[0].from, new Date(2027, 0, 5, 9, 49).getTime());
+  assert.equal(events[0].to, new Date(2027, 0, 5, 10, 2).getTime());
+  assert.deepEqual([events[0].fromNumber, events[0].lastNumber], [0, 0]);
+});
+
+test('the plus menu keeps its normal class date and exams ignore course slot defaults', async () => {
+  const { form } = await openGridDraft();
+  assert.equal(form.dateText(), '2027-01-09');
+  assert.deepEqual(form.selectedTime(), [-1, -1]);
+  const { form: exam } = await openGridDraft({ weekday: 7, start: 605, end: 650 }, 'EXAM');
+  assert.equal(exam.dateText(), '2026-12-26');
+  assert.deepEqual(exam.selectedTime(), [-1, -1]);
+});
+
+test('changing the default day survives save and other entry points keep their own dates', async () => {
+  const { tt, db, commits } = formSetup();
+  const { EventEditorForm } = load('pages/AddEventPage.ets', { db });
+  const open = async (options, params = {}) => {
+    const form = Object.assign(new EventEditorForm(), { sheetMode: true, initialType: 'CLASS',
+      targetTimetableId: tt.id, todayBase: new Date(2026, 11, 26).getTime(), name: '数学' }, options);
+    form.getUIContext = () => ({ getHostContext: () => ({}), getPromptAction: () => ({ showToast() {} }),
+      getRouter: () => ({ getParams: () => params }) });
+    await form.aboutToAppear();
+    assert.equal(form.loadFailed, false);
+    return form;
+  };
+  assert.equal((await open({})).dateText(), '2026-12-26');
+  assert.equal((await open({ targetWeek: 19, initialType: 'EXAM' })).dateText(), '2026-12-26');
+  assert.equal((await open({ sheetMode: false }, { week: '19', offset: '2' })).dateText(), '2026-12-28');
+  assert.equal((await open({ sheetMode: false }, { week: '19', offset: '0' })).dateText(), '2026-12-26');
+  const form = await open({ targetWeek: 19 });
+  Object.assign(form, { dayOffset: 3, fromPeriod: 1, toPeriod: 2 });
+  await form.save();
+  assert.equal(form.dateText(), '2026-12-29');
+  assert.equal(new Date(commits[0][1][0].from).getDate(), 29);
+});
+
 test('a deleted target timetable does not silently redirect the addition elsewhere', async () => {
   const { form, db, commits } = formSetup();
   db.getTimetableById = async () => undefined;

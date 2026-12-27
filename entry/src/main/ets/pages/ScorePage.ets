@@ -18,12 +18,15 @@ import { EasDataProvider } from '../feature/eas/EasDataProvider';
 import { EasApiClient } from '../feature/eas/EasApiClient';
 import { EasCourseScoreItem, EasTermItem } from '../feature/eas/model/EasModels';
 import { ScoreService } from '../feature/eas/ScoreService';
+import { ScoreDistribution, ScoreTrend } from '../feature/eas/data/ScoreAnalysis';
+import { ScoreDistributionCard, ScoreTrendCard, scoreBandColor } from '../feature/eas/ScoreCharts';
+import { CourseModeSegment } from '../feature/timetable/views/CourseModeSegment';
 import { BenbuGcourseBridgeNeededError, BenbuGraduateData, BenbuGraduateScores, isBenbuGraduate } from '../feature/eas/data/BenbuGraduateData';
 import { EasCampusUrls, EasUserAgent } from '../feature/eas/webLogin/EasWebLoginConfig';
 import { EasWebLoginController } from '../feature/eas/webLogin/EasWebLoginController';
 import { hostOf, pathOf } from '../feature/eas/webLogin/EasWebLoginProbe';
 import { ScoreTestType, OfficialScoreSummary, LocalScoreStatistics, localScoreStatistics,
-  numericScore, parseLegacyScores, scoreErrorMessage } from '../feature/eas/data/ScoreData';
+  parseLegacyScores, scoreErrorMessage } from '../feature/eas/data/ScoreData';
 
 const CAMPUSES: EasCampus[] = [EasCampus.SHENZHEN, EasCampus.BENBU, EasCampus.WEIHAI];
 const CAMPUS_NAMES: string[] = ['深圳', '本部', '威海'];
@@ -50,6 +53,12 @@ export struct ScorePage {
   @State scores: EasCourseScoreItem[] = [];
   @State summary: OfficialScoreSummary = new OfficialScoreSummary();
   @State statistics: LocalScoreStatistics = new LocalScoreStatistics();
+  @State private viewIndex: number = 0;
+  @State private distribution: ScoreDistribution = new ScoreDistribution();
+  @State private selectedBand: number = -1;
+  @State private trend: ScoreTrend | undefined = undefined;
+  @State private trendLoading: boolean = false;
+  private trendGeneration: number = 0;
   @State loading: boolean = true;
   @State queried: boolean = false;
   @State errorText: string = '';
@@ -108,10 +117,74 @@ export struct ScorePage {
   }
 
   private resetResult(): void {
+    this.resetCharts();
     this.scores = []; this.summary = new OfficialScoreSummary();
     this.statistics = new LocalScoreStatistics();
     this.errorText = ''; this.summaryMessage = ''; this.queried = false;
     this.fadeOpacity = 0;
+  }
+
+  private resetCharts(): void {
+    this.trendGeneration++;
+    this.trendLoading = false;
+    this.trend = undefined;
+    this.distribution = new ScoreDistribution();
+    this.selectedBand = -1;
+  }
+
+  private updateCharts(): void {
+    const type = TYPES[this.typeIndex];
+    if (type === ScoreTestType.CREDIT || this.demoMode || (this.viewIndex === 2 && !ScoreTrend.available(type))) {
+      this.viewIndex = 0;
+    }
+    if (type !== ScoreTestType.CREDIT) this.distribution = new ScoreDistribution(this.scores);
+    if (this.viewIndex === 2) void this.loadTrend();
+  }
+
+  private selectView(index: number): void {
+    if (index === this.viewIndex) return;
+    this.trendGeneration++;
+    this.trendLoading = false;
+    this.selectedBand = -1;
+    this.viewIndex = index;
+    if (index === 2 && !this.trend) void this.loadTrend();
+  }
+
+  private shownScores(): EasCourseScoreItem[] {
+    if (this.viewIndex !== 1 || this.selectedBand < 0) return this.scores;
+    return this.scores.filter((item: EasCourseScoreItem) => ScoreDistribution.band(item) === this.selectedBand);
+  }
+
+  private async loadTrend(): Promise<void> {
+    const session = this.session;
+    const term = this.terms[this.termIndex];
+    const type = TYPES[this.typeIndex];
+    if (!session || !term || this.demoMode || !ScoreTrend.available(type)) return;
+    const generation = this.generation;
+    const request = ++this.trendGeneration;
+    const active = (): boolean => request === this.trendGeneration && generation === this.generation &&
+      this.session === session && this.viewIndex === 2;
+    this.trendLoading = true;
+    this.trend = undefined;
+    try {
+      const trend = await ScoreTrend.load(this.terms, term, type, this.scores,
+        async (other: EasTermItem): Promise<EasCourseScoreItem[]> => {
+          if (this.benbuGraduateSession && this.benbuCachedAllScores !== undefined) return this.benbuCachedAllScores;
+          if (session.campus === EasCampus.WEIHAI && !this.graduateScores) {
+            return this.service.weihaiTranscript(session, other, type, active);
+          }
+          return (await this.service.query(session, other, type, false)).items;
+        }, active);
+      if (active()) this.trend = trend;
+    } catch (e) {
+      if (active()) {
+        const trend = new ScoreTrend();
+        trend.error = scoreErrorMessage(e instanceof Error ? e.message : '');
+        this.trend = trend;
+      }
+    } finally {
+      if (active()) this.trendLoading = false;
+    }
   }
 
   private async loadTerms(): Promise<void> {
@@ -177,6 +250,7 @@ export struct ScorePage {
       this.scores = result.items; this.summary = result.summary;
       this.statistics = localScoreStatistics(result.items, TYPES[this.typeIndex] !== ScoreTestType.MIDTERM && TYPES[this.typeIndex] !== ScoreTestType.CREDIT);
       this.summaryMessage = result.summaryMessage; this.queried = true;
+      this.updateCharts();
     } catch (error) {
       if (generation !== this.generation) return;
       if (this.benbuGraduateSession && error instanceof BenbuGcourseBridgeNeededError) {
@@ -190,6 +264,7 @@ export struct ScorePage {
   }
 
   private applyBenbuGradeItems(items: EasCourseScoreItem[], term: EasTermItem, fromWeb: boolean): void {
+    this.resetCharts();
     this.errorText = '';
     try {
       const filtered: BenbuGraduateScores = BenbuGraduateData.filterScoresForTerm(items, term);
@@ -210,6 +285,7 @@ export struct ScorePage {
       this.summaryMessage = '无法识别成绩学期，请切换到全部学期查看';
       this.queried = true;
     }
+    this.updateCharts();
   }
 
   private async openBenbuGradeWebBridge(initialHint: string): Promise<void> {
@@ -400,15 +476,19 @@ export struct ScorePage {
     void this.probeBenbuGrades(session, generation, attempt, 8, true);
   }
 
-  private details(item: EasCourseScoreItem): void {
-    this.getUIContext().getPromptAction().showDialog({
-      title: item.courseName,
-      message: (TYPES[this.typeIndex] === ScoreTestType.CREDIT ? '学分绩：' : '成绩：') + item.displayScore() + '\n课程代码：' + (item.courseCode || '—') +
-        '\n学分：' + item.credits + '\n学时：' + item.hours + '\n学期：' + item.termName +
-        '\n课程性质：' + (item.courseProperty || '—') + '\n课程类别：' + (item.courseCategory || '—') +
-        '\n考核方式：' + (item.assessMethod || '—') + '\n开课单位：' + (item.schoolName || '—'),
-      buttons: [{ text: '知道了', color: $r('app.color.hita_primary') }]
-    });
+  private async details(item: EasCourseScoreItem): Promise<void> {
+    try {
+      await this.getUIContext().getPromptAction().showDialog({
+        title: item.courseName,
+        message: (TYPES[this.typeIndex] === ScoreTestType.CREDIT ? '学分绩：' : '成绩：') + item.displayScore() + '\n课程代码：' + (item.courseCode || '—') +
+          '\n学分：' + item.credits + '\n学时：' + item.hours + '\n学期：' + item.termName +
+          '\n课程性质：' + (item.courseProperty || '—') + '\n课程类别：' + (item.courseCategory || '—') +
+          '\n考核方式：' + (item.assessMethod || '—') + '\n开课单位：' + (item.schoolName || '—'),
+        buttons: [{ text: '知道了', color: $r('app.color.hita_primary') }]
+      });
+    } catch (_) {
+      // 退出成绩页时对话框可能已被系统关闭。
+    }
   }
 
   private number(value: number): string { return value < 0 ? '—' : Number(value.toFixed(2)).toString(); }
@@ -479,7 +559,7 @@ export struct ScorePage {
           .enabled(!this.demoMode)
           .onSelect((index: number) => {
             if (this.demoMode || index === this.campusIndex) return;
-            this.campusIndex = index; this.typeIndex = 0; this.terms = []; this.loadTerms();
+            this.campusIndex = index; this.typeIndex = 0; this.viewIndex = 0; this.terms = []; this.loadTerms();
           })
         if (!this.graduateScores) {
           Select(TYPE_NAMES.slice(0, this.campusIndex === 0 ? 2 : (CAMPUSES[this.campusIndex] === EasCampus.WEIHAI ? 5 : 4)).map((name: string): SelectOption => ({ value: name })))
@@ -575,24 +655,45 @@ export struct ScorePage {
         Scroll(this.pageScroller) {
           Column({ space: 12 }) {
             this.queryFilters()
-            this.statisticsCard()
-            if (this.scores.length === 0) {
-              Text('所选学期及成绩类型暂无成绩').fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).margin(24)
+            if (!this.demoMode && TYPES[this.typeIndex] !== ScoreTestType.CREDIT) {
+              CourseModeSegment({
+                labels: TYPES[this.typeIndex] === ScoreTestType.MIDTERM ? ['成绩', '分布'] : ['成绩', '分布', '趋势'],
+                selectedIndex: this.viewIndex, onSelect: (index: number) => this.selectView(index)
+              }).width('100%')
             }
-            ForEach(this.scores, (item: EasCourseScoreItem) => {
-              Column({ space: 8 }) {
-                Row({ space: 12 }) {
-                  Text(item.courseName).fontSize(HitaDesign.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.hita_text')).layoutWeight(1)
-                  Text(item.displayScore()).fontSize(HitaDesign.title).fontWeight(FontWeight.Medium)
-                    .fontColor(TYPES[this.typeIndex] !== ScoreTestType.CREDIT && numericScore(item.displayScore()) >= 0 && numericScore(item.displayScore()) < 60 ?
-                      $r('app.color.hita_error') : $r('app.color.hita_primary'))
-                }.width('100%')
-                Text([this.terms[this.termIndex]?.name === '全部学期' ? item.termName : '',
-                  item.courseCode, item.courseProperty, item.credits + ' 学分'].filter((v: string) => v.length > 0).join(' · '))
-                  .fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).width('100%')
-              }.width('100%').padding(16).borderRadius(HitaDesign.cardRadius).backgroundColor($r('app.color.hita_surface'))
-                .onClick(() => this.details(item))
-            })
+            if (this.viewIndex === 0) {
+              this.statisticsCard()
+            } else if (this.viewIndex === 1) {
+              ScoreDistributionCard({
+                distribution: this.distribution, selected: this.selectedBand, midterm: TYPES[this.typeIndex] === ScoreTestType.MIDTERM,
+                onSelect: (index: number) => { this.selectedBand = this.selectedBand === index ? -1 : index; }
+              })
+            } else if (this.trendLoading) {
+              LoadingProgress().width(HitaDesign.iconXl).height(HitaDesign.iconXl).color($r('app.color.hita_primary'))
+              Text('正在读取各学期成绩…').fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary'))
+            } else if (this.trend) {
+              ScoreTrendCard({ trend: this.trend, onRetry: () => { void this.loadTrend(); } })
+            }
+            if (this.viewIndex !== 2) {
+              if (this.scores.length === 0) {
+                Text('所选学期及成绩类型暂无成绩').fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).margin(24)
+              }
+              ForEach(this.shownScores(), (item: EasCourseScoreItem) => {
+                Column({ space: 8 }) {
+                  Row({ space: 12 }) {
+                    Text(item.courseName).fontSize(HitaDesign.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.hita_text')).layoutWeight(1)
+                    Text(item.displayScore()).fontSize(HitaDesign.title).fontWeight(FontWeight.Medium)
+                      .fontColor(TYPES[this.typeIndex] === ScoreTestType.CREDIT || TYPES[this.typeIndex] === ScoreTestType.MIDTERM ?
+                        $r('app.color.hita_primary') :
+                        scoreBandColor(ScoreDistribution.band(item)))
+                  }.width('100%')
+                  Text([this.terms[this.termIndex]?.name === '全部学期' ? item.termName : '',
+                    item.courseCode, item.courseProperty, item.credits + ' 学分'].filter((v: string) => v.length > 0).join(' · '))
+                    .fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).width('100%')
+                }.width('100%').padding(16).borderRadius(HitaDesign.cardRadius).backgroundColor($r('app.color.hita_surface'))
+                  .onClick(() => this.details(item))
+              })
+            }
           }.width('100%').padding({ left: 16, right: 16, top: HEADER_HEIGHT, bottom: 16 + this.navBarInset })
         }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
           .onDidScroll(() => {

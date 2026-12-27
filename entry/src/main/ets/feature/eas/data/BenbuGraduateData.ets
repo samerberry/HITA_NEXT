@@ -511,8 +511,8 @@ export class BenbuGraduateData {
         }
         return response.body;
       }
-      const location: string = response.location.trim();
-      if (location.length === 0 || /[\\\x00-\x20]/.test(location)) break;
+      const location: string = BenbuGraduateData.secureBridgeLocation(response.location);
+      if (!location) break;
       let destination: string = '';
       if (location === COURSE_ORIGIN || location.startsWith(COURSE_ORIGIN + '/')) {
         base = COURSE_ORIGIN;
@@ -597,19 +597,29 @@ export class BenbuGraduateData {
     return merged;
   }
 
+  // 旧门户模板可能仍含 HTTP 地址。先校验固定应用源，保留路径与一次性参数，只通过 HTTPS 发送。
+  private static secureBridgeLocation(raw: string): string {
+    const location = raw.trim();
+    if (/[\\\x00-\x20]/.test(location)) return '';
+    if (!/^http:\/\//i.test(location)) return location;
+    const upgraded = 'https:' + location.substring(5);
+    return upgraded === COURSE_ORIGIN || upgraded.startsWith(COURSE_ORIGIN + '/') ||
+      upgraded === EasCampusUrls.GRADUATE_BASE || upgraded.startsWith(EasCampusUrls.GRADUATE_BASE + '/') ? upgraded : '';
+  }
+
   private static extractHtmlRedirect(html: string): string {
     const jsLoc: RegExpExecArray | null =
-      /(?:window\.)?location(?:\.href)?\s*=\s*["'](http:\/\/gcourse-hit-edu-cn\.vpn\.hit\.edu\.cn:1080\/[^"']+)["']/i.exec(html);
-    if (jsLoc !== null) return jsLoc[1];
+      /(?:window\.)?location(?:\.href)?\s*=\s*["'](https?:\/\/gcourse-hit-edu-cn\.vpn\.hit\.edu\.cn:1080\/[^"']+)["']/i.exec(html);
+    if (jsLoc !== null) return BenbuGraduateData.secureBridgeLocation(jsLoc[1]);
     const jsCall: RegExpExecArray | null =
-      /(?:location\.(?:replace|assign)|window\.open)\s*\(\s*["'](http:\/\/gcourse-hit-edu-cn\.vpn\.hit\.edu\.cn:1080\/[^"']+)["']/i.exec(html);
-    if (jsCall !== null) return jsCall[1];
+      /(?:location\.(?:replace|assign)|window\.open)\s*\(\s*["'](https?:\/\/gcourse-hit-edu-cn\.vpn\.hit\.edu\.cn:1080\/[^"']+)["']/i.exec(html);
+    if (jsCall !== null) return BenbuGraduateData.secureBridgeLocation(jsCall[1]);
     const formAction: RegExpExecArray | null =
-      /<form\b[^>]*action\s*=\s*["'](http:\/\/gcourse-hit-edu-cn\.vpn\.hit\.edu\.cn:1080\/[^"']+)["']/i.exec(html);
-    if (formAction !== null) return formAction[1];
+      /<form\b[^>]*action\s*=\s*["'](https?:\/\/gcourse-hit-edu-cn\.vpn\.hit\.edu\.cn:1080\/[^"']+)["']/i.exec(html);
+    if (formAction !== null) return BenbuGraduateData.secureBridgeLocation(formAction[1]);
     const meta: RegExpExecArray | null =
-      /<meta\b[^>]*content\s*=\s*["'][^"']*url\s*=\s*(http:\/\/gcourse-hit-edu-cn\.vpn\.hit\.edu\.cn:1080\/[^"';\s]+)/i.exec(html);
-    return meta !== null ? meta[1] : '';
+      /<meta\b[^>]*content\s*=\s*["'][^"']*url\s*=\s*(https?:\/\/gcourse-hit-edu-cn\.vpn\.hit\.edu\.cn:1080\/[^"';\s]+)/i.exec(html);
+    return meta !== null ? BenbuGraduateData.secureBridgeLocation(meta[1]) : '';
   }
 
   private static portalHeaders(ajaxPost: boolean): Map<string, string> {

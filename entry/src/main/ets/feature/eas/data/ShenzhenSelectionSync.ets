@@ -13,7 +13,7 @@ export class ShenzhenSelectionSync {
     preview: ShenzhenSelectionPreview, stillActive: () => boolean): Promise<string> {
     if (!timetableId) return '请先新建或选择一张课表';
     if (!preview.hasCalendar || !EasAcademicCalendar.matchesTerm(preview.table.startTime, term)) {
-      return '请先确认下学期开学日期';
+      return '请先确认所选学期的开学日期';
     }
     if (!preview.events.length) return '暂无可同步的已排课课程';
     const tables = await db.getTimetables(true);
@@ -119,7 +119,7 @@ export class ShenzhenSelectionSync {
     event.place = source.place;
     event.from = source.from;
     event.to = source.to;
-    // 本学期与下学期的作息可能不同，节次不匹配时按真实起止时间保存。
+    // 目标课表与预览的作息可能不同，节次不匹配时按真实起止时间保存。
     const schedule = table.scheduleStructure;
     const day = new Date(source.from).setHours(0, 0, 0, 0);
     const matches = schedule[source.fromNumber - 1]?.from.toMills() === source.from - day &&

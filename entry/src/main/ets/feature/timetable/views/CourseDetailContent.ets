@@ -31,6 +31,7 @@ export struct CourseDetailContent {
   @Link courseColorPreview: number;
   onSaveColor: (color: number) => Promise<void> = async (_color: number) => {};
   onEdit: () => void = () => {};
+  onResources: () => void = () => {};
   onDelete: () => void = () => {};
   build() {
     Column() {
@@ -116,6 +117,7 @@ export struct CourseDetailContent {
         DetailActionBar({
           deleteLabel: this.event.type === EasEventType.EXAM ? '删除' : this.deleteLabel, busy: this.busy,
           taskEvent: this.event,
+          onResources: () => this.onResources(),
           onEdit: () => this.onEdit(), onDelete: () => this.onDelete()
         });
       }

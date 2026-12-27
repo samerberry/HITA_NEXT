@@ -75,4 +75,14 @@ export class TimetableUpdateStore {
       await this.store.flush();
     } catch (e) {}
   }
+
+  /** 历史恢复后按恢复的教务基准重新检查，不能沿用恢复前忽略过的版本。 */
+  async invalidate(timetableId: string): Promise<void> {
+    if (!this.store || !timetableId) return;
+    try {
+      await this.store.delete(SEEN_PREFIX + timetableId);
+      await this.store.delete(CHECKED_PREFIX + timetableId);
+      await this.store.flush();
+    } catch (_) {}
+  }
 }

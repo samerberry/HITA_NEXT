@@ -6,6 +6,8 @@
 
 export const DAY_MILLIS: number = 24 * 60 * 60 * 1000;
 export const WEEK_MILLIS: number = 7 * DAY_MILLIS;
+/** 威海开放实验平台的课次按实际日期排课，独立于教务的周次基准。 */
+export const WEIHAI_PHYSICS_FIELD: string = 'wh-openlab-dxwl';
 
 /** 生成简易 id（原 UUID；ArkTS 侧以 时间戳+随机 兜底，后续可换 UUID Kit）。 */
 export function newId(): string {
@@ -216,6 +218,20 @@ export class EasTimetable {
       EasTimePeriodInDay.ofHour(20, 30, 21, 20),
       EasTimePeriodInDay.ofHour(21, 25, 22, 15)
     ];
+  }
+
+  /** 本部本科教务表使用“BENBU:学年学期”，研究生另有 GRAD: 标识。 */
+  static isBenbuUndergraduateCode(code: string): boolean {
+    const term = /^BENBU:(\d{4})-(\d{4})-?0?[1-4]$/.exec(code);
+    return term !== null && Number(term[2]) === Number(term[1]) + 1;
+  }
+
+  /** 仅补齐原样截短的本科默认表，自定义钟点和扩展节次保持不变。 */
+  static completeBenbuSchedule(code: string, current: EasTimePeriodInDay[]): EasTimePeriodInDay[] | undefined {
+    if (current.length === 0 || current.length >= 12 || !EasTimetable.isBenbuUndergraduateCode(code)) return undefined;
+    const defaults = EasTimetable.getBenbuTimeStructure();
+    return current.every((period: EasTimePeriodInDay, index: number): boolean =>
+      defaults[index].from.equals(period.from) && defaults[index].to.equals(period.to)) ? defaults : undefined;
   }
 
   /** 威海校区作息（与安卓端 WeihaiEASWebSource 保持一致）。 */

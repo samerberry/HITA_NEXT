@@ -18,6 +18,7 @@ import { EasApiClient } from '../../eas/EasApiClient';
 import { EasCampus, EasSession } from '../../eas/EasSession';
 import { EasSessionStore } from '../../eas/EasSessionStore';
 import { EasDataProvider } from '../../eas/EasDataProvider';
+import { ShenzhenSelectionPreview } from '../../eas/data/ShenzhenSelectionPreview';
 import { isWeihaiGraduate } from '../../eas/data/WeihaiGraduateTimetable';
 import { BenbuGcourseBridgeNeededError, BenbuGraduateData, isBenbuGraduate } from '../../eas/data/BenbuGraduateData';
 import { EasCampusUrls, EasUserAgent } from '../../eas/webLogin/EasWebLoginConfig';
@@ -27,6 +28,8 @@ import { EasUserMessages } from '../../eas/EasUserMessages';
 import { EasImportResult, EasReimportConfirm, EasTermStartResult, EasTimetableImporter } from '../../eas/EasTimetableImporter';
 import { TimetableChangeGroup } from '../data/TimetableUpdateDiff';
 import { TimetableUpdateDialog } from './TimetableUpdateDialog';
+import { ShenzhenSelectionPanel } from './ShenzhenSelectionPanel';
+import { WeihaiPhysicsPanel } from './WeihaiPhysicsPanel';
 import { EasCourseItem, EasTermItem } from '../../eas/model/EasModels';
 import { EasTimeInDay, EasTimePeriodInDay, EasTimetable } from '../../../common/model/timetable/TimetableModels';
 import { TimetableSelectionStore } from '../data/TimetableSelectionStore';
@@ -59,8 +62,14 @@ function importTermOption(term: EasTermItem): ImportTermOption {
 @Component
 export struct ImportTimetablePanel {
   @Prop presentedAsSheet: boolean = false;
+  @Prop visible: boolean = true;
+  @Prop timetableId: string = '';
+  onBackReady: (handler: () => boolean) => void = () => {};
+  onBusy: (busy: boolean) => void = () => {};
   onClose: () => void = () => {};
   onImported: () => void = () => {};
+  onSynced: () => void = () => {};
+  @State private subview: string = '';
   @State terms: EasTermItem[] = [];
   @State selectedTermIndex: number = -1;
   @State startTime: number = 0;
@@ -80,7 +89,7 @@ export struct ImportTimetablePanel {
   @State webBridgeHint: string = '正在通过校内 VPN 网页通道连接研究生课程系统…';
   @StorageProp('hita_status_bar_vp') statusBarInset: number = STATUS_BAR_INSET_FALLBACK;
   @StorageProp('hita_nav_bar_vp') navBarInset: number = NAV_BAR_INSET_FALLBACK;
-  private session: EasSession | undefined = undefined;
+  @State private session: EasSession | undefined = undefined;
   private pageScroller: Scroller = new Scroller();
   private detailsGeneration: number = 0;
   private webCtrl: webview.WebviewController | undefined = undefined;
@@ -92,31 +101,35 @@ export struct ImportTimetablePanel {
   private webCurrentUrl: string = '';
 
   async aboutToAppear(): Promise<void> {
+    this.onBackReady(() => this.handleBack());
     await this.load();
   }
 
   private async load(): Promise<void> {
     this.loading = true;
     this.error = '';
+    this.session = undefined;
     const ctx: common.Context = this.getUIContext().getHostContext() as common.Context;
     await EasSessionStore.getInstance().init(ctx);
     const campus: EasCampus | undefined = await EasSessionStore.getInstance().loadLastCampus();
-    this.session = campus !== undefined ? await EasSessionStore.getInstance().load(campus) :
+    let session = campus !== undefined ? await EasSessionStore.getInstance().load(campus) :
       await EasSessionStore.getInstance().loadPreferred();
-    if (this.session === undefined || !this.session.isLogin()) {
-      this.session = await EasSessionStore.getInstance().loadPreferred();
+    if (session === undefined || !session.isLogin()) {
+      session = await EasSessionStore.getInstance().loadPreferred();
     }
-    if (this.session === undefined || !this.session.isLogin()) {
+    if (session === undefined || !session.isLogin()) {
       this.loading = false;
       this.isBenbuGradSession = false;
       this.error = '请先登录教务系统';
       return;
     }
-    this.isBenbuGradSession = isBenbuGraduate(this.session);
+    this.isBenbuGradSession = isBenbuGraduate(session);
     try {
       await this.loadMergeTarget(ctx);
+      // 实验平台独立于教务学期接口，即使学期加载失败也可直接打开。
+      this.session = session;
       const provider: EasDataProvider = new EasDataProvider(new EasApiClient());
-      this.terms = await provider.getAllTerms(this.session as EasSession);
+      this.terms = await provider.getAllTerms(session);
       this.selectedTermIndex = 0;
       for (let i: number = 0; i < this.terms.length; i++) {
         if (this.terms[i].isCurrent) {
@@ -144,6 +157,8 @@ export struct ImportTimetablePanel {
     try {
       await TimetableSelectionStore.getInstance().init(ctx);
       const id: string = await TimetableSelectionStore.getInstance().load();
+      // 独立路由没有首页传入的当前课表，复用这里读取的本地选择。
+      if (!this.presentedAsSheet) this.timetableId = id;
       if (id.length === 0) {
         return;
       }
@@ -244,6 +259,42 @@ export struct ImportTimetablePanel {
       return undefined;
     }
     return this.terms[this.selectedTermIndex];
+  }
+
+  private canImportExperiments(): boolean {
+    const session = this.session;
+    return session?.campus === EasCampus.WEIHAI && !session.demoMode && session.getStudentType() === '1';
+  }
+
+  private canPreviewSelection(): boolean {
+    const session = this.session;
+    return session?.campus === EasCampus.SHENZHEN && !session.demoMode && !this.loading && !this.detailsLoading &&
+      this.selectedTerm() !== undefined && ShenzhenSelectionPreview.canPreview(this.startTime);
+  }
+
+  private openSubview(): void {
+    if (!this.visible || this.importing || this.closeTimer >= 0 || this.subview) return;
+    if (this.canImportExperiments()) this.subview = 'experiments';
+    else if (this.canPreviewSelection()) this.subview = 'selection';
+  }
+
+  private setBusy(busy: boolean): void {
+    if (this.importing === busy) return;
+    this.importing = busy;
+    this.onBusy(busy);
+  }
+
+  private handleBack(): boolean {
+    if (!this.visible || this.importing) return true;
+    if (this.subview) {
+      this.subview = '';
+      return true;
+    }
+    if (this.webBridgeActive) {
+      this.closeBenbuWebBridge();
+      return true;
+    }
+    return false;
   }
 
   private selectedTermLabel(): string {
@@ -352,7 +403,7 @@ export struct ImportTimetablePanel {
       this.chooseStartDate();
       return;
     }
-    this.importing = true;
+    this.setBusy(true);
     this.message = '';
     this.error = '';
     try {
@@ -376,7 +427,7 @@ export struct ImportTimetablePanel {
           this.close();
         }, 500);
       } else if (result.needsWebBridge && this.isBenbuGradSession) {
-        this.importing = false;
+        this.setBusy(false);
         await this.openBenbuWebBridge();
         return;
       } else if (!result.cancelled) {
@@ -384,16 +435,16 @@ export struct ImportTimetablePanel {
       }
     } catch (e) {
       if (e instanceof BenbuGcourseBridgeNeededError && this.isBenbuGradSession) {
-        this.importing = false;
+        this.setBusy(false);
         await this.openBenbuWebBridge();
         return;
       }
       this.error = EasUserMessages.fromError(e instanceof Error ? e.message : String(e),
         '导入课表失败，请稍后重试');
     } finally {
-      this.importing = false;
-      if (this.error.length > 0) {
-        this.getUIContext().getPromptAction().showToast({ message: this.error });
+      this.setBusy(false);
+      if (this.visible && this.error.length > 0) {
+        try { this.getUIContext().getPromptAction().showToast({ message: this.error }); } catch (_) {}
       }
     }
   }
@@ -608,6 +659,7 @@ export struct ImportTimetablePanel {
       const status: number = Number(obj['status'] ?? 0);
       const body: string = String(obj['body'] ?? '');
       if (status === 200 && body.trim().length > 2) {
+        let saving: boolean = false;
         try {
           const courses: EasCourseItem[] = BenbuGraduateData.parseTimetable(body);
           const active = (): boolean => generation === this.webGeneration && attempt === this.webAttempt &&
@@ -620,6 +672,8 @@ export struct ImportTimetablePanel {
           }
           this.webFetchDone = true;
           this.closeBenbuWebBridge();
+          saving = true;
+          this.setBusy(true);
           const ctx: common.Context = this.getUIContext().getHostContext() as common.Context;
           const confirm: EasReimportConfirm = {
             updateEdited: (changes: TimetableChangeGroup[]): Promise<boolean> => this.askUpdateEdited(changes),
@@ -645,6 +699,8 @@ export struct ImportTimetablePanel {
           return;
         } catch (err) {
           parseError = err instanceof Error ? err.message : '';
+        } finally {
+          if (saving) this.setBusy(false);
         }
       }
     } catch (_) {
@@ -722,6 +778,38 @@ export struct ImportTimetablePanel {
   }
 
   build() {
+    Stack({ alignContent: Alignment.Top }) {
+      if (this.subview === 'experiments') {
+        WeihaiPhysicsPanel({
+          visible: this.visible,
+          timetableId: this.timetableId,
+          onBusy: (busy: boolean) => this.setBusy(busy),
+          onClose: () => { this.handleBack(); },
+          onSynced: () => this.onSynced()
+        }).width('100%').height('100%');
+      } else if (this.subview === 'selection') {
+        ShenzhenSelectionPanel({
+          visible: this.visible,
+          timetableId: this.timetableId,
+          selectedTerm: this.selectedTerm(),
+          selectedStartTime: this.startTime,
+          selectedSchedule: this.schedule,
+          onBusy: (busy: boolean) => this.setBusy(busy),
+          onClose: () => { this.handleBack(); },
+          onSynced: () => this.onSynced()
+        }).width('100%').height('100%');
+      } else {
+        this.importForm();
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ top: this.presentedAsSheet ? 0 : this.statusBarInset })
+    .backgroundColor(this.presentedAsSheet ? CompatibleSheetMaterial.bodyColor(PAGE_BG) : PAGE_BG);
+  }
+
+  @Builder
+  private importForm() {
     Stack({ alignContent: Alignment.Top }) {
       if (this.webBridgeActive && this.webCtrl !== undefined) {
         Column() {
@@ -851,16 +939,13 @@ export struct ImportTimetablePanel {
         Row() {
           HeaderBackButton({
             onBack: () => {
-              if (this.webBridgeActive) {
-                this.closeBenbuWebBridge();
-              } else if (!this.importing) {
-                this.close();
-              }
+              if (!this.handleBack()) this.close();
             }
           })
             .margin({ right: 12 });
           Text(this.webBridgeActive ? '网页通道同步课表' : '导入课表')
             .fontSize(HitaDesign.title)
+            .minFontSize(HitaDesign.body).maxFontSize(HitaDesign.title)
             .fontWeight(FontWeight.Medium)
             .fontColor(TEXT_PRIMARY)
             .layoutWeight(1)
@@ -875,6 +960,17 @@ export struct ImportTimetablePanel {
             })
               .margin({ left: HitaDesign.spaceXs });
           } else {
+            if (this.canImportExperiments()) {
+              HeaderActionButton({ label: '导入实验', disabled: this.importing,
+                materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(),
+                onTap: () => this.openSubview() })
+                .margin({ left: HitaDesign.spaceXs });
+            } else if (this.canPreviewSelection()) {
+              HeaderActionButton({ label: '选课预览', disabled: this.importing,
+                materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(),
+                onTap: () => this.openSubview() })
+                .margin({ left: HitaDesign.spaceXs });
+            }
             HeaderActionButton({ label: this.importing ? '导入中' : this.detailsLoading ? '读取中' : '导入',
               disabled: this.importing || this.loading || this.detailsLoading ||
                 this.selectedTerm() === undefined,
@@ -891,8 +987,6 @@ export struct ImportTimetablePanel {
     }
     .width('100%')
     .height('100%')
-    .padding({ top: this.presentedAsSheet ? 0 : this.statusBarInset })
-    .backgroundColor(this.presentedAsSheet ? CompatibleSheetMaterial.bodyColor(PAGE_BG) : PAGE_BG)
     .attributeModifier(new CompatibleLightModifier(24, this.presentedAsSheet &&
       CompatibleSheetMaterial.isEnabled(), true));
   }

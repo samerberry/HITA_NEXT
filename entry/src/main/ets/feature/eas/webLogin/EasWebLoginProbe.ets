@@ -303,7 +303,7 @@ export function ignoresLoginFormDuringRenewal(url: string): boolean {
 export function isBenbuEasPage(url: string, studentType: string): boolean {
   const base: string = studentType === '2' ? EasCampusUrls.GRADUATE_BASE : EasCampusUrls.JWTS_BASE;
   const path: string = pathOf(url);
-  return hostOf(url) === hostOf(base) && path.indexOf('authserver') < 0 &&
+  return (cleanedUrl(url).toLowerCase() === base || url.toLowerCase().startsWith(base + '/')) && path.indexOf('authserver') < 0 &&
     path.indexOf('reauth') < 0 && path.indexOf('logout') < 0;
 }
 
@@ -327,7 +327,7 @@ export function isJwtsPage(url: string, campus: EasCampus, studentType: string):
 }
 
 /** isPortalHomePage L2771-2837：见各校区规则（路径比较前 trimEnd '/'）。 */
-export function isPortalHomePage(url: string, campus: EasCampus): boolean {
+export function isPortalHomePage(url: string, campus: EasCampus, studentType: string = '1'): boolean {
   const host: string = hostOf(url);
   const path: string = trimEndSlash(pathOf(url));
   const lowerUrl: string = url.toLowerCase();
@@ -356,12 +356,14 @@ export function isPortalHomePage(url: string, campus: EasCampus): boolean {
     const isRoot: boolean = path.length === 0 || path === '/';
     return isWeihaiHost && !isLoginPath && (isRoot || hasPortalIndicator);
   }
-  // BENBU：兼容新版校园门户认证后的多种路径（/portal/home、/portal/index、/portal/m/...、/new/index.html、/ 及校内直连 i.hit.edu.cn）
-  const isBenbuPortalHost: boolean = host === hostOf(EasCampusUrls.BENBU_BASE) || host === 'i.hit.edu.cn';
-  return isBenbuPortalHost &&
-    path.indexOf('login') < 0 && path.indexOf('authserver') < 0 &&
-    path.indexOf('reauth') < 0 && path.indexOf('logout') < 0 &&
-    path.indexOf('shortcut') < 0;
+  // 新门户只接受指定的 HTTPS 别名与端口，老门户仅识别学校可能回跳的首页。
+  const portal = lowerUrl.startsWith(EasCampusUrls.BENBU_BASE + '/');
+  const legacy = /^https?:\/\/i-hit-edu-cn\.i?vpn\.hit\.edu\.cn(?::1080)?\//i.test(url);
+  if (/^\/(?:login|auth|mfa|reauth|shortcut)(?:[/?]|$)/i.test(benbuHashRoute(url))) return false;
+  if ((portal || legacy) && (path === '/portal/home' || path === '/portal')) return true;
+  // 本部研究生还会从移动门户或校内首页返回，保留明确的已知落点。
+  return studentType === '2' && (portal || /^https?:\/\/i\.hit\.edu\.cn\//i.test(url)) &&
+    (path === '/portal/index' || path === '/portal/m/home' || path === '/new/index.html' || path === '/portal/home');
 }
 
 /** isTrustPortalPage L3015-3033：host==trust.hitsz.edu.cn 且 path startsWith /portal。 */
@@ -371,11 +373,27 @@ export function isTrustPortalPage(url: string): boolean {
 
 /** 仅本部 VPN 网关的精确域名属于登录中转页，兼容旧 iVPN。 */
 export function isIvpnRedirectPage(url: string, campus: EasCampus): boolean {
-  if (campus !== EasCampus.BENBU) {
-    return false;
-  }
-  const host: string = hostOf(url);
-  return host === 'vpn.hit.edu.cn' || host === 'ivpn.hit.edu.cn';
+  return campus === EasCampus.BENBU && /^https:\/\/i?vpn\.hit\.edu\.cn(?::443)?(?:[/?#]|$)/i.test(url);
+}
+
+function benbuHashRoute(url: string): string {
+  const hash = url.indexOf('#');
+  if (hash < 0) return '';
+  return trimEndSlash(url.substring(hash + 1).split('?')[0].replace(/^!/, '').toLowerCase());
+}
+
+/** 仅在网关明确展示已连接页面时回到教务，不能打断登录、验证和 shortcut 跳转。 */
+export function isConnectedBenbuVpnPage(url: string): boolean {
+  if (!isIvpnRedirectPage(url, EasCampus.BENBU)) return false;
+  const path = trimEndSlash(pathOf(url));
+  if (path !== '/portal' && path !== '/portal/index') return false;
+  const route = benbuHashRoute(url);
+  return route === '/service' || route === '/user_info' || (path === '/portal/index' && route === '');
+}
+
+/** 网关会在同一文档中更新 hash。认证参数不同的回调属于另一轮导航。 */
+export function isCurrentBenbuDocument(current: string, callback: string): boolean {
+  return !!current && !!callback && current.split('#')[0] === callback.split('#')[0];
 }
 
 // ---------------------------------------------------------------------------
@@ -495,7 +513,7 @@ export function classifyPage(url: string, cookies: Map<string, string>, campus: 
   if (isJwtsPage(url, campus, studentType)) {
     return EasPageKind.JWTS;
   }
-  if (isPortalHomePage(url, campus)) {
+  if (isPortalHomePage(url, campus, studentType)) {
     return EasPageKind.PORTAL_HOME;
   }
   return EasPageKind.UNKNOWN;

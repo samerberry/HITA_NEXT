@@ -1,9 +1,8 @@
 import { HeaderFadeMask } from '../../../common/components/HeaderFadeMask';
-import { DAY_MILLIS, EasEventItem, WEEK_MILLIS } from '../../../common/model/timetable/TimetableModels';
+import { DAY_MILLIS, EasEventItem, EasTimetable, WEEK_MILLIS } from '../../../common/model/timetable/TimetableModels';
 import { HeaderFade } from '../../../common/theme/HeaderFade';
 import { HitaColors } from '../../../common/theme/HitaColors';
 import { HitaDesign } from '../../../common/theme/HitaDesign';
-import { ShenzhenSelectionPreview } from '../../eas/data/ShenzhenSelectionPreview';
 import { TimetableDisplayOptions } from '../data/TimetableDisplayOptions';
 import { TimetableCardMaterials } from './TimetableCardMaterials';
 import { usesPhoneTimetable } from './TimetableScreenLayout';
@@ -12,13 +11,20 @@ import {
   TimetableAxis, TimetableCardLayer, TimetableCardSurface
 } from './TimetableWeekDraw';
 
+/** Read-only input shared by selection and saved timetable previews. */
+export interface WeekGridPreview {
+  table: EasTimetable;
+  events: EasEventItem[];
+  hasCalendar: boolean;
+}
+
 /** 每个滑动页有独立的绘图上下文和命中区域，预览不接入课表编辑操作。 */
 @Component
 export struct SelectionWeekGrid {
-  preview: ShenzhenSelectionPreview = new ShenzhenSelectionPreview();
+  preview: WeekGridPreview = { table: new EasTimetable(), events: [], hasCalendar: false };
   week: number = 1;
   @Prop bottomInset: number = 0;
-  onDetail: (courseKey: string) => void = () => {};
+  onDetail: (courseKey: string, eventIds: string[]) => void = () => {};
   @StorageProp('hita_appearance_dark') @Watch('redraw') dark: boolean = false;
   @State private gridHeight: number = 0;
   @State private viewportHeight: number = 0;
@@ -48,7 +54,7 @@ export struct SelectionWeekGrid {
   private openCard(card: TimetableCardSurface | undefined): void {
     if (!card) return;
     const event = this.events.find((item: EasEventItem): boolean => item.id === card.eventIds[0]);
-    if (event) this.onDetail(event.subjectId);
+    if (event) this.onDetail(event.subjectId, card.eventIds);
   }
 
   private date(day: number): Date {

@@ -13,6 +13,7 @@ import { CourseWeekPicker } from '../feature/timetable/views/CourseWeekPicker';
 import { CourseModeSegment } from '../feature/timetable/views/CourseModeSegment';
 import { CourseControlHost } from '../feature/timetable/views/CourseControlHost';
 import { CourseTimePickerDialog } from '../feature/timetable/views/CourseTimePickerDialog';
+import { TimetableSlot } from '../feature/timetable/views/TimetableWeekDraw';
 import { CourseTextPickerDialog } from '../feature/timetable/views/CourseTextPickerDialog';
 import { HeaderBackButton } from '../common/components/HeaderBackButton';
 import { ImmersiveHeader } from '../common/components/ImmersiveHeader';
@@ -52,6 +53,7 @@ export struct EventEditorForm {
   @Prop targetTimetableId: string = '';
   @Prop initialType: string = '';
   @Prop targetWeek: number = 0;
+  @Prop targetSlot: TimetableSlot | undefined = undefined;
   @Prop sheetMode: boolean = false;
   @StorageProp('hita_nav_bar_vp') navBarInset: number = NAV_BAR_INSET_FALLBACK;
   onCancel: () => void = () => {};
@@ -187,6 +189,24 @@ export struct EventEditorForm {
       if (this.typeIdx === 1) {
         this.timeMode = 1;
         await this.loadCourseTimetable();
+        if (this.sheetMode && this.targetSlot) {
+          if (!this.courseTimetable || !this.weekChoices.includes(this.targetWeek)) {
+            this.loadFailed = true;
+            this.hint = '所选教学周已变化，请重新打开时间表';
+            return;
+          }
+          const slot = this.targetSlot;
+          this.selectedWeekdays = [slot.weekday];
+          this.acceptTime(true, Math.floor(slot.start / 60), slot.start % 60);
+          this.acceptTime(false, Math.floor(slot.end / 60), slot.end % 60);
+          this.matchClockPeriods();
+          this.timeMode = this.fromPeriod > 0 ? 1 : 0;
+        }
+        // 时间表的单日与每周模式从同一教学周开始，保存前重读课表时保留用户改选的日期。
+        if (this.sheetMode && this.courseTimetable && this.weekChoices.includes(this.targetWeek)) {
+          const date = CourseDateSelection.weeklyDates(this.courseTimetable, [this.targetWeek], this.selectedWeekdays)[0];
+          this.dayOffset = Math.round((date - this.todayBase) / DAY_MS);
+        }
       }
       return;
     }
@@ -891,6 +911,9 @@ export struct EventEditorForm {
     if (this.editId.length > 0) {
       return '修改信息';
     }
+    if (this.typeIdx === 1 && this.targetSlot && this.dateMode === 0 && !this.loading && !this.loadFailed) {
+      return this.dateText() + ' · ' + this.startLabel() + '–' + this.endLabel();
+    }
     return this.typeIdx === 2 ? '考试将添加到当前课表' : '将课程添加到当前课表';
   }
 
@@ -902,6 +925,7 @@ export struct EventEditorForm {
     const time: number[] = this.selectedTime();
     if (time[1] <= time[0]) return '';
     if (this.editId.length > 0) return '将' + (this.stoppingCourse ? '停课 ' : '修改 ') + this.editTargets().length.toString() + ' 个课次';
+    if (this.sheetMode && this.targetSlot && this.dateMode === 0) return '';
     if (this.dateMode === 0) return this.dateText() + ' · ' + this.startLabel() + '–' + this.endLabel();
     if (this.selectedWeekdays.length === 0) return '请选择上课的星期';
     if (this.selectedWeeks.length === 0) return '请选择教学周';

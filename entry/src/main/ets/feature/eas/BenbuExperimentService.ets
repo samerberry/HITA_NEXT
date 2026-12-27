@@ -43,8 +43,13 @@ export class BenbuExperimentService {
     jars: Map<string, Map<string, string>>, timeoutMs: number): Promise<EasApiResponse> {
     const deadline: number = Date.now() + timeoutMs;
     for (let hop: number = 0; hop < 6; hop++) {
-      const endpoint: url.URL = new url.URL(target);
-      if ((endpoint.protocol !== 'http:' && endpoint.protocol !== 'https:') ||
+      let endpoint: url.URL;
+      try {
+        endpoint = url.URL.parseURL(target);
+      } catch (_) {
+        break;
+      }
+      if (endpoint.protocol !== 'https:' ||
         endpoint.username.length > 0 || endpoint.password.length > 0 ||
         !(endpoint.origin === EasCampusUrls.JWTS_BASE ||
         endpoint.origin === EasCampusUrls.SJJX_BASE || endpoint.origin === 'https://vpn.hit.edu.cn')) {
@@ -63,7 +68,11 @@ export class BenbuExperimentService {
       BenbuExperimentService.mergeCookies(cookies, response.cookies || '');
       if (![301, 302, 303, 307, 308].includes(response.statusCode)) return response;
       if (!response.location) break;
-      target = new url.URL(response.location, endpoint).toString();
+      try {
+        target = url.URL.parseURL(response.location, endpoint).toString();
+      } catch (_) {
+        break;
+      }
     }
     return new EasApiResponse();
   }

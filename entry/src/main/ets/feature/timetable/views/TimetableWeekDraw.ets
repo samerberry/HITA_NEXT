@@ -204,6 +204,83 @@ export class TimetableAxis {
   }
 }
 
+export interface TimetableSlot {
+  weekday: number;
+  start: number;
+  end: number;
+}
+
+/** 画布内的长按位置与绘制共用时间轴。起止分钟采用左闭右开区间。 */
+export function timetableSlotAt(timetable: EasTimetable, events: EasEventItem[], week: number,
+  axis: TimetableAxis, width: number, height: number, x: number, y: number): TimetableSlot | undefined {
+  if (!(width > TIMETABLE_GUTTER_WIDTH && x >= TIMETABLE_GUTTER_WIDTH && x < width &&
+    height > TIMETABLE_GRID_TOP_PADDING + TIMETABLE_GRID_BOTTOM_PADDING &&
+    y >= TIMETABLE_GRID_TOP_PADDING && y < height - TIMETABLE_GRID_BOTTOM_PADDING)) return undefined;
+  const weekday = 1 + Math.floor((x - TIMETABLE_GUTTER_WIDTH) * 7 / (width - TIMETABLE_GUTTER_WIDTH));
+  const minute = axis.startHour * 60 + Math.floor((y - TIMETABLE_GRID_TOP_PADDING) * 60 / axis.hourHeight(height));
+  let start = axis.startHour * 60;
+  let end = Math.min(axis.endHour * 60, 23 * 60 + 59);
+  if (minute >= end) return undefined;
+
+  // 课间和午休保留实际空档。正课先记下按中的单节，再尝试扩展到固定的两节。
+  const periods = timetable.scheduleStructure;
+  let selected = -1;
+  let hasPeriods = false;
+  for (let i = 0; i < periods.length; i++) {
+    const period = periods[i];
+    const from = period.from.hour * 60 + period.from.minute;
+    const to = period.to.hour * 60 + period.to.minute;
+    if (!(from >= 0 && from < to && to <= 1440)) continue;
+    hasPeriods = true;
+    if (to <= minute) start = Math.max(start, to);
+    else if (from > minute) end = Math.min(end, from);
+    else {
+      selected = i;
+      start = from;
+      end = Math.min(to, 23 * 60 + 59);
+      break;
+    }
+  }
+  if (!hasPeriods) {
+    start = Math.floor(minute / 60) * 60;
+    end = Math.min(end, start + 60);
+  }
+
+  // 卡片留白、并排课块中缝都不能算作空闲。自定义课程和考试可以只占一节的一部分。
+  const day = timetable.startTime + (week - 1) * WEEK_MILLIS + (weekday - 1) * DAY_MILLIS;
+  let freeStart = 0;
+  let freeEnd = 23 * 60 + 59;
+  for (const event of events) {
+    if (event.from >= day + DAY_MILLIS || (event.from < day && event.to <= day)) continue;
+    const span = timetableEventSpan(timetable, event, week);
+    if (!span) continue;
+    const from = Math.floor((span.from - day) / 60000);
+    const to = Math.ceil((span.to - day) / 60000);
+    if (to <= minute) freeStart = Math.max(freeStart, to);
+    else if (from > minute) freeEnd = Math.min(freeEnd, from);
+    else return undefined;
+  }
+  // 1–2、3–4 等两节共用同一范围。另一节或中间休息时间被占用时，不跨过已有安排。
+  if (selected >= 0) {
+    const pairIndex = selected - selected % 2;
+    const first = periods[pairIndex];
+    const second = periods[pairIndex + 1];
+    if (second) {
+      const pairStart = first.from.hour * 60 + first.from.minute;
+      const firstEnd = first.to.hour * 60 + first.to.minute;
+      const secondStart = second.from.hour * 60 + second.from.minute;
+      const pairEnd = second.to.hour * 60 + second.to.minute;
+      if (freeStart <= pairStart && pairStart < firstEnd && firstEnd <= secondStart &&
+        secondStart < pairEnd && pairEnd <= freeEnd) {
+        return { weekday, start: pairStart, end: pairEnd };
+      }
+    }
+  }
+  start = Math.max(start, freeStart);
+  end = Math.min(end, freeEnd);
+  return start < end ? { weekday, start, end } : undefined;
+}
+
 export class TimetablePlaceLabel {
   text: string = '';
   font: string = '';

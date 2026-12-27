@@ -15,16 +15,18 @@ export class EasCampusUrls {
   static readonly SHENZHEN_JWTS: string = 'https://jw-hitsz-edu-cn.hitsz.edu.cn/authentication/main';
 
   // —— 本部（VPN）——
-  static readonly BENBU_BASE: string = 'http://i-hit-edu-cn.vpn.hit.edu.cn:1080';
-  static readonly JWTS_BASE: string = 'http://jwts-hit-edu-cn.vpn.hit.edu.cn:1080';
-  static readonly GRADUATE_BASE: string = 'http://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080';
-  static readonly GRADUATE_COURSE_BASE: string = 'http://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080';
-  static readonly EELABINFO_URL: string = 'http://eelabinfo-hit-edu-cn.vpn.hit.edu.cn:1080';
+  // 网关的 HTTPS 门户别名带 -s，教务与实验应用保留原别名。
+  static readonly BENBU_PORTAL_HOST: string = 'i-hit-edu-cn-s.vpn.hit.edu.cn';
+  static readonly BENBU_BASE: string = 'https://' + EasCampusUrls.BENBU_PORTAL_HOST + ':1080';
+  static readonly JWTS_BASE: string = 'https://jwts-hit-edu-cn.vpn.hit.edu.cn:1080';
+  static readonly GRADUATE_BASE: string = 'https://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080';
+  static readonly GRADUATE_COURSE_BASE: string = 'https://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080';
+  static readonly EELABINFO_URL: string = 'https://eelabinfo-hit-edu-cn.vpn.hit.edu.cn:1080';
   /** 实验教学管理系统（sjjx）：经 jwts 的 /loginsysj/loginSygl 桥接后使用 */
-  static readonly SJJX_BASE: string = 'http://sjjx-hit-edu-cn.vpn.hit.edu.cn:1080';
-  static readonly BENBU_LOGIN: string = 'http://i-hit-edu-cn.vpn.hit.edu.cn:1080/portal/home/';
+  static readonly SJJX_BASE: string = 'https://sjjx-hit-edu-cn.vpn.hit.edu.cn:1080';
+  static readonly BENBU_LOGIN: string = EasCampusUrls.BENBU_BASE + '/portal/home/';
   static readonly BENBU_JWTS: string = EasCampusUrls.JWTS_BASE + '/loginCAS';
-  static readonly BENBU_GRADUATE_JWTS: string = 'http://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080/common/casLogin';
+  static readonly BENBU_GRADUATE_JWTS: string = EasCampusUrls.GRADUATE_BASE + '/common/casLogin';
 
   // —— 威海（webvpn）——
   static readonly WEIHAI_BASE: string = 'https://webvpn.hitwh.edu.cn';
@@ -90,6 +92,20 @@ export function shenzhenTeachingBase(url: string): string {
   return '';
 }
 
+/** 只升级学校返回的已知本部旧应用入口，保留路径和认证参数。仅供主框架 GET 使用。 */
+export function secureBenbuGatewayUrl(url: string): string {
+  const old = /^http:\/\/([a-z-]+)\.vpn\.hit\.edu\.cn:1080(?=[/?#]|$)/i.exec(url);
+  if (!old) return url;
+  const origin = 'https://' + old[0].slice('http://'.length).toLowerCase();
+  if (origin === 'https://i-hit-edu-cn.vpn.hit.edu.cn:1080' || origin === EasCampusUrls.BENBU_BASE) {
+    return EasCampusUrls.BENBU_BASE + url.slice(old[0].length);
+  }
+  if (origin === EasCampusUrls.JWTS_BASE || origin === EasCampusUrls.GRADUATE_BASE ||
+    origin === EasCampusUrls.GRADUATE_COURSE_BASE || origin === EasCampusUrls.SJJX_BASE ||
+    origin === EasCampusUrls.EELABINFO_URL) return origin + url.slice(old[0].length);
+  return url;
+}
+
 export function secureShenzhenDirectUrl(url: string): string {
   return /^http:\/\/jw\.hitsz\.edu\.cn\/(?:authentication\/require|casLogin)(?:[/?#;]|$)/i.test(url) ?
     'https://' + url.substring('http://'.length) : url;
@@ -147,11 +163,12 @@ export function easWebLoginConfigFor(campus: EasCampus, studentType: string,
         EasCampusUrls.GRADUATE_BASE + '/xs/index',
         EasCampusUrls.BENBU_GRADUATE_JWTS,
         EasCampusUrls.GRADUATE_BASE + '/',
-        EasCampusUrls.BENBU_BASE + '/'
+        EasCampusUrls.BENBU_BASE + '/',
+        EasCampusUrls.BENBU_LOGIN
       ],
       '2',
       [
-        'i-hit-edu-cn.vpn.hit.edu.cn',
+        EasCampusUrls.BENBU_PORTAL_HOST,
         'yjsgl-hit-edu-cn.vpn.hit.edu.cn',
         'gcourse-hit-edu-cn.vpn.hit.edu.cn',
         'jwts-hit-edu-cn.vpn.hit.edu.cn'
@@ -161,17 +178,17 @@ export function easWebLoginConfigFor(campus: EasCampus, studentType: string,
   }
   return new EasCampusConfig(
     EasCampus.BENBU,
-    EasCampusUrls.BENBU_JWTS,
+    EasCampusUrls.BENBU_LOGIN,
     EasCampusUrls.BENBU_JWTS,
     [
-      EasCampusUrls.JWTS_BASE + '/kbcx/queryGrkb',
       EasCampusUrls.BENBU_JWTS,
+      EasCampusUrls.JWTS_BASE + '/kbcx/queryGrkb',
       EasCampusUrls.JWTS_BASE + '/',
       EasCampusUrls.BENBU_BASE + '/',
       EasCampusUrls.BENBU_LOGIN
     ],
     '1',
-    ['i-hit-edu-cn.vpn.hit.edu.cn', 'jwts-hit-edu-cn.vpn.hit.edu.cn'],
+    [EasCampusUrls.BENBU_PORTAL_HOST, 'jwts-hit-edu-cn.vpn.hit.edu.cn'],
     '本部'
   );
 }

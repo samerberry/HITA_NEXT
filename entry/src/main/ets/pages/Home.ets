@@ -92,12 +92,12 @@ import { ExamPage } from './ExamPage';
 import { EventEditorForm } from './AddEventPage';
 import { BackupPanel } from '../feature/backup/BackupPanel';
 import { LearningTasksPanel } from '../feature/learning/LearningTasksPanel';
+import { platformName } from '../feature/learning/platform/HomeworkBoard';
 import { taskFlipOpacity, taskFlipProjection, taskFlipRelease, taskFlipTarget } from '../feature/learning/TodayTaskFlip';
 import { ScorePage } from './ScorePage';
 import { CreditPage } from './CreditPage';
 import { EmptyClassroomPage } from './EmptyClassroomPage';
 import { FriendTimetablePanel } from '../feature/friends/FriendTimetablePanel';
-import { ShenzhenSelectionPanel } from '../feature/timetable/views/ShenzhenSelectionPanel';
 import { TimetableWallpaperSampler } from '../feature/timetable/data/TimetableWallpaperSampler';
 import { TimetableDisplayOptions } from '../feature/timetable/data/TimetableDisplayOptions';
 import { TimetableDisplayStore } from '../feature/timetable/data/TimetableDisplayStore';
@@ -115,11 +115,13 @@ import {
   TimetableCardLayer,
   TimetableCardSurface,
   TimetablePlaceLabel,
+  TimetableSlot,
   DOW_NAMES,
   drawTimetableWeek,
   eventsOfWeek,
   timetableBlockColor,
-  timetableEventSpan
+  timetableEventSpan,
+  timetableSlotAt
 } from '../feature/timetable/views/TimetableWeekDraw';
 
 const DAY_MS: number = 24 * 60 * 60 * 1000;
@@ -161,6 +163,7 @@ interface TimetableEntryDraft {
   type: EasEventType;
   timetableId: string;
   week: number;
+  slot?: TimetableSlot;
 }
 
 interface TodayTimeRailOptions {
@@ -298,6 +301,8 @@ struct Home {
   @State widgetBackgroundSet: boolean = false;
   @State widgetBackgroundSheetOpen: boolean = false;
   @State importTimetableSheetOpen: boolean = false;
+  @State importPanelBusy: boolean = false;
+  private importPanelBack: (() => boolean) | undefined = undefined;
   @State backupSheetOpen: boolean = false;
   @State backupBusy: boolean = false;
   @State academicPanelOpen: boolean = false;
@@ -1242,14 +1247,29 @@ struct Home {
       x <= 0 || y < TIMETABLE_GRID_TOP_PADDING) {
       return;
     }
+    const card = this.courseCardAt(x, y);
+    if (card) this.openCourseCard(card.key);
+  }
+
+  private courseCardAt(x: number, y: number): TimetableCardSurface | undefined {
     for (let i: number = this.timetableCardSurfaces.length - 1; i >= 0; i--) {
       const card: TimetableCardSurface = this.timetableCardSurfaces[i];
       if (x < card.left || x > card.left + card.width || y < card.top || y > card.top + card.height) {
         continue;
       }
-      this.openCourseCard(card.key);
-      return;
+      return card;
     }
+    return undefined;
+  }
+
+  private addCourseAt(x: number, y: number): void {
+    // 长按坐标相对于整块画布，滚动距离只用于排除被固定日期栏遮住的部分。
+    if (!this.canOpenSheet() || !this.currentTimetable || this.currentTab !== TAB_TIMETABLE ||
+      this.timetableAnimating || this.timetableDragOffset !== 0 || y < this.timetableScrollY ||
+      this.courseCardAt(x, y)) return;
+    const slot = timetableSlotAt(this.currentTimetable, this.timetableEvents, this.timetableWeek,
+      this.timetableAxis, this.timetableAreaW, this.timetableCanvasHeight, x, y);
+    if (slot) this.openTimetableEntry(EasEventType.CLASS, slot);
   }
 
   private openCourseCard(key: string): void {
@@ -1847,7 +1867,7 @@ struct Home {
 
   private returningFromCourseEditor: boolean = false;
 
-  private openTimetableEntry(type: EasEventType): void {
+  private openTimetableEntry(type: EasEventType, slot?: TimetableSlot): void {
     if (!this.canOpenSheet()) return;
     if (this.holidayWeek()) {
       this.getUIContext().getPromptAction().showToast({ message: '假期没有对应学期，请在课表管理中选择课表添加' });
@@ -1857,7 +1877,9 @@ struct Home {
       this.getUIContext().getPromptAction().showToast({ message: '请先新建或导入课表' });
       return;
     }
-    this.timetableEntry = { type, timetableId: this.currentTimetable.id, week: this.timetableWeek };
+    const entry: TimetableEntryDraft = { type, timetableId: this.currentTimetable.id, week: this.timetableWeek };
+    if (slot) entry.slot = slot;
+    this.timetableEntry = entry;
     this.activeSheetVisible = true;
   }
 
@@ -1869,7 +1891,7 @@ struct Home {
   }
 
   private closeActiveSheet(): void {
-    if ((this.backupSheetOpen && this.backupBusy) || this.learningBusy) return;
+    if ((this.backupSheetOpen && this.backupBusy) || this.learningBusy || this.importPanelBusy) return;
     // Invalidate pending reads immediately, but retain content until the exit animation ends.
     this.sheetRequestGeneration++;
     if (!this.sessionSheetOpen) this.sessionSheetLoading = false;
@@ -1901,7 +1923,7 @@ struct Home {
   }
 
   private openAcademicPanel(kind: number): void {
-    if (!this.canOpenSheet() || kind < 1 || kind > 7) {
+    if (!this.canOpenSheet() || ![1, 2, 3, 4, 5, 7].includes(kind)) {
       return;
     }
     this.academicPanelKind = kind;
@@ -2357,7 +2379,8 @@ struct Home {
     const review: boolean = task.kind === LearningTaskKind.REVIEW;
     const linkedName: string = review ? task.examName : task.courseName;
     const date: string = task.dueAt > 0 ? EasTimeTools.printDate(task.dueAt) + ' · ' : '';
-    return date + LearningTaskRules.kindLabel(task.kind) + (linkedName ? ' · ' + linkedName : '');
+    return date + (task.platform ? platformName(task.platform) : LearningTaskRules.kindLabel(task.kind)) +
+      (linkedName ? ' · ' + linkedName : '');
   }
 
   private todayDeckIndexAt(slot: number): number {
@@ -2609,7 +2632,7 @@ struct Home {
     if (!isDemo) {
       try {
         // The web sign-in would otherwise log the next person straight into this account.
-        await EasWebLoginState.clear();
+        await EasWebLoginState.clear(campus);
       } catch (_) {}
     }
     if (generation === this.sheetRequestGeneration && this.sessionSheetOpen) {
@@ -3024,7 +3047,10 @@ struct Home {
       preferType: SheetType.BOTTOM,
       backgroundColor: COLOR_SURFACE,
       maskColor: $r('app.color.hita_sheet_mask'),
-      onWillDismiss: this.academicPanelKind === 7 ? (action: DismissSheetAction) => {
+      onWillDismiss: this.importTimetableSheetOpen ? (action: DismissSheetAction) => {
+        if (this.importPanelBusy || (action.reason === DismissReason.PRESS_BACK && this.importPanelBack?.())) return;
+        action.dismiss();
+      } : this.academicPanelKind === 7 ? (action: DismissSheetAction) => {
         if (action.reason === DismissReason.PRESS_BACK && this.friendPanelBack?.()) return;
         action.dismiss();
       } : undefined,
@@ -3035,7 +3061,9 @@ struct Home {
       } : this.widgetBackgroundSheetOpen ? (sheetDismiss: SheetDismiss) => {
         this.confirmWidgetBackgroundDismiss(() => sheetDismiss.dismiss());
       } : undefined,
-      onWillSpringBackWhenDismiss: this.backupSheetOpen ? (springBack: SpringBackAction) => {
+      onWillSpringBackWhenDismiss: this.importTimetableSheetOpen ? (springBack: SpringBackAction) => {
+        if (this.importPanelBusy) springBack.springBack();
+      } : this.backupSheetOpen ? (springBack: SpringBackAction) => {
         if (this.backupBusy) springBack.springBack();
       } : this.academicPanelOpen ? (springBack: SpringBackAction) => {
         if (this.learningBusy) springBack.springBack();
@@ -3059,6 +3087,8 @@ struct Home {
         this.sessionWebVisible = false;
         this.widgetBackgroundSheetOpen = false;
         this.importTimetableSheetOpen = false;
+        this.importPanelBack = undefined;
+        this.importPanelBusy = false;
         this.backupSheetOpen = false;
         this.backupBusy = false;
         // The exam sheet adds, edits and deletes exams in this timetable; show them once it closes.
@@ -3263,6 +3293,7 @@ struct Home {
           initialType: this.timetableEntry.type,
           targetTimetableId: this.timetableEntry.timetableId,
           targetWeek: this.timetableEntry.week,
+          targetSlot: this.timetableEntry.slot,
           onCancel: () => this.closeActiveSheet(),
           onSaved: () => {
             this.closeActiveSheet();
@@ -3292,7 +3323,12 @@ struct Home {
       } else if (this.importTimetableSheetOpen) {
         ImportTimetablePanel({
           presentedAsSheet: true,
+          visible: this.activeSheetVisible,
+          timetableId: this.timeline?.termAt(this.nowTick)?.id ?? this.timeline?.anchor.id ?? this.currentTimetable?.id ?? '',
+          onBackReady: (handler: () => boolean) => { this.importPanelBack = handler; },
+          onBusy: (busy: boolean) => { this.importPanelBusy = busy; },
           onClose: () => this.closeActiveSheet(),
+          onSynced: () => { void this.refreshSummaries(true); },
           onImported: () => { void this.refreshSummaries(false, true); }
         })
           .width('100%')
@@ -3318,14 +3354,6 @@ struct Home {
           .width('100%').height('100%');
       } else if (this.academicPanelOpen && this.academicPanelKind === 5) {
         this.learningPanel(false);
-      } else if (this.academicPanelOpen && this.academicPanelKind === 6) {
-        ShenzhenSelectionPanel({
-          timetableId: this.timeline?.termAt(this.nowTick)?.id ?? this.timeline?.anchor.id ?? this.currentTimetable?.id ?? '',
-          timetableCode: this.timeline ? this.timeline.termAt(this.nowTick)?.code ?? '' : this.currentTimetable?.code ?? '',
-          calendarDay: this.dayKey,
-          onClose: () => this.closeActiveSheet(),
-          onSynced: () => { void this.refreshSummaries(true); }
-        }).width('100%').height('100%');
       } else if (this.academicPanelOpen && this.academicPanelKind === 7) {
         FriendTimetablePanel({
           visible: this.activeSheetVisible && this.pageVisible,
@@ -4171,6 +4199,11 @@ struct Home {
                 .onClick((event: ClickEvent) => {
                   this.openCourseAt(event.x, event.y);
                 })
+                .gesture(LongPressGesture({ fingers: 1, duration: 450, repeat: false })
+                  .onAction((event: GestureEvent) => {
+                    const finger = event.fingerList[0];
+                    if (finger) this.addCourseAt(finger.localX, finger.localY);
+                  }))
                 .onDisAppear(() => {
                   this.stopTimetableMarquee();
                 })
@@ -4425,12 +4458,6 @@ struct Home {
               subtitle: '分享课表口令，查找共同空闲', divider: true, onTap: () => {
                 this.openAcademicPanel(7);
               } });
-            if (this.sessionInfo?.campus === EasCampus.SHENZHEN && !this.sessionInfo?.demoMode) {
-              HitaListRow({ symbol: $r('sys.symbol.square_grid_2x2'), title: '选课预览',
-                subtitle: '提前查看下学期已选课程与排课', divider: true, onTap: () => {
-                  this.openAcademicPanel(6);
-                } });
-            }
             HitaListRow({ symbol: $r('sys.symbol.calendar'),
               title: this.calendarExporting ? '正在同步至手机日历…' : '同步至手机日历',
               subtitle: this.currentTimetable === undefined ? '暂无课表' : this.currentTimetable.name, divider: true,
@@ -4450,7 +4477,7 @@ struct Home {
                 this.openAcademicPanel(1);
               } });
             HitaListRow({ symbol: $r('sys.symbol.doc_plaintext'), title: '成绩管理',
-              subtitle: '按学期查询成绩、官方统计与本地均分', divider: true, onTap: () => {
+              subtitle: '查询成绩、分数分布与学期趋势', divider: true, onTap: () => {
                 this.openAcademicPanel(2);
               } });
             HitaListRow({ symbol: $r('sys.symbol.graduationcap'), title: '学分查询',
@@ -4486,6 +4513,12 @@ struct Home {
                   return;
                 }
                 this.getUIContext().getRouter().pushUrl({ url: 'pages/ShenzhenLibraryPage' });
+              } });
+            HitaListRow({ symbol: $r('sys.symbol.folder'), title: '课程资料',
+              subtitle: '按课程名称或课号搜索资料', divider: true, onTap: () => {
+                this.getUIContext().getRouter().pushUrl({
+                  url: 'pages/CourseResourcesPage', params: { mode: 'search' }
+                });
               } });
           }
           .width('100%')
@@ -4861,12 +4894,25 @@ struct Home {
       textColor: this.timetableTextColor, busy: this.skippingCourse,
       courseColorEditing: $courseColorEditing, courseColorPreview: $courseColorPreview,
       onSaveColor: async (color: number) => { await this.saveCourseColor(event, color); },
+      onResources: () => { void this.openCourseResources(event); },
       onEdit: () => { void this.editCourse(event); },
       onDelete: () => {
         if (event.type === EasEventType.EXAM) void this.confirmDeleteExam(event);
         else void this.confirmSkipCourse(event);
       }
     })
+  }
+
+  private async openCourseResources(event: EasEventItem): Promise<void> {
+    if (!this.activeSheetVisible || this.skippingCourse || event.type !== EasEventType.CLASS) return;
+    await this.closeCourseSheetBeforeSkip();
+    if (!this.pageVisible) return;
+    this.getUIContext().getRouter().pushUrl({
+      url: 'pages/CourseResourcesPage',
+      params: { timetableId: event.timetableId, subjectId: event.subjectId, name: event.name }
+    }).catch(() => {
+      try { this.getUIContext().getPromptAction().showToast({ message: '无法打开课程资料' }); } catch (_) {}
+    });
   }
 
   /** Same confirmation and wording as the exam page; the exam leaves the grid once the sheet has closed. */

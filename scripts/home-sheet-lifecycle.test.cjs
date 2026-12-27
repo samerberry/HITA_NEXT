@@ -50,6 +50,7 @@ function harness() {
   };
   const binding = slice('.bindSheet($$this.activeSheetVisible,', '\n  @Builder\n  activeSheet()');
   const sheetLayout = binding.slice(binding.indexOf('height:'), binding.indexOf('dragBar:'));
+  const dismissal = binding.slice(binding.indexOf('onWillDismiss:'), binding.indexOf('onWillDisappear:'));
   const callback = name => {
     const match = binding.match(new RegExp(`${name}: \\(\\) => \\{([\\s\\S]*?)\\n      \\}`));
     assert.ok(match, name);
@@ -60,6 +61,7 @@ function harness() {
   const showPage = slice('  async onPageShow(): Promise<void> {', '    this.widgetBackgroundSet =');
   const code = `
     const DAY_MS = 86400000;
+    const DismissReason = { PRESS_BACK: 'back' };
     class Home {
       pageVisible = true;
       currentTab = 2;
@@ -97,6 +99,7 @@ function harness() {
       async refreshSummaries() { context.refreshSummaries(); }
       onPageShow() { ${showPage.slice(showPage.indexOf('{') + 1)} }
       sheetLayout() { return { ${sheetLayout} }; }
+      dismissal() { return { ${dismissal} }; }
       willDisappear() { ${callback('onWillDisappear')} }
       didDisappear() { ${callback('onDisappear')} }
       startTabAnimation(index, targetIndex) { ${animation[1]} }
@@ -119,7 +122,7 @@ function harness() {
     { WEIHAI: 'WEIHAI', BENBU: 'BENBU', SHENZHEN: 'SHENZHEN' }, { OFFSET: 'offset', NONE: 'none' }, 1,
     Status, class {
       async checkSessionStatus(session) { state.checks.push(session); return state.verify(session); }
-    }, class {}, Status, { clear: async () => { state.webCleared++; } },
+    }, class {}, Status, { clear: async campus => { state.webCleared++; state.clearedCampus = campus; } },
     { FIT_CONTENT: 'fit', MEDIUM: 'medium', LARGE: 'large' }, { CONTINUOUS: 'continuous' },
     { TRANSLATE_AND_SCROLL: 'translate-and-scroll', TRANSLATE_AND_RESIZE: 'translate-and-resize', NONE: 'none' }, { spaceLg: 24 }, { GRAD: 'GRAD' },
     { clearShenzhenLogin: async () => { state.cardCleared++; } });
@@ -341,6 +344,7 @@ test('logout signs the web views out and only Shenzhen logout clears the direct 
     await page.openSessionSheet();
     await page.logoutSession();
     assert.equal(state.webCleared, 1);
+    assert.equal(state.clearedCampus, campus);
     assert.equal(state.cardCleared, campus === 'SHENZHEN' ? 1 : 0);
   }
 });
@@ -471,9 +475,119 @@ test('friend timetable opens at medium height, avoids the keyboard and restores 
   page.didDisappear();
   assert.equal(page.friendPanelBack, undefined);
   assert.equal(state.keyboardModes.at(-1), 'none');
-  page.openAcademicPanel(6);
+  page.openImportTimetableSheet();
   assert.equal(page.sheetLayout().height, 'large');
   assert.equal(page.sheetLayout().keyboardAvoidMode, undefined);
+});
+
+test('import handles back inside a subview, while swipe and mask close the entire sheet', () => {
+  for (const reason of ['back', 'swipe', 'mask']) {
+    const { page } = harness();
+    page.openImportTimetableSheet();
+    let inside = true;
+    page.importPanelBack = () => {
+      if (!inside) return false;
+      inside = false;
+      return true;
+    };
+    const action = { reason, dismiss: () => page.willDisappear() };
+    page.dismissal().onWillDismiss(action);
+    if (reason === 'back') {
+      assert.equal(inside, false);
+      assert.equal(page.activeSheetVisible, true);
+      page.dismissal().onWillDismiss(action);
+    } else {
+      assert.equal(inside, true, 'do not replace the closing content with the import form');
+    }
+    assert.equal(page.activeSheetVisible, false);
+    assert.equal(page.importTimetableSheetOpen, true);
+    assert.equal(page.sheetLayout().height, 'large');
+    page.didDisappear();
+    assert.equal(page.importTimetableSheetOpen, false);
+    assert.equal(page.importPanelBack, undefined);
+    page.openImportTimetableSheet();
+    assert.equal(page.activeSheetVisible, true);
+    page.dismissal().onWillDismiss(action);
+    assert.equal(page.activeSheetVisible, false);
+  }
+});
+
+test('saving from the importer blocks every dismissal path and a drag springs back', () => {
+  const { page } = harness();
+  for (const removed of [6, 8]) {
+    page.openAcademicPanel(removed);
+    assert.equal(page.activeSheetVisible, false);
+  }
+  page.openImportTimetableSheet();
+  page.importPanelBusy = true;
+  page.importPanelBack = () => assert.fail('the active import must remain visible');
+  const sheet = page.dismissal();
+  for (const reason of ['back', 'swipe', 'mask']) {
+    sheet.onWillDismiss({ reason, dismiss: () => assert.fail('must not dismiss while saving') });
+  }
+  let rebounds = 0;
+  sheet.onWillSpringBackWhenDismiss({ springBack: () => { rebounds++; } });
+  assert.equal(rebounds, 1);
+  page.closeActiveSheet();
+  assert.equal(page.activeSheetVisible, true);
+  page.importPanelBusy = false;
+  sheet.onWillDismiss({ reason: 'swipe', dismiss: () => page.willDisappear() });
+  assert.equal(page.activeSheetVisible, false);
+  page.didDisappear();
+  assert.equal(page.canOpenSheet(), true);
+});
+
+test('standalone import uses the saved table and preserves the form when returning from either tool', async () => {
+  const root = path.resolve(__dirname, '../entry/src/main/ets');
+  const panel = fs.readFileSync(path.join(root, 'feature/timetable/views/ImportTimetablePanel.ets'), 'utf8');
+  const route = fs.readFileSync(path.join(root, 'pages/ImportTimetablePage.ets'), 'utf8');
+  assert.doesNotMatch(panel, /\.bindSheet\(/);
+  const code = 'class Panel {' +
+    panel.slice(panel.indexOf('  async aboutToAppear()'), panel.indexOf('  private closeTimer:')) +
+    panel.slice(panel.indexOf('  private selectedTerm()'), panel.indexOf('  private selectedTermLabel()')) +
+    '} class Route {' + route.slice(route.indexOf('  onBackPress()'), route.indexOf('  build()')) + '}';
+  const js = ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
+  const session = { campus: 'WEIHAI', isLogin: () => true, getStudentType: () => '1' };
+  const mocks = {
+    EasCampus: { WEIHAI: 'WEIHAI', SHENZHEN: 'SHENZHEN' },
+    EasSessionStore: { getInstance: () => ({ init() {}, loadLastCampus: () => session.campus, load: () => session }) },
+    TimetableSelectionStore: { getInstance: () => ({ init() {}, load: () => 'saved' }) },
+    RdbHelper: { getInstance: () => ({ init() {}, getTimetableById: () => undefined }) },
+    isBenbuGraduate: () => false, EasApiClient: class {},
+    EasDataProvider: class { async getAllTerms() { throw Error('term service unavailable'); } },
+    EasUserMessages: { fromError: message => message },
+    ShenzhenSelectionPreview: { canPreview: () => true }
+  };
+  const [view, page] = new Function(...Object.keys(mocks), js + '; return [new Panel(), new Route()];')(
+    ...Object.values(mocks));
+  const busy = [];
+  Object.assign(view, { visible: true, importing: false, subview: '', presentedAsSheet: false, terms: [],
+    selectedTermIndex: -1, closeTimer: -1, getUIContext: () => ({ getHostContext: () => ({}) }),
+    onBusy: value => busy.push(value), onBackReady: handler => { page.importPanelBack = handler; } });
+  await view.aboutToAppear();
+  assert.equal(view.error, 'term service unavailable');
+  assert.equal(view.timetableId, 'saved');
+  view.openSubview();
+  assert.equal(view.subview, 'experiments', 'no term or calendar required');
+  view.setBusy(true);
+  assert.equal(page.onBackPress(), true);
+  assert.equal(view.subview, 'experiments');
+  view.setBusy(false);
+  assert.deepEqual(busy, [true, false]);
+  assert.equal(page.onBackPress(), true);
+  assert.equal(view.subview, '');
+  session.campus = 'SHENZHEN';
+  const term = {}, schedule = [{ from: '08:30' }], startTime = Date.now() + 20 * 86400000;
+  Object.assign(view, { terms: [term], selectedTermIndex: 0, startTime, schedule, mergeIntoCurrent: true });
+  view.openSubview();
+  assert.equal(view.subview, 'selection');
+  assert.equal(page.onBackPress(), true);
+  assert.equal(view.subview, '');
+  assert.equal(view.selectedTerm(), term);
+  assert.equal(view.schedule, schedule);
+  assert.equal(view.startTime, startTime);
+  assert.equal(view.mergeIntoCurrent, true);
+  assert.equal(page.onBackPress(), false);
 });
 
 test('the account panel stays compact and does not change Home keyboard avoidance', async () => {

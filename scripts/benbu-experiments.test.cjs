@@ -14,7 +14,17 @@ function load(file) {
   const mod = { exports: {} }; cache.set(file, mod);
   const req = name => {
     if (name === '@kit.PerformanceAnalysisKit') return { hilog: { info() {}, warn() {}, error() {} } };
-    if (name === '@kit.ArkTS') return { url: { URL } };
+    if (name === '@kit.ArkTS') return { url: { URL: { parseURL: (input, base) => new URL(input, base) } } };
+    if (name === '@kit.RemoteCommunicationKit') return { rcp: {
+      Request: class { constructor(url, method, headers, body) { Object.assign(this, { url, method, headers, body }); } },
+      createSession: config => ({
+        async fetch(request) {
+          nativeRequests.push({ ...request, transfer: config.requestConfiguration.transfer });
+          return { statusCode: nativeResponse.responseCode, headers: nativeResponse.header,
+            toString: () => nativeResponse.result };
+        }, close() {}
+      })
+    } };
     if (name === '@kit.NetworkKit') return { http: {
       RequestMethod: { GET: 'GET', POST: 'POST' }, HttpDataType: { STRING: 'STRING' },
       createHttp: () => ({ request: async (url, options) => {
@@ -113,8 +123,8 @@ test('requests exchange isolated experiment cookies and preserve Android electro
   };
   try {
     assert.equal((await service.getExperiments(s)).length, 1);
-    assert.match(calls[0].url, /jwts.*\/loginsysj\/loginSygl$/);
-    assert.match(calls[1].url, /sjjx.*\/xskb\/queryXszkb$/);
+    assert.match(calls[0].url, /^https:\/\/jwts.*\/loginsysj\/loginSygl$/);
+    assert.match(calls[1].url, /^https:\/\/sjjx.*\/xskb\/queryXszkb$/);
     assert.doesNotMatch(calls[1].headers.get('Cookie'), /JSESSIONID=/,
       'a cookie issued by the EAS origin is not a laboratory cookie');
     assert.match(calls[1].headers.get('Cookie'), /HIT=vpn/);
@@ -122,6 +132,8 @@ test('requests exchange isolated experiment cookies and preserve Android electro
     assert.equal(s.webCookies.get('JSESSIONID'), 'eas');
     assert.equal((await service.getElectronicExperiments(s)).length, 1);
     assert.equal(calls[2].method, 'POST'); assert.equal(calls[2].headers.get('VcTchToken'), 'fixture-jwt');
+    assert.equal(calls[2].headers.get('Origin'), 'https://eelabinfo-hit-edu-cn.vpn.hit.edu.cn:1080');
+    assert.ok(calls[2].url.startsWith(calls[2].headers.get('Origin') + '/'));
     assert.equal(calls[2].headers.get('VcTchType'), 'stu'); assert.equal(calls[2].useCache, false);
     s.electronicExpToken = ''; await service.getElectronicExperiments(s); assert.equal(calls.length, 3);
     api.doHttp = async () => { throw Error('offline'); };
@@ -243,17 +255,20 @@ test('the experimental table is found inside layout tables just as with Android 
   assert.equal(courses[0].startTime, '15:40');
 });
 
-test('native HTTP exposes redirect location and all Set-Cookie values with API 26 redirect control', async () => {
+test('Benbu first-hop requests expose redirect location and all cookies, other campuses keep native defaults', async () => {
   nativeRequests.length = 0;
   nativeResponse = { responseCode: 302, result: '', header: {
     Location: '/sso/callback', 'Set-Cookie': ['JSESSIONID=lab; Path=/', 'route=node; Path=/']
   } };
   const response = await api.doHttp(service.EXPERIMENT_BASE, 'GET', new Map(), '', 5000, false, false);
-  assert.equal(nativeRequests[0].options.maxRedirects, 0);
+  assert.equal(nativeRequests[0].transfer.autoRedirect, false);
+  assert.equal(nativeRequests[0].headers['Cache-Control'], 'no-cache, no-store');
   assert.equal(response.location, '/sso/callback');
   assert.match(response.cookies, /JSESSIONID=lab/); assert.match(response.cookies, /route=node/);
-  await api.doHttp(service.EXPERIMENT_BASE, 'GET', new Map(), '', 5000);
-  assert.equal(nativeRequests[1].options.maxRedirects, undefined, 'other EAS requests keep native defaults');
+  await api.doHttp('https://webvpn.hitwh.edu.cn/', 'GET', new Map(), '', 5000);
+  assert.equal(nativeRequests[1].options.maxRedirects, undefined);
+  await api.doHttp('https://webvpn.hitwh.edu.cn/', 'GET', new Map(), '', 5000, false, false);
+  assert.equal(nativeRequests[2].options.maxRedirects, 0);
 });
 
 test('SSO redirects forward the laboratory cookie without replacing the EAS session', async () => {
@@ -268,9 +283,9 @@ test('SSO redirects forward the laboratory cookie without replacing the EAS sess
   try {
     assert.equal((await service.getExperiments(s)).length, 1);
     assert.equal(calls.length, 4);
-    assert.equal(calls[0].target, 'http://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/loginsysj/loginSygl');
-    assert.equal(calls[1].target, 'http://sjjx-hit-edu-cn.vpn.hit.edu.cn:1080/sso?ticket=fixture');
-    assert.equal(calls[3].target, 'http://sjjx-hit-edu-cn.vpn.hit.edu.cn:1080/xskb/queryXszkb');
+    assert.equal(calls[0].target, 'https://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/loginsysj/loginSygl');
+    assert.equal(calls[1].target, 'https://sjjx-hit-edu-cn.vpn.hit.edu.cn:1080/sso?ticket=fixture');
+    assert.equal(calls[3].target, 'https://sjjx-hit-edu-cn.vpn.hit.edu.cn:1080/xskb/queryXszkb');
     assert.ok(calls.every(x => x.followRedirects === false));
     assert.doesNotMatch(calls[1].cookie, /JSESSIONID=/, 'do not send the teaching system session to the laboratory');
     assert.match(calls[2].cookie, /JSESSIONID=lab/); assert.match(calls[3].cookie, /JSESSIONID=lab/);
@@ -295,9 +310,10 @@ test('the migrated bridge does not forward cookies to unconfigured VPN origins',
   const original = api.doHttp;
   try {
     for (const location of [
-      'http://unrelated.vpn.hit.edu.cn:1080/sso',
-      'http://jwts-hit-edu-cn.vpn.hit.edu.cn:1081/sso',
-      'http://jwts-hit-edu-cn.vpn.hit.edu.cn.evil.example:1080/sso'
+      'http://sjjx-hit-edu-cn.vpn.hit.edu.cn:1080/sso',
+      'https://unrelated.vpn.hit.edu.cn:1080/sso',
+      'https://jwts-hit-edu-cn.vpn.hit.edu.cn:1081/sso',
+      'https://jwts-hit-edu-cn.vpn.hit.edu.cn.evil.example:1080/sso'
     ]) {
       const calls = [];
       api.doHttp = async target => {

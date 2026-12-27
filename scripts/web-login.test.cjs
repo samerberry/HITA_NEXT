@@ -35,6 +35,10 @@ function setup(apiVersion = 26) {
       static addIntelligentTrackingPreventionBypassingList() {}
     },
     WebCookieManager: {
+      configCookie: async (url, cookie, incognito, httpOnly) => {
+        (state.cookieWrites ??= []).push({ url, cookie, incognito, httpOnly });
+      },
+      saveCookieAsync: async () => { state.cookiesSaved = true; },
       fetchAllCookies: () => {
         state.allReads++;
         return state.fetchAllCookies ? state.fetchAllCookies() : Promise.resolve([]);
@@ -52,7 +56,8 @@ function setup(apiVersion = 26) {
       putAcceptCookieEnabled() {}, putAcceptThirdPartyCookieEnabled() {},
       isThirdPartyCookieAllowed: () => true
     },
-    WebStorage: { deleteAllData: () => state.resetStorage++ }
+    WebStorage: { deleteAllData: () => state.resetStorage++,
+      deleteOrigin: origin => (state.clearedOrigins ??= []).push(origin) }
   };
   const request = (url, options) => {
     state.requests++;
@@ -148,6 +153,7 @@ function setup(apiVersion = 26) {
     await flush();
   }
   async function page(url) {
+    state.currentUrl = url;
     ctrl.notifyPageBegin(url);
     ctrl.notifyPageEnd(url);
     await flush();
@@ -159,22 +165,70 @@ test('Benbu undergraduate login and cookie probes use the new VPN EAS address', 
   const h = setup();
   const { easWebLoginConfigFor } = h.load('feature/eas/webLogin/EasWebLoginConfig.ets');
   const cfg = easWebLoginConfigFor('BENBU', '1');
-  const base = 'http://jwts-hit-edu-cn.vpn.hit.edu.cn:1080';
-  assert.equal(cfg.loginUrl, base + '/loginCAS');
-  assert.equal(cfg.jwtsUrl, cfg.loginUrl);
+  const base = 'https://jwts-hit-edu-cn.vpn.hit.edu.cn:1080';
+  assert.equal(cfg.loginUrl, 'https://i-hit-edu-cn-s.vpn.hit.edu.cn:1080/portal/home/');
+  assert.equal(cfg.jwtsUrl, base + '/loginCAS');
+  assert.equal(cfg.cookieProbeUrls[0], cfg.jwtsUrl);
   assert.ok(cfg.cookieProbeUrls.includes(base + '/kbcx/queryGrkb'));
   assert.ok(cfg.cookieDomains.includes('jwts-hit-edu-cn.vpn.hit.edu.cn'));
   assert.equal(easWebLoginConfigFor('BENBU', '2').loginUrl, h.urls.BENBU_LOGIN);
-  for (const key of ['BENBU_BASE', 'GRADUATE_BASE', 'EELABINFO_URL', 'SJJX_BASE']) {
+  for (const key of ['BENBU_BASE', 'GRADUATE_BASE', 'GRADUATE_COURSE_BASE', 'EELABINFO_URL', 'SJJX_BASE']) {
     assert.ok(new URL(h.urls[key]).hostname.endsWith('.vpn.hit.edu.cn'), key);
+    assert.equal(new URL(h.urls[key]).protocol, 'https:');
+    assert.equal(new URL(h.urls[key]).port, '1080');
   }
   for (const type of ['1', '2']) {
     const campusConfig = easWebLoginConfigFor('BENBU', type);
     for (const url of [campusConfig.loginUrl, campusConfig.jwtsUrl, ...campusConfig.cookieProbeUrls]) {
       assert.ok(new URL(url).hostname.endsWith('.vpn.hit.edu.cn'), url);
+      assert.equal(new URL(url).protocol, 'https:');
+      assert.equal(new URL(url).port, '1080');
     }
     assert.ok(campusConfig.cookieDomains.every(host => host.endsWith('.vpn.hit.edu.cn')));
   }
+});
+
+test('only known Benbu legacy application origins are upgraded, preserving the request path and ticket', () => {
+  const h = setup();
+  const { secureBenbuGatewayUrl } = h.load('feature/eas/webLogin/EasWebLoginConfig.ets');
+  for (const key of ['JWTS_BASE', 'GRADUATE_BASE', 'GRADUATE_COURSE_BASE', 'SJJX_BASE', 'EELABINFO_URL']) {
+    const url = h.urls[key] + '/login?service=one%2Ftwo#section';
+    assert.equal(secureBenbuGatewayUrl(url.replace('https:', 'http:')), url);
+    assert.equal(secureBenbuGatewayUrl(url), url);
+  }
+  const old = 'http://i-hit-edu-cn.vpn.hit.edu.cn:1080/portal/home/';
+  assert.equal(secureBenbuGatewayUrl(old), h.urls.BENBU_LOGIN);
+  for (const url of [old.replace(':1080', ':8080'), old.replace('i-hit-', 'invalid-hit-'),
+    old.replace(':1080', ':1080@example.org'), old.replace(':1080', '.invalid:1080'), 'http://jw.hitsz.edu.cn/']) {
+    assert.equal(secureBenbuGatewayUrl(url), url);
+  }
+});
+
+test('signing out of Benbu clears its HTTPS application and VPN sessions without touching shared identity', async () => {
+  const h = setup();
+  const { EasWebLoginState } = h.load('feature/eas/webLogin/EasWebLoginState.ets');
+  await EasWebLoginState.clear('BENBU');
+  const { cookieWrites, clearedOrigins } = h.state;
+  assert.equal(h.state.resetStorage + h.state.resetCookies + h.state.allReads, 0);
+  assert.equal(h.state.cookiesSaved, true);
+  for (const origin of [h.urls.JWTS_BASE, h.urls.BENBU_BASE, h.urls.GRADUATE_BASE, h.urls.GRADUATE_COURSE_BASE,
+    h.urls.SJJX_BASE, h.urls.EELABINFO_URL, 'https://vpn.hit.edu.cn', 'https://ivpn.hit.edu.cn']) {
+    assert.ok(clearedOrigins.includes(origin));
+    for (const key of ['JSESSIONID', 'HIT']) {
+      assert.ok(cookieWrites.some(w => w.url === origin + '/' && w.cookie.startsWith(key + '=; Path=/;')));
+    }
+  }
+  assert.ok(cookieWrites.some(w => w.cookie.includes('Path=/yjsgl;')));
+  for (const w of cookieWrites) {
+    assert.match(w.cookie, /Max-Age=0; Secure; HttpOnly/);
+    assert.equal(w.incognito, false);
+    assert.equal(w.httpOnly, true);
+    assert.match(new URL(w.url).hostname, /(^|\.)i?vpn\.hit\.edu\.cn$/);
+  }
+  assert.ok(clearedOrigins.every(origin => cookieWrites.some(w => w.url === origin + '/')));
+  for (const campus of ['SHENZHEN', 'WEIHAI']) await EasWebLoginState.clear(campus);
+  assert.equal(h.state.resetCookies, 2);
+  assert.equal(h.state.resetStorage, 2);
 });
 
 test('Benbu recognizes the new VPN gateway without accepting lookalike or other-campus hosts', () => {
@@ -185,6 +239,151 @@ test('Benbu recognizes the new VPN gateway without accepting lookalike or other-
     assert.equal(isIvpnRedirectPage('https://' + host + '/login', 'WEIHAI'), false);
     assert.equal(isIvpnRedirectPage('https://' + host + '.evil.example/login', 'BENBU'), false);
   }
+});
+
+test('Benbu opens the appropriate teaching system only from a trusted home, never signs in on portal cookies', async () => {
+  for (const type of ['1', '2']) {
+    const h = setup();
+    const home = h.urls.BENBU_LOGIN;
+    h.state.cookie = 'JSESSIONID=portal; HIT=portal';
+    h.ctrl.start('BENBU', type);
+    for (const url of [home.replace('https:', 'http:'), home.replace(':1080', ':8080'),
+      home.replace(':1080', '.invalid:1080'), home.replace('/home/', '/shortcut.html'),
+      home + '#/login', home + '#/mfa', h.urls.BENBU_BASE + '/error']) {
+      await h.page(url);
+    }
+    assert.deepEqual(h.state.navigations, []);
+    await h.page(home.slice(0, -1) + '?lang=zh');
+    assert.deepEqual(h.state.navigations, [type === '2' ? h.urls.BENBU_GRADUATE_JWTS : h.urls.BENBU_JWTS]);
+    assert.equal(h.state.reads, 0);
+    assert.equal(h.state.requests, 0);
+    assert.equal(h.state.finished.length, 0);
+  }
+});
+
+test('Benbu resumes only once on a connected VPN route, leaving login, MFA and intermediate routes alone', async () => {
+  const h = setup();
+  const { isConnectedBenbuVpnPage, isPortalHomePage } = h.load('feature/eas/webLogin/EasWebLoginProbe.ets');
+  for (const host of ['vpn.hit.edu.cn', 'ivpn.hit.edu.cn:443']) {
+    const base = 'https://' + host + '/portal/';
+    h.ctrl.start('BENBU', '1');
+    for (const path of ['', '#/login', '#/mfa', 'index#/login', 'shortcut.html', 'shortcut.html#/service',
+      '#/service/other', 'index#/verify', '#/unknown']) await h.page(base + path);
+    assert.deepEqual(h.state.navigations, []);
+    for (const path of ['#/service', 'index', 'index#/service', '#/user_info?tab=2']) {
+      assert.equal(isConnectedBenbuVpnPage(base + path), true);
+      await h.page(base + path);
+    }
+    assert.deepEqual(h.state.navigations, [h.urls.BENBU_JWTS]);
+    assert.equal(h.state.reads, 0);
+    h.state.navigations.length = 0;
+  }
+  for (const host of ['vpn.hit.edu.cn:1080', 'ivpn.hit.edu.cn.invalid', 'user@vpn.hit.edu.cn']) {
+    assert.equal(isConnectedBenbuVpnPage('https://' + host + '/portal/#/service'), false);
+  }
+  assert.equal(isPortalHomePage('https://i-hit-edu-cn.ivpn.hit.edu.cn:1080/portal/home/', 'BENBU'), true);
+});
+
+test('Benbu never uses a portal session ID as a teaching session and prefers the scoped teaching cookie', async () => {
+  const h = setup();
+  let ready = false;
+  h.state.fetchCookie = async url => url.startsWith(h.urls.BENBU_BASE) ? 'JSESSIONID=portal; HIT=gateway' :
+    !ready ? '' : url.endsWith('/kbcx/queryGrkb') ? 'JSESSIONID=scoped' : 'JSESSIONID=other';
+  h.ctrl.start('BENBU', '1');
+  await h.page(h.urls.BENBU_JWTS);
+  assert.equal(h.state.requests, 0);
+  ready = true;
+  await h.page(h.urls.JWTS_BASE + '/index');
+  assert.match(h.state.benbuRequest.options.header.Cookie, /JSESSIONID=scoped/);
+  assert.doesNotMatch(h.state.benbuRequest.options.header.Cookie, /portal|other/);
+  assert.match(h.state.benbuRequest.options.header.Cookie, /HIT=gateway/);
+});
+
+function benbuLoginPage(h, type = '1') {
+  const { EasLoginPage } = h.load('feature/eas/webLogin/EasLoginPage.ets');
+  const page = new EasLoginPage();
+  page.campusCode = 'BENBU';
+  page.studentType = type;
+  page.aboutToAppear();
+  page.loginController.attachWeb(h.web);
+  page.loginController.start('BENBU', type);
+  page.watchPageLoad(page.initialUrl);
+  return page;
+}
+
+test('Benbu page callbacks require current query parameters and use the latest fragment', () => {
+  const h = setup();
+  const page = benbuLoginPage(h, '2');
+  const base = 'https://ivpn.hit.edu.cn/portal/?step=';
+  h.state.currentUrl = base + '2#/login';
+  page.pageEnded(base + '1#/service');
+  page.pageLoadFinished(base + '1');
+  assert.equal(page.webReady, false);
+  page.pageEnded(base + '2#/service');
+  assert.equal(page.webReady, true);
+  assert.equal(page.onBenbuPortal, false);
+  assert.deepEqual(h.state.navigations, []);
+  h.state.currentUrl = base + '2#/service';
+  page.pageLoadFinished(base + '2');
+  assert.equal(page.onBenbuPortal, true);
+  assert.deepEqual(h.state.navigations, [h.urls.BENBU_GRADUATE_JWTS]);
+});
+
+test('Benbu main-frame failure blocks completion and retries the fixed portal without replaying callbacks or clearing login', async () => {
+  const h = setup();
+  const page = benbuLoginPage(h);
+  const callback = h.urls.BENBU_LOGIN + '?ticket=one-time';
+  h.state.currentUrl = callback;
+  page.watchPageLoad(callback);
+  page.benbuLoadError(callback, false);
+  page.benbuLoadError(h.urls.BENBU_LOGIN + '?ticket=old', true);
+  assert.equal(page.benbuPageFailed, false);
+  page.benbuLoadError(callback, true);
+  assert.equal(page.benbuPageFailed, true);
+  page.pageEnded(callback);
+  page.pageLoadFinished(callback);
+  await h.tick(21000);
+  assert.deepEqual(h.state.navigations, []);
+  assert.equal(h.state.requests, 0);
+  page.refreshLogin();
+  assert.equal(page.errorText, '');
+  assert.deepEqual(h.state.navigations, [h.urls.BENBU_LOGIN]);
+  assert.equal(h.state.resetCookies + h.state.resetStorage, 0);
+  // ArkWeb may still report the failed callback before onPageBegin of the retry.
+  page.pageEnded(callback);
+  page.pageLoadFinished(callback);
+  page.benbuLoadError(callback, true);
+  assert.equal(page.benbuPageFailed, false);
+  assert.equal(h.state.navigations.length, 1);
+  h.state.currentUrl = h.urls.BENBU_LOGIN;
+  page.watchPageLoad(h.state.currentUrl);
+  page.loginController.notifyPageBegin(h.state.currentUrl);
+  page.pageEnded(callback);
+  assert.equal(h.state.navigations.length, 1);
+  page.pageEnded(h.state.currentUrl);
+  assert.deepEqual(h.state.navigations, [h.urls.BENBU_LOGIN, h.urls.BENBU_JWTS]);
+});
+
+test('Benbu timeout stops login and a current main-frame failure cancels pending teaching verification', async () => {
+  const h = setup();
+  const page = benbuLoginPage(h);
+  await h.tick(20001);
+  assert.equal(page.benbuPageFailed, true);
+  page.refreshLogin();
+  h.state.currentUrl = h.urls.BENBU_JWTS;
+  page.watchPageLoad(h.state.currentUrl);
+  page.loginController.notifyPageBegin(h.state.currentUrl);
+  h.state.cookie = 'JSESSIONID=teaching; HIT=gateway';
+  let resolve;
+  h.state.benbuResponse = () => new Promise(done => { resolve = done; });
+  page.pageEnded(h.urls.BENBU_JWTS);
+  await flush();
+  assert.equal(h.state.benbuRequests, 1);
+  page.benbuLoadError(h.urls.BENBU_JWTS, true);
+  resolve({ responseCode: 200, result: '<select name="xnxq"><option value="2026-20271">秋</option></select>' });
+  await h.tick(30000);
+  assert.deepEqual(h.state.navigations, [h.urls.BENBU_LOGIN]);
+  assert.equal(page.loginCompleted, false);
 });
 
 test('Weihai campus probe accepts a school redirect without sending cookies or following it', async () => {
@@ -804,7 +1003,7 @@ test('Benbu loginCAS can finish after the timetable endpoint verifies the curren
     h.ctrl.start('BENBU', '1');
     await h.page(h.urls.BENBU_JWTS);
     assert.equal(h.state.benbuRequests, 1);
-    assert.equal(h.state.benbuRequest.url, 'http://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/kbcx/queryGrkb');
+    assert.equal(h.state.benbuRequest.url, 'https://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/kbcx/queryGrkb');
     assert.equal(h.state.navigations.at(-1), h.urls.JWTS_BASE + '/loginsysj/loginSygl');
     await completeSjjxPage(h);
     assert.ok(h.state.navigations.some(url => url.startsWith(h.urls.EELABINFO_URL)));
@@ -898,6 +1097,9 @@ test('Benbu verification timeout stays bounded and late results cannot finish a 
 test('Benbu authentication, unrelated hosts and graduate pages never use undergraduate verification', async () => {
   for (const [type, url] of [
     ['1', 'https://ids.hit.edu.cn/authserver/login'],
+    ['1', 'https://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/authserver/reAuthCheck/'],
+    ['1', 'https://jwts-hit-edu-cn.vpn.hit.edu.cn:8080/index'],
+    ['1', 'http://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/index'],
     ['1', 'http://jwts-hit-edu-cn.vpn.hit.edu.cn:1080/authserver/reAuthCheck/'],
     ['1', 'https://jwts-hit-edu-cn.vpn.hit.edu.cn.evil.example/index'],
     ['1', 'http://jwts-hit-edu-cn.ivpn.hit.edu.cn:1080/index'],
@@ -1022,11 +1224,37 @@ test('Benbu graduate finishes gcourse pre-bridge immediately on onPageBegin even
   await h.page(h.urls.GRADUATE_BASE + '/xs/index');
   assert.equal(h.ctrl.inOptionalSteps(), true);
   // Only onPageBegin fires on gcourse (heavy timetable subresources still loading, no onPageEnd yet)
-  h.ctrl.notifyPageBegin(h.urls.GRADUATE_COURSE_BASE + '/kbgl/queryxskbxsy');
+  h.state.currentUrl = h.urls.GRADUATE_COURSE_BASE + '/kbgl/queryxskbxsy';
+  h.ctrl.notifyPageBegin(h.state.currentUrl);
   await h.tick(350);
   assert.equal(h.state.finished.length, 1);
   assert.equal(h.state.finished[0].stuId, '25S001003');
   assert.equal(h.state.finished[0].gcourseCookies.get('JSESSIONID'), 'gcourse-fast');
+});
+
+test('Benbu ignores a late graduate course cookie probe after a redirect or an untrusted origin', async () => {
+  const h = setup();
+  h.state.cookie = 'JSESSIONID=yjsgl-ok; sdp_user_token=grad-tok';
+  h.state.onHttp = url => url.includes('/yjsgl/common/getXsJbxx') ? {
+    responseCode: 200,
+    result: JSON.stringify({ isSuccess: true, module: { data: { XH: '25S009999', XM: '测试同学' } } })
+  } : undefined;
+  h.ctrl.start('BENBU', '2');
+  await h.page(h.urls.GRADUATE_BASE + '/xs/index');
+  const target = h.urls.GRADUATE_COURSE_BASE + '/kbgl/queryxskbxsy';
+  const reads = h.state.reads;
+  await h.page(target.replace('https:', 'http:'));
+  await h.tick(400);
+  await h.page(target.replace(':1080', ':8080'));
+  await h.tick(400);
+  await h.page(target);
+  h.state.currentUrl = h.urls.GRADUATE_COURSE_BASE + '/to-welcome';
+  await h.tick(450);
+  assert.equal(h.state.reads, reads);
+  assert.equal(h.state.finished.length, 0);
+  assert.equal(h.ctrl.notifyLoadError('HTTP error', true), true);
+  assert.equal(h.state.finished[0].webCookies.get('JSESSIONID'), 'yjsgl-ok');
+  assert.equal(h.state.finished[0].gcourseCookies.size, 0);
 });
 
 test('Benbu graduate gcourse pre-bridge timeout or CAS redirect still finishes verified yjsgl session', async () => {
@@ -1384,8 +1612,13 @@ test('Benbu and Weihai read only the verified undergraduate profile, including i
     const calls = h.state.httpCalls.filter(call => call.url.endsWith('/xswhxx/queryXswhxx'));
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, base + '/xswhxx/queryXswhxx');
-    assert.equal(calls[0].options.maxRedirects, 0);
-    assert.equal(calls[0].options.usingCache, false);
+    if (campus === 'BENBU') {
+      assert.equal(calls[0].options.autoRedirect, false);
+      assert.equal(calls[0].options.header['Cache-Control'], 'no-cache, no-store');
+    } else {
+      assert.equal(calls[0].options.maxRedirects, 0);
+      assert.equal(calls[0].options.usingCache, false);
+    }
     assert.equal(calls[0].options.header.Cookie, h.state.httpCalls.find(c => c.url.endsWith('/kbcx/queryGrkb')).options.header.Cookie);
     assert.equal(h.state.finished.length, 1);
     assert.equal(h.state.finished[0].name, '示例同学');

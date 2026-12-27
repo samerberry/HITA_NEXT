@@ -10,7 +10,13 @@ function load(file) {
   file = path.resolve(root, file);
   if (cache.has(file)) return cache.get(file).exports;
   let source = fs.readFileSync(file, 'utf8');
-  if (file.endsWith('ScorePage.ets')) {
+  if (file.endsWith('ScoreCharts.ets')) {
+    // Exercise the actual plot calculations with synthetic scores, without loading ArkUI builders.
+    source = source.slice(0, source.indexOf('\n@Component')) +
+      source.slice(source.indexOf('const PLOT_HEIGHT'), source.indexOf('\n  @Builder')) + '\n}';
+    source = source.replace(/^@Component\r?\n/gm, '').replace(/@(State|Prop)\s+/g, '')
+      .replace('export struct ScoreTrendCard', 'export class ScoreTrendCard');
+  } else if (file.endsWith('ScorePage.ets')) {
     source = source.slice(0, source.indexOf('\n  @Builder')) + '\n}';
     source = source.replace(/^@(Entry|Component)\r?\n/gm, '')
       .replace(/@(State|Prop|StorageProp)(\([^)]*\))?\s+/g, '')
@@ -186,6 +192,178 @@ test('changing term/type discards old in-flight results and failures; leaving pa
 test('score errors never reveal raw server content or internal paths', () => {
   assert.doesNotMatch(scores.scoreErrorMessage('HTTP 500 private/path user=abc'), /private|abc|500/);
   assert.match(scores.scoreErrorMessage('教务会话已失效，请重新登录'), /重新登录/);
+});
+
+const { ScoreDistribution, ScoreTrend } = load('feature/eas/data/ScoreAnalysis.ets');
+const semester = (year, season) => Object.assign(new EasTermItem(), {
+  yearCode: year + '-' + (year + 1), termCode: String(season),
+  yearName: String(year), termName: ['', '秋', '春', '夏', '冬'][season]
+});
+const marked = (text, label, credits = 1) => Object.assign(grade(text, credits), { termName: label });
+const allTerms = () => Object.assign(new EasTermItem(), { yearName: '全部学期' });
+
+test('course distribution uses four numeric bands and never converts grade text to points', () => {
+  const rows = ['0', '59.9', '60', '79.99', '80', '89.99', '90', '100', '101', '—', '及格', '待定']
+    .map(text => grade(text, 1));
+  rows[10].finalScores = 60;
+  const data = new ScoreDistribution(rows);
+  assert.equal(data.counted, 8);
+  assert.equal(data.excluded, 4);
+  assert.deepEqual(data.bands.map(b => b.count), [2, 2, 2, 2]);
+  assert.equal(new ScoreDistribution().counted, 0);
+  const { ScorePage } = load('pages/ScorePage.ets');
+  const page = new ScorePage();
+  page.scores = rows;
+  page.selectView(1);
+  page.selectedBand = 1;
+  assert.deepEqual(page.shownScores(), rows.slice(2, 4));
+  page.selectView(0);
+  assert.equal(page.shownScores().length, 12);
+});
+
+test('all-term trend groups real dates and calendar labels without assigning unlabelled grades', async () => {
+  const all = allTerms();
+  const rows = [
+    marked('50', '2026春', 1), marked('90', '2025-2026|2', 3), marked('88', '2026-01-18'),
+    marked('100', '2025秋', 0), marked('90', '2026冬'), marked('78', '20261'), marked('80', ''),
+    marked('合格', '2026夏'), marked('未发布', '')
+  ];
+  const trend = await ScoreTrend.load([all], all, T.NORMAL, rows, async () => assert.fail('no extra requests'), () => true);
+  assert.deepEqual(trend.points.map(p => p.label), ['2025秋', '2026冬', '2026春', '2026秋']);
+  assert.equal(trend.points[0].value(false), 94);
+  assert.equal(trend.points[0].value(true), 88);
+  assert.equal(trend.points[2].value(false), 70);
+  assert.equal(trend.points[2].value(true), 80);
+  assert.equal(trend.noScores, 1);
+  assert.equal(trend.unassigned, 1);
+  let queries = 0;
+  const spring = semester(2025, 2);
+  const partial = await ScoreTrend.load([spring, all], spring, T.NORMAL, [], async selected => {
+    queries++;
+    assert.equal(selected, all);
+    return rows;
+  }, () => true);
+  assert.equal(queries, 1);
+  assert.deepEqual(partial.points.map(p => p.label), ['2025秋', '2026冬', '2026春']);
+});
+
+test('trend chart recalculates coordinates and deltas as zero-credit terms drop out', async () => {
+  const { ScoreTrendCard } = load('feature/eas/ScoreCharts.ets');
+  const chart = new ScoreTrendCard();
+  const all = allTerms();
+  const rows = [marked('0', '2024秋', 1), marked('100', '2025春', 0),
+    marked('70', '2025秋', 1), marked('90', '2025秋', 3), marked('85', '2026春', 2)];
+  chart.trend = await ScoreTrend.load([all], all, T.NORMAL, rows, async () => assert.fail(), () => true);
+  chart.plotWidth = 248;
+  assert.deepEqual(chart.points().map((p, i) => chart.delta(i)), ['—', '+100.00', '-20.00', '+5.00']);
+  assert.equal(chart.y(chart.points()[1]), 0);
+  assert.equal(chart.lowerBound(), 0);
+  assert.ok(chart.x(0) < chart.x(1) && chart.x(1) < chart.x(2));
+  const last = chart.x(3);
+  assert.ok(chart.x(0) > 0 && last < chart.plotWidth);
+  chart.weighted = true;
+  assert.deepEqual(chart.points().map((p, i) => chart.delta(i)), ['—', '+85.00', '持平']);
+  assert.equal(chart.x(2), last);
+  assert.equal(chart.x(1), chart.plotWidth / 2);
+  assert.equal(chart.y(chart.points()[1]), chart.y(chart.points()[2]));
+  assert.ok(chart.y(chart.points()[0]) > chart.y(chart.points()[1]));
+});
+
+test('numbered and Chinese term labels count towards the same term as its season', async () => {
+  const all = allTerms();
+  const rows = ['2025-2026学年第2学期', '2025-2026学年二学期', '2025-2026 第二学期', '2026春']
+    .map(label => marked('81', label));
+  const trend = await ScoreTrend.load([all], all, T.NORMAL, rows, async () => assert.fail(), () => true);
+  assert.deepEqual(trend.points.map(p => [p.label, p.stats.numericCount]), [['2026春', 4]]);
+  assert.equal(trend.unassigned, 0);
+});
+
+test('single-term history sorts independently of UI order, skips the future and reports gaps', async () => {
+  const terms = [term, semester(2026, 2), semester(2025, 3), semester(2024, 1), semester(2025, 2), semester(2025, 4),
+    semester(2025, 1), semester(2024, 2), semester(2024, 2)];
+  const queried = [];
+  const trend = await ScoreTrend.load(terms, term, T.RETAKE, [grade('91.5', 0)], async selected => {
+    queried.push(selected.getCode());
+    if (selected.termCode === '4') throw Error('unavailable');
+    return selected.termCode === '3' ? [] : [grade('80', 3)];
+  }, () => true);
+  assert.equal(trend.limited, true);
+  assert.equal(trend.missingTerms, 1);
+  assert.equal(trend.noScores, 1);
+  assert.deepEqual(queried, ['2024-20252', '2025-20261', '2025-20264', '2025-20262', '2025-20263']);
+  assert.deepEqual(trend.points.map(p => p.label), ['2025春', '2025秋', '2026春', '2026秋']);
+  assert.equal(trend.points.at(-1).value(true), -1);
+  assert.equal(trend.points.at(-1).value(false), 91.5);
+});
+
+test('trend stops on expired authentication and keeps already fetched terms and the current term', async () => {
+  let requests = 0;
+  const history = [semester(2025, 1), semester(2025, 2), semester(2025, 3), term];
+  const trend = await ScoreTrend.load(history, term, T.NORMAL, [grade('92', 2)], async () => {
+    if (++requests === 1) return [grade('75', 1)];
+    throw Error('教务会话已过期，请在“更多”的教务账号中重新登录');
+  }, () => true);
+  assert.equal(requests, 2);
+  assert.match(trend.error, /重新登录/);
+  assert.deepEqual(trend.points.map(p => p.value(false)), [75, 92]);
+});
+
+test('trend is opt-in, does not add midterm averages or count the credit-grade tab', async () => {
+  const { ScorePage } = load('pages/ScorePage.ets');
+  const page = new ScorePage();
+  page.session = session(C.WEIHAI); page.terms = [term, allTerms()];
+  page.service = { weihaiTranscript: async () => assert.fail('no transcript request') };
+  for (const index of [1, 4]) {
+    page.typeIndex = index;
+    page.viewIndex = 2;
+    page.scores = [grade('3.7', 2)];
+    page.updateCharts();
+    assert.equal(page.viewIndex, 0);
+    assert.equal(page.trend, undefined);
+  }
+  page.typeIndex = 0;
+  page.updateCharts();
+  assert.equal(page.trendLoading, false);
+  assert.equal(page.distribution.counted, 1);
+});
+
+test('leaving a trend stops history requests, ignores a late term and avoids summary calls', async () => {
+  const { ScorePage } = load('pages/ScorePage.ets');
+  const page = new ScorePage();
+  page.session = session(C.SHENZHEN);
+  page.terms = [term, semester(2025, 2), semester(2025, 1)];
+  page.scores = [grade('97', 3)];
+  const pending = deferred();
+  const seen = [];
+  page.service = { query: (session, selected, type, summary) => {
+    seen.push([selected.getCode(), type, summary]);
+    return pending.promise;
+  } };
+  page.viewIndex = 2;
+  const read = page.loadTrend();
+  page.selectView(1);
+  pending.resolve({ items: [grade('77', 2)] });
+  await read;
+  assert.deepEqual(seen, [['2025-20261', T.NORMAL, false]]);
+  assert.equal(page.trend, undefined);
+  assert.equal(page.trendLoading, false);
+  assert.equal(page.scores[0].displayScore(), '97');
+});
+
+test('Benbu graduate history uses the full cached web transcript without reloading it', async () => {
+  const { BenbuGraduateData } = load('feature/eas/data/BenbuGraduateData.ets');
+  const { ScorePage } = load('pages/ScorePage.ets');
+  const page = new ScorePage();
+  page.session = session(C.BENBU);
+  page.benbuGraduateSession = true;
+  page.terms = [term, BenbuGraduateData.allTermsOption()];
+  page.benbuCachedAllScores = [marked('75', '2025-20261'), marked('88', '2026-20271')];
+  page.service = { query: async () => assert.fail('should use existing transcript') };
+  page.viewIndex = 2;
+  await page.loadTrend();
+  assert.deepEqual(page.trend.points.map(p => p.value(false)), [75, 88]);
+  page.resetResult();
+  assert.equal(page.trend, undefined);
 });
 
 test('evening hint includes exams, respects the displayed week and the 18:30 boundary', () => {

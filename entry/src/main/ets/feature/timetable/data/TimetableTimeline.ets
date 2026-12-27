@@ -1,13 +1,26 @@
 import { RdbHelper } from '../../../common/db/RdbHelper';
 import { EasEventItem, EasEventType, EasTimetable, WEEK_MILLIS } from '../../../common/model/timetable/TimetableModels';
 
+// 补考保存后可能把旧课表的结束时间推到下一学期开学前后。
+class TermTail {
+  cutoff: number;
+  endWeek: number;
+  lastRegular: number = 0;
+  hasLateExam: boolean = false;
+
+  constructor(cutoff: number, endTime: number) {
+    this.cutoff = cutoff;
+    this.endWeek = EasTimetable.mondayMsOf(endTime - 1);
+  }
+}
+
 /** 翻页的坐标是周一，教学周只在各自课表内有效。 */
 export class TimetableTimeline {
   anchor: EasTimetable;
   tables: EasTimetable[] = [];
   first: number;
   last: number;
-  private ends: Map<string, number> = new Map<string, number>();
+  private lastWeekBeforeBreak: Map<string, number> = new Map<string, number>();
 
   private constructor(anchor: EasTimetable, now: number) {
     this.anchor = anchor;
@@ -43,7 +56,6 @@ export class TimetableTimeline {
       const end = EasTimetable.mondayMsOf(table.endTime - 1);
       timeline.first = Math.min(timeline.first, EasTimetable.mondayMsOf(table.startTime));
       timeline.last = Math.max(timeline.last, end);
-      timeline.ends.set(table.id, end);
     }
     return timeline;
   }
@@ -61,7 +73,9 @@ export class TimetableTimeline {
   termAt(date: number): EasTimetable | undefined {
     const monday = EasTimetable.mondayMsOf(date);
     const table = this.tables.find((item: EasTimetable) => item.startTime <= monday);
-    return table && monday <= (this.ends.get(table.id) ?? 0) ? table : undefined;
+    if (!table || monday >= table.endTime) return undefined;
+    const lastWeek = this.lastWeekBeforeBreak.get(table.id);
+    return lastWeek === undefined || monday <= lastWeek ? table : undefined;
   }
 
   weekAt(date: number): number {
@@ -79,21 +93,40 @@ export class TimetableTimeline {
 
   async events(db: RdbHelper, strict: boolean = false): Promise<EasEventItem[]> {
     const rows = await db.getTimelineEvents(this.ids(), strict);
-    const lastClass = new Map<string, number>();
-    const lastExam = new Map<string, number>();
-    for (const row of rows) {
-      const ends = row.type === EasEventType.CLASS ? lastClass : row.type === EasEventType.EXAM ? lastExam : undefined;
-      if (ends) ends.set(row.timetableId, Math.max(ends.get(row.timetableId) ?? 0, row.to));
-    }
-    // 考试按绝对日期保留，但考试撑长的课表尾部不继续累加教学周。
-    for (const table of this.tables) {
-      const course = lastClass.get(table.id);
-      const exam = lastExam.get(table.id);
-      if (course && exam && exam > course && EasTimetable.mondayMsOf(exam) === this.ends.get(table.id)) {
-        this.ends.set(table.id, EasTimetable.mondayMsOf(course));
-      }
-    }
+    this.resolveExamGaps(rows);
     return rows.filter((event: EasEventItem) => event.type !== EasEventType.CLASS ||
       this.termAt(event.from)?.id === event.timetableId);
+  }
+
+  private resolveExamGaps(rows: EasEventItem[]): void {
+    this.lastWeekBeforeBreak.clear();
+    if (this.tables.length < 2) return;
+    // 以课表保存的结束周为准。最后一堂课之后的复习周、考试周仍然可以排课。
+    const tails = new Map<string, TermTail>();
+    for (let i = 1; i < this.tables.length; i++) {
+      const table = this.tables[i];
+      const nextStart = this.tables[i - 1].startTime;
+      const cutoff = EasTimetable.mondayMsOf(nextStart - 1);
+      if (table.endTime <= cutoff || table.startTime >= cutoff) continue;
+      tails.set(table.id, new TermTail(cutoff, table.endTime));
+    }
+    if (!tails.size) return;
+
+    for (const row of rows) {
+      const tail = tails.get(row.timetableId);
+      if (!tail || (row.type !== EasEventType.CLASS && row.type !== EasEventType.EXAM)) continue;
+      if (row.type === EasEventType.EXAM && row.from >= tail.cutoff) {
+        if (EasTimetable.mondayMsOf(row.to) === tail.endWeek) tail.hasLateExam = true;
+      } else {
+        tail.lastRegular = Math.max(tail.lastRegular, row.to);
+      }
+    }
+    // 仅排除与原学期相隔至少两个完整空周的开学前补考，保留此前的正常考试周。
+    tails.forEach((tail: TermTail, id: string) => {
+      if (!tail.hasLateExam || !tail.lastRegular) return;
+      const monday = EasTimetable.mondayMsOf(tail.lastRegular);
+      const emptyWeeks = Math.round((tail.cutoff - monday) / WEEK_MILLIS) - 1;
+      if (emptyWeeks >= 2) this.lastWeekBeforeBreak.set(id, monday);
+    });
   }
 }

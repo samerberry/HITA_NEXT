@@ -25,7 +25,7 @@ const { placeMarqueeFrame, PLACE_MARQUEE_PAUSE_MS, PLACE_MARQUEE_SPEED } =
   load('feature/timetable/views/PlaceMarquee.ets');
 const { drawTimetableWeek, drawTimetablePlaces, eventsOfWeek, TimetablePlaceLabel, timetableEventSpan, TimetableAxis,
   timetableBlockColor, argbToCss, TimetableDrawStyle, TimetableCardLayer, drawTimetableCardText,
-  drawTimetableCardSnapshot, TIMETABLE_GRID_TOP_PADDING } =
+  drawTimetableCardSnapshot, TIMETABLE_GRID_TOP_PADDING, TIMETABLE_GUTTER_WIDTH, timetableSlotAt } =
   load('feature/timetable/views/TimetableWeekDraw.ets');
 const { TimetableCardPainter } = load('feature/timetable/views/TimetableCardPainter.ets');
 const { EasEventItem, EasTimetable } = load('common/model/timetable/TimetableModels.ets');
@@ -641,6 +641,114 @@ test('chained overlaps share one width so no card covers another', () => {
   }
   close(first.left, third.left);
   assert.ok(alone.width > first.width * 1.5, 'a later, separate class keeps the full column');
+});
+
+test('grid holds invert the actual seven columns and clock scale, including breaks and widened hours', () => {
+  const { timetable } = fixture();
+  timetable.scheduleStructure = EasTimetable.getWeihaiTimeStructure();
+  for (const [width, viewport, phone] of [[390, 630, true], [1100, 980, false], [640, 400, false]]) {
+    const axis = new TimetableAxis();
+    axis.startHour = 7;
+    axis.endHour = 24;
+    const height = axis.canvasHeight(viewport, phone);
+    const slot = (day, minute) => timetableSlotAt(timetable, [], 19, axis, width, height,
+      TIMETABLE_GUTTER_WIDTH + (day - 0.5) * (width - TIMETABLE_GUTTER_WIDTH) / 7,
+      TIMETABLE_GRID_TOP_PADDING + (minute + 0.25 - 420) / 60 * axis.hourHeight(height));
+    assert.deepEqual(slot(1, 450), { weekday: 1, start: 420, end: 480 });
+    assert.deepEqual(slot(2, 480), { weekday: 2, start: 480, end: 585 });
+    assert.deepEqual(slot(3, 525), { weekday: 3, start: 525, end: 540 });
+    assert.deepEqual(slot(4, 750), { weekday: 4, start: 710, end: 840 });
+    assert.deepEqual(slot(5, 879), { weekday: 5, start: 840, end: 945 });
+    assert.deepEqual(slot(6, 1230), { weekday: 6, start: 1225, end: 1245 });
+    assert.deepEqual(slot(7, 1400), { weekday: 7, start: 1350, end: 1439 });
+    for (const [x, y] of [[12, 58], [width, 100], [100, 0], [90, height - 1], [NaN, 50]]) {
+      assert.equal(timetableSlotAt(timetable, [], 1, axis, width, height, x, y), undefined);
+    }
+  }
+});
+
+test('either period selects the same odd-even pair for every campus, including evening courses', () => {
+  const { timetable } = fixture();
+  const axis = new TimetableAxis();
+  const height = axis.canvasHeight(500, true);
+  const at = minute => timetableSlotAt(timetable, [], 1, axis, 390, height, TIMETABLE_GUTTER_WIDTH + 12,
+    TIMETABLE_GRID_TOP_PADDING + (minute - 480 + 0.1) * axis.hourHeight(height) / 60);
+  for (const periods of [EasTimetable.getDefaultTimeStructure(), EasTimetable.getBenbuTimeStructure(),
+    EasTimetable.getWeihaiTimeStructure()]) {
+    timetable.scheduleStructure = periods;
+    for (let i = 0; i < periods.length; i += 2) {
+      const start = periods[i].from.toMills() / 60000;
+      const end = periods[i + 1].to.toMills() / 60000;
+      assert.deepEqual(at(start), { weekday: 1, start, end });
+      assert.deepEqual(at(end - 1), { weekday: 1, start, end });
+    }
+  }
+  timetable.scheduleStructure = timetable.scheduleStructure.slice(0, 3);
+  assert.deepEqual(at(630), { weekday: 1, start: 605, end: 650 });
+});
+
+test('a busy partner or intervening break keeps only the pressed section without spilling into the next pair', () => {
+  const { timetable } = fixture();
+  timetable.scheduleStructure = EasTimetable.getWeihaiTimeStructure();
+  const axis = new TimetableAxis();
+  const height = axis.canvasHeight(500, true);
+  const at = (minute, from, to) => {
+    const exam = Object.assign(new EasEventItem(), { type: 'EXAM', from: timetable.startTime + from * 60000,
+      to: timetable.startTime + to * 60000 });
+    return timetableSlotAt(timetable, [exam], 1, axis, 390, height, TIMETABLE_GUTTER_WIDTH + 10,
+      TIMETABLE_GRID_TOP_PADDING + (minute - 480) * axis.hourHeight(height) / 60);
+  };
+  assert.deepEqual(at(500, 552, 580), { weekday: 1, start: 480, end: 525 });
+  assert.deepEqual(at(560, 480, 525), { weekday: 1, start: 540, end: 585 });
+  assert.deepEqual(at(500, 530, 535), { weekday: 1, start: 480, end: 525 });
+  assert.deepEqual(at(500, 585, 600), { weekday: 1, start: 480, end: 585 });
+});
+
+test('holds near an occupied course or exam only prefill the free portion of that day', () => {
+  const { timetable, events } = fixture();
+  const axis = new TimetableAxis();
+  const height = axis.canvasHeight(500, true);
+  const at = (minute, week = 1) => timetableSlotAt(timetable, events, week, axis, 390, height,
+    TIMETABLE_GUTTER_WIDTH + 1, TIMETABLE_GRID_TOP_PADDING + (minute - 480) * axis.hourHeight(height) / 60);
+  assert.equal(at(530), undefined);
+  assert.deepEqual(at(530, 2), { weekday: 1, start: 510, end: 615 });
+  assert.deepEqual(at(590), { weekday: 1, start: 585, end: 615 });
+  events.push(Object.assign(new EasEventItem(), { type: 'EXAM', from: timetable.startTime + 600 * 60000,
+    to: timetable.startTime + 675 * 60000 }));
+  assert.deepEqual(at(590), { weekday: 1, start: 585, end: 600 });
+  assert.equal(at(605), undefined);
+  assert.deepEqual(at(679), { weekday: 1, start: 675, end: 680 });
+  timetable.scheduleStructure = [];
+  assert.deepEqual(at(753), { weekday: 1, start: 720, end: 780 });
+});
+
+test('only the long press can start a new course, and taps and obscured cells never trigger creation', () => {
+  const source = fs.readFileSync(path.join(root, 'pages/Home.ets'), 'utf8');
+  const methods = source.slice(source.indexOf('  private openCourseAt('), source.indexOf('  private openCourseCard('));
+  const js = ts.transpileModule('class Grid {\n' + methods + '\n}', {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 }
+  }).outputText;
+  const page = new Function('timetableSlotAt', 'TIMETABLE_GRID_TOP_PADDING', 'TAB_TIMETABLE', 'EasEventType',
+    js + '\nreturn new Grid()')(timetableSlotAt, TIMETABLE_GRID_TOP_PADDING, 1, { CLASS: 'CLASS' });
+  const calls = [];
+  const axis = new TimetableAxis();
+  Object.assign(page, { timetableAxis: axis, timetableCanvasHeight: axis.canvasHeight(500, true),
+    currentTimetable: fixture().timetable, timetableEvents: [], timetableAreaW: 390, timetableWeek: 19,
+    currentTab: 1, timetableDragOffset: 0, timetableScrollY: 35, canOpenSheet: () => true,
+    timetableCardSurfaces: [{ key: 'test', left: 50, top: 40, width: 40, height: 40 }],
+    openTimetableEntry: (...args) => calls.push(args), openCourseCard: key => calls.push(key) });
+  page.openCourseAt(120, 50);
+  page.addCourseAt(60, 50);
+  page.addCourseAt(120, 24);
+  page.timetableAnimating = true;
+  page.addCourseAt(120, 50);
+  page.timetableAnimating = false;
+  assert.deepEqual(calls, []);
+  page.openCourseAt(60, 50);
+  page.addCourseAt(120, 50);
+  assert.deepEqual(calls, ['test', ['CLASS', { weekday: 2, start: 510, end: 615 }]]);
+  assert.match(source, /LongPressGesture\(\{ fingers: 1, duration: 450, repeat: false \}\)[\s\S]*?this\.addCourseAt\(finger\.localX, finger\.localY\)/);
+  assert.match(source, /targetSlot: this\.timetableEntry\.slot/);
 });
 
 test('only the viewed week widens the axis, and normal or empty weeks restore the default range', () => {

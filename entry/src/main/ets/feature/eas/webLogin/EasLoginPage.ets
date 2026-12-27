@@ -17,8 +17,9 @@ import { EasCampus, EasSession } from '../EasSession';
 import { EasAccess } from '../auth/EasAccess';
 import { EasSessionStore } from '../EasSessionStore';
 import { EasWebLoginController } from './EasWebLoginController';
-import { easWebLoginConfigFor, EasCampusConfig, EasCampusUrls, isDirectEasBase, secureShenzhenDirectUrl } from './EasWebLoginConfig';
-import { isAuthenticationPage, isBenbuEasPage, isMfaPage, isPortalHomePage } from './EasWebLoginProbe';
+import { easWebLoginConfigFor, EasCampusConfig, EasCampusUrls, isDirectEasBase, secureBenbuGatewayUrl,
+  secureShenzhenDirectUrl } from './EasWebLoginConfig';
+import { isAuthenticationPage, isConnectedBenbuVpnPage, isCurrentBenbuDocument, isMfaPage, isPortalHomePage } from './EasWebLoginProbe';
 import { resolveEasLoginRoute } from './EasLoginRoute';
 import { HitaColors } from '../../../common/theme/HitaColors';
 import { HeaderBackButton } from '../../../common/components/HeaderBackButton';
@@ -50,6 +51,7 @@ export struct EasLoginPage {
   private config: EasCampusConfig | undefined = undefined;
   private weihaiPortalRetried: boolean = false;
   private firstPageLoaded: boolean = false;
+  private benbuRetryPending: boolean = false;
 
   @State progressValue: number = 0;
   @State errorText: string = '';
@@ -59,6 +61,7 @@ export struct EasLoginPage {
   @State canGoBack: boolean = false;
   @State recoveryBusy: boolean = false;
   @State onBenbuPortal: boolean = false;
+  @State private benbuPageFailed: boolean = false;
   @State phaseDetail: string = '';
 
   aboutToAppear(): void {
@@ -162,7 +165,9 @@ export struct EasLoginPage {
 
   private watchPageLoad(url: string): void {
     this.clearPageLoadTimer();
+    this.benbuRetryPending = false;
     this.currentPageUrl = url;
+    this.onBenbuPortal = false;
     this.webReady = false;
     this.pageLoadTimer = setTimeout(() => {
       this.pageLoadTimer = -1;
@@ -170,6 +175,10 @@ export struct EasLoginPage {
         return;
       }
       if (this.fallbackToVpn()) return;
+      if (this.campusCode === 'BENBU' && !this.recoveryBusy) {
+        this.failBenbuPage();
+        return;
+      }
       this.webReady = true;
       this.recoveryPending = false;
       this.recoveryBusy = false;
@@ -199,7 +208,58 @@ export struct EasLoginPage {
     return url.split('#')[0].split('?')[0].replace(/\/+$/, '').toLowerCase();
   }
 
-  private pageEnded(url: string): void {
+  private currentBenbuUrl(callback: string): string {
+    if (this.benbuRetryPending) return '';
+    try {
+      const live = this.webController.getUrl();
+      return isCurrentBenbuDocument(live, callback) ? live : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  private benbuLoadError(url: string, mainFrame: boolean): void {
+    if (this.campusCode !== 'BENBU' || !mainFrame || !this.pageActive || this.loginCompleted ||
+      this.recoveryBusy || this.benbuPageFailed || !this.currentBenbuUrl(url)) return;
+    this.failBenbuPage();
+  }
+
+  private failBenbuPage(): void {
+    this.clearPageLoadTimer();
+    if (this.loginController.notifyLoadError('Benbu main frame failed', true)) return;
+    // ArkWeb 在 HTTP 错误后仍可能触发加载完成。终止当前轮验证，保留用户的登录状态。
+    this.loginController.stop();
+    this.benbuPageFailed = true;
+    this.benbuRetryPending = false;
+    this.webReady = true;
+    this.onBenbuPortal = false;
+    this.canGoBack = false;
+    this.errorText = '本部登录页面加载失败';
+  }
+
+  private refreshLogin(): void {
+    if (!this.pageActive || this.loginCompleted || this.recoveryBusy || this.benbuRetryPending) return;
+    const retry = this.benbuPageFailed;
+    this.benbuPageFailed = false;
+    try {
+      this.loginController.start(this.campusCode, this.studentType, this.config);
+      this.progressValue = 0;
+      if (retry) {
+        // 从固定入口重新进入，避免重放带一次性票据的回调。
+        this.watchPageLoad(EasCampusUrls.BENBU_LOGIN);
+        // 新导航开始前 getUrl() 仍可能指向已失败的网页。
+        this.benbuRetryPending = true;
+        this.webController.loadUrl(EasCampusUrls.BENBU_LOGIN);
+      } else {
+        this.watchPageLoad(this.currentPageUrl);
+        this.webController.refresh();
+      }
+    } catch (_) {
+      if (this.campusCode === 'BENBU') this.failBenbuPage();
+    }
+  }
+
+  private pageEnded(url: string, fromLoadFinished: boolean = false): void {
     if (!this.pageActive || this.loginCompleted) {
       return;
     }
@@ -211,7 +271,15 @@ export struct EasLoginPage {
       return;
     }
     let effectiveUrl: string = url;
-    if (url !== this.currentPageUrl) {
+    if (this.campusCode === 'BENBU') {
+      if (this.benbuPageFailed) return;
+      effectiveUrl = this.currentBenbuUrl(url);
+      if (!effectiveUrl || (fromLoadFinished && this.webReady && effectiveUrl === this.currentPageUrl)) return;
+      if (!isCurrentBenbuDocument(this.currentPageUrl, effectiveUrl)) {
+        this.loginController.notifyPageBegin(effectiveUrl);
+      }
+      this.currentPageUrl = effectiveUrl;
+    } else if (url !== this.currentPageUrl) {
       let liveUrl: string = '';
       try {
         liveUrl = this.webController.getUrl();
@@ -258,18 +326,17 @@ export struct EasLoginPage {
     this.firstPageLoaded = true;
     this.webReady = true;
     this.onBenbuPortal = this.campusCode === 'BENBU' && this.studentType === '2' &&
-      !isAuthenticationPage(effectiveUrl) && !isMfaPage(effectiveUrl) &&
-      effectiveUrl.indexOf('yjsgl-hit-edu-cn') < 0 && effectiveUrl.indexOf('gcourse-hit-edu-cn') < 0;
-    if (this.campusCode === 'BENBU' && this.studentType === '2') {
-      hilog.info(DOMAIN, TAG, 'Benbu grad pageEnded url=%{public}s portal=%{public}s',
-        effectiveUrl.replace(/[?#][\s\S]*$/, ''), String(this.onBenbuPortal));
-    }
+      (isPortalHomePage(effectiveUrl, EasCampus.BENBU, this.studentType) || isConnectedBenbuVpnPage(effectiveUrl));
     this.updateWebNavigation();
     this.loginController.notifyPageEnd(effectiveUrl);
   }
 
   private pageLoadFinished(url: string): void {
     if (!this.pageActive || this.loginCompleted || this.recoveryBusy || url.length === 0) {
+      return;
+    }
+    if (this.campusCode === 'BENBU') {
+      this.pageEnded(url, true);
       return;
     }
     // ArkWeb's final main-frame callback also covers redirects and fragment navigation.
@@ -317,6 +384,7 @@ export struct EasLoginPage {
     this.loginController.stop();
     this.recoveryBusy = true;
     this.recoveryPending = true;
+    this.benbuPageFailed = false;
     this.errorText = '';
     try {
       // Leave the authentication document before clearing storage, so its scripts
@@ -458,14 +526,7 @@ export struct EasLoginPage {
           .attributeModifier(new CompatibleMaterialModifier(Color.Transparent))
           .accessibilityText('刷新认证网页')
           .enabled(!this.recoveryBusy)
-          .onClick(() => {
-            try {
-              this.loginController.start(this.campusCode, this.studentType, this.config);
-              this.watchPageLoad(this.currentPageUrl);
-              this.progressValue = 0;
-              this.webController.refresh();
-            } catch (e) {}
-          });
+          .onClick(() => this.refreshLogin());
 
         }
         .width('100%')
@@ -532,14 +593,18 @@ export struct EasLoginPage {
             .fontColor($r('app.color.hita_error_b91c1c'))
             .layoutWeight(1)
           if (!this.recoveryBusy) {
-            Button('重置登录')
+            Button(this.benbuPageFailed ? '重试' : '重置登录')
               .fontSize(HitaDesign.caption)
               .fontColor(HitaColors.primary)
               .backgroundColor(Color.Transparent)
               .attributeModifier(new CompatibleMaterialModifier(Color.Transparent))
-              .onClick(() => this.confirmRecovery())
+              .onClick(() => {
+                if (this.benbuPageFailed) this.refreshLogin();
+                else this.confirmRecovery();
+              })
           }
           Text('✕')
+            .visibility(this.benbuPageFailed ? Visibility.None : Visibility.Visible)
             .fontSize(HitaDesign.caption)
             .fontColor($r('app.color.hita_error_b91c1c'))
             .onClick(() => {
@@ -570,19 +635,22 @@ export struct EasLoginPage {
             .multiWindowAccess(true)
             .allowWindowOpenMethod(true)
             .onOverrideUrlLoading((request: WebResourceRequest): boolean => {
-              if (this.campusCode !== 'SHENZHEN' || !this.pageActive || this.loginCompleted || this.recoveryBusy ||
+              const benbu = this.campusCode === 'BENBU';
+              if ((!benbu && this.campusCode !== 'SHENZHEN') || !this.pageActive || this.loginCompleted || this.recoveryBusy ||
                 !request.isMainFrame()) return false;
+              if (benbu && this.benbuPageFailed) return true;
+              if (benbu && request.getRequestMethod() !== 'GET') return false;
               const target: string = request.getRequestUrl();
-              const secure: string = secureShenzhenDirectUrl(target);
+              const secure: string = benbu ? secureBenbuGatewayUrl(target) : secureShenzhenDirectUrl(target);
               if (secure === target) return false;
               this.webController.loadUrl(secure);
               return true;
             })
             .onWindowNew((event) => {
-              if (!this.pageActive || this.loginCompleted || this.recoveryBusy) return;
+              if (!this.pageActive || this.loginCompleted || this.recoveryBusy || this.benbuPageFailed || this.benbuRetryPending) return;
               if (event && event.targetUrl && event.targetUrl.length > 0) {
                 try {
-                  this.webController.loadUrl(event.targetUrl);
+                  this.webController.loadUrl(this.campusCode === 'BENBU' ? secureBenbuGatewayUrl(event.targetUrl) : event.targetUrl);
                 } catch (e) {}
               }
             })
@@ -598,7 +666,7 @@ export struct EasLoginPage {
               this.watchPageLoad(this.initialUrl);
             })
             .onPageBegin((event) => {
-              if (!this.pageActive || this.loginCompleted) {
+              if (!this.pageActive || this.loginCompleted || this.benbuPageFailed) {
                 return;
               }
               const u: string = event !== undefined && event !== null ? event.url : '';
@@ -619,25 +687,15 @@ export struct EasLoginPage {
                 this.pageLoadFinished(event.url);
               }
             })
+            .onRefreshAccessedHistory((event) => {
+              if (this.campusCode === 'BENBU' && event && event.isMainFrame !== false && this.webReady &&
+                isCurrentBenbuDocument(this.currentPageUrl, event.url)) this.pageLoadFinished(event.url);
+            })
             .onProgressChange((event) => {
-              if (!this.pageActive || this.loginCompleted) return;
+              if (!this.pageActive || this.loginCompleted || this.benbuPageFailed) return;
               const p: number = event !== undefined && event !== null ? event.newProgress : 0;
               this.progressValue = p;
               this.loginController.notifyProgress(p);
-              if (p === 100 && this.campusCode === 'BENBU' && this.studentType === '2' && !this.recoveryBusy) {
-                try {
-                  const liveUrl: string = this.webController.getUrl();
-                  if (liveUrl.length > 0) {
-                    if (isPortalHomePage(liveUrl, EasWebLoginController.campusOfCode(this.campusCode))) {
-                      this.onBenbuPortal = true;
-                      this.pageLoadFinished(liveUrl);
-                    } else if (isBenbuEasPage(liveUrl, '2') || liveUrl.indexOf('gcourse') >= 0) {
-                      this.pageLoadFinished(liveUrl);
-                    }
-                  }
-                } catch (_) {
-                }
-              }
             })
             .onInterceptRequest((event) => {
               if (this.campusCode !== 'WEIHAI' || !this.pageActive || this.loginCompleted ||
@@ -650,6 +708,11 @@ export struct EasLoginPage {
                 }
               });
             })
+            .onHttpErrorReceive((event) => {
+              if (this.campusCode === 'BENBU' && event && event.request) {
+                this.benbuLoadError(event.request.getRequestUrl(), event.request.isMainFrame());
+              }
+            })
             .onErrorReceive((event) => {
               if (!this.pageActive || this.loginCompleted) return;
               if (event !== undefined && event !== null && event.error !== undefined && event.error !== null) {
@@ -660,6 +723,10 @@ export struct EasLoginPage {
                   errStr = String(event.error);
                 }
                 if (/ABORTED/i.test(errStr)) return;
+                if (this.campusCode === 'BENBU') {
+                  if (event.request) this.benbuLoadError(event.request.getRequestUrl(), event.request.isMainFrame());
+                  return;
+                }
                 if (event.request !== undefined && event.request.isMainFrame() &&
                   event.request.getRequestUrl() !== this.currentPageUrl) return;
                 if (this.loginController.notifyLoadError(errStr,

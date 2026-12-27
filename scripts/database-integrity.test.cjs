@@ -81,10 +81,12 @@ function database() {
   const source = read('common/db/RdbHelper.ets');
   const schemas = source.slice(source.indexOf('const CREATE_TIMETABLE:'), source.indexOf('export class RdbHelper'));
   for (const schema of new Function(compile(schemas +
-    '\nreturn [CREATE_TIMETABLE, CREATE_SUBJECT, CREATE_EVENTS, CREATE_IMPORT_BASE, CREATE_BACKUP_RECEIPT, CREATE_LEARNING_TASK, CREATE_STUDY_OPERATION];'))()) {
+    '\nreturn [CREATE_TIMETABLE, CREATE_SUBJECT, CREATE_EVENTS, CREATE_IMPORT_BASE, CREATE_BACKUP_RECEIPT, ' +
+    'CREATE_LEARNING_TASK, CREATE_HOMEWORK_PLATFORM, CREATE_STUDY_OPERATION, CREATE_TIMETABLE_HISTORY, CREATE_TIMETABLE_OWNER];'))()) {
     sql.exec(schema);
   }
   const ops = {
+    executeSql: async (text, values = []) => { sql.prepare(text).run(...values); },
     insert: async (table, values) => {
       const keys = Object.keys(values);
       return Number(sql.prepare(`INSERT INTO ${table} (${keys.join(',')}) VALUES (${keys.map(() => '?').join(',')})`)
@@ -110,6 +112,7 @@ function database() {
       rollback: async () => sql.exec('ROLLBACK')
     };
   } };
+  db.historyOwner = async () => 'school-a';
   const snapshot = () => ['timetable', 'subject', 'events'].map(table =>
     sql.prepare(`SELECT rowid, * FROM ${table} ORDER BY id`).all());
   return { db, sql, ops, snapshot, rejectCommit: () => { failCommit = true; } };
@@ -215,11 +218,13 @@ test('re-import rolls back failed writes, then replaces courses without deleting
   try {
     await seed(f.db);
     const before = f.snapshot();
+    const history = await f.db.getTimetableHistory('a');
     const incoming = [event('new-one'), event('new-two', EasEventType.CLASS, 'a', 2 * day)];
     const edited = Object.assign(subject(), { credit: 4 });
     f.sql.exec("CREATE TRIGGER fail_import BEFORE INSERT ON events WHEN NEW.id = 'new-two' BEGIN SELECT RAISE(ABORT, 'disk full'); END");
     await assert.rejects(f.db.saveImportedTimetable(table(), [edited], incoming, true), /disk full/);
     assert.deepEqual(f.snapshot(), before);
+    assert.deepEqual(await f.db.getTimetableHistory('a'), history);
     f.sql.exec('DROP TRIGGER fail_import');
     const imported = table();
     await f.db.saveImportedTimetable(imported, [edited], incoming, true);
@@ -262,6 +267,479 @@ const baseRows = sql => sql.prepare('SELECT timetableId, name, fromTime, toTime,
   'ORDER BY timetableId, fromTime, name').all().map(row => ({ ...row }));
 const entry = (item, signature = 'sig') => new EasImportBaseEntry(item.name, item.from, item.to, signature);
 
+async function seedHistory(db) {
+  const first = Object.assign(event('first', EasEventType.CLASS, 'b'), { name: 'Math' });
+  await db.saveImportedTimetable(table('b'), [subject('math', 'b')], [first], false, [entry(first, 'original')]);
+  return first;
+}
+
+test('each course operation saves exactly one pre-change version, including multi-week edits and batch colors', async () => {
+  const { db, sql } = database();
+  try {
+    const first = await seedHistory(db);
+    const second = Object.assign(event('second', EasEventType.CLASS, 'b', 7 * day), { name: 'Math' });
+    const third = Object.assign(event('third', EasEventType.CLASS, 'b', 14 * day), { name: 'Math' });
+    const moved = { ...second, place: 'A302' };
+    const read = () => db.getTimetableHistory('b');
+    let previous = await read();
+    assert.equal(previous.versions.length, 0, 'a new import has no predecessor');
+    const change = async write => {
+      await write();
+      const next = await read();
+      assert.equal(next.versions.length, previous.versions.length + 1);
+      assert.ok(next.versions[0].reason && next.versions[0].createdAt > 0);
+      assert.deepEqual(next.versions[0].snapshot, previous.current);
+      previous = next;
+    };
+    await change(() => db.saveCourseOccurrences(subject('math', 'b'), [second, third], false));
+    await change(() => db.replaceCourseOccurrences([second], [moved], 'b'));
+    await change(() => db.deleteClassOccurrences(['second', 'third'], 'b'));
+    await change(() => db.recolorSubjects('b', previous.current.subjects));
+    const revised = { ...first, teacher: 'Li' };
+    await change(() => db.applyTimetableMerge('b', [], [], [revised], [], [entry(revised, 'changed')]));
+    await change(() => db.shiftTimetableStart('b', start, table('b').endTime, start + 7 * day));
+    await change(() => db.deleteCourseWithClasses('math', 'b'));
+    assert.deepEqual(previous.current.events, []);
+    assert.deepEqual(previous.current.subjects, []);
+    assert.deepEqual(await read(), previous, 'reading the history does not create a version');
+    const saved = previous.versions[0];
+    await db.restoreTimetableHistory('b', saved.id, previous.expectedCurrent);
+    assert.deepEqual((await read()).current, saved.snapshot, 'deleted subject, color, shifted class and base return together');
+  } finally { sql.close(); }
+});
+
+test('restore reverses a re-import and can itself be undone without rewriting exams, notes or tasks', async () => {
+  const { db, sql } = database();
+  try {
+    await seedHistory(db);
+    const before = await db.getTimetableHistory('b');
+    const replacement = Object.assign(table('b'), { scheduleStructure: periods(benbuTimes) });
+    const next = Object.assign(event('new', EasEventType.CLASS, 'b', day), { name: 'Math' });
+    await db.saveImportedTimetable(replacement, [{ ...subject('math', 'b'), color: 0xff00aacc }], [next],
+      true, [entry(next, 'replacement')]);
+    await db.saveEvent(event('exam', EasEventType.EXAM, 'b'));
+    await db.saveEvent(event('memo', EasEventType.OTHER, 'b'));
+    await db.saveLearningTask(learningTask({ id: 'homework', timetableId: 'b' }), true);
+    const independent = () => [
+      sql.prepare("SELECT rowid, * FROM events WHERE type != 'CLASS' ORDER BY id").all(),
+      sql.prepare('SELECT rowid, * FROM learning_task ORDER BY id').all()
+    ];
+    const retained = independent();
+    const imported = await db.getTimetableHistory('b');
+    assert.equal(imported.versions.length, 1);
+    assert.deepEqual(imported.versions[0].snapshot, before.current);
+    assert.deepEqual(imported.current.events.map(item => item.id), ['new']);
+    await db.restoreTimetableHistory('b', imported.versions[0].id, imported.expectedCurrent);
+    const restored = await db.getTimetableHistory('b');
+    assert.deepEqual(restored.current, before.current);
+    assert.deepEqual(restored.versions[0].snapshot, imported.current);
+    assert.deepEqual(independent(), retained);
+    await db.restoreTimetableHistory('b', restored.versions[0].id, restored.expectedCurrent);
+    assert.deepEqual((await db.getTimetableHistory('b')).current, imported.current);
+    assert.deepEqual(independent(), retained);
+  } finally { sql.close(); }
+});
+
+test('history rejects stale previews and foreign versions, and a failed commit rolls back the restore and undo point', async () => {
+  const f = database();
+  const { db, sql } = f;
+  try {
+    const first = await seedHistory(db);
+    await db.saveTimetable(table('other'));
+    await db.deleteClassOccurrences([first.id], 'b');
+    const preview = await db.getTimetableHistory('b');
+    const id = preview.versions[0].id;
+    const other = await db.getTimetableHistory('other');
+    await assert.rejects(db.restoreTimetableHistory('other', id, other.expectedCurrent));
+    await assert.rejects(db.deleteTimetableHistory('other', id));
+    await db.saveCourseColor('math', 'b', 0xffaaccee);
+    const afterEdit = await db.getTimetableHistory('b');
+    await assert.rejects(db.restoreTimetableHistory('b', id, preview.expectedCurrent));
+    assert.deepEqual(await db.getTimetableHistory('b'), afterEdit);
+    const state = () => [f.snapshot(), baseRows(sql), sql.prepare('SELECT * FROM timetable_history ORDER BY id').all()];
+    const before = state();
+    f.rejectCommit();
+    await assert.rejects(db.restoreTimetableHistory('b', id, afterEdit.expectedCurrent), /commit failed/);
+    assert.deepEqual(state(), before);
+  } finally { sql.close(); }
+});
+
+test('a class ID now occupied by a private event cannot be overwritten during history restore', async () => {
+  const f = database();
+  try {
+    const first = await seedHistory(f.db);
+    await f.db.deleteClassOccurrences([first.id], 'b');
+    await f.db.saveEvent(event(first.id, EasEventType.OTHER, 'b'));
+    const preview = await f.db.getTimetableHistory('b');
+    const before = f.snapshot();
+    await assert.rejects(f.db.restoreTimetableHistory('b', preview.versions[0].id, preview.expectedCurrent));
+    assert.deepEqual(f.snapshot(), before);
+    assert.deepEqual(await f.db.getTimetableHistory('b'), preview);
+  } finally { f.sql.close(); }
+});
+
+test('switching school accounts blocks listing, restoring and deleting another account’s versions', async () => {
+  const f = database();
+  const { db, sql } = f;
+  try {
+    const item = event('first');
+    await db.saveImportedTimetable(table(), [subject()], [item], false, [entry(item)]);
+    await db.deleteClassOccurrences([item.id], 'a');
+    const preview = await db.getTimetableHistory('a');
+    const id = preview.versions[0].id;
+    const before = f.snapshot();
+    db.historyOwner = async () => 'school-b';
+    await assert.rejects(db.getTimetableHistory('a'), error => error.message.includes(RdbHelper.HISTORY_SCOPE));
+    await assert.rejects(db.restoreTimetableHistory('a', id, preview.expectedCurrent));
+    await assert.rejects(db.deleteTimetableHistory('a', id));
+    db.historyOwner = async () => 'school-a';
+    assert.deepEqual(await db.getTimetableHistory('a'), preview);
+    assert.deepEqual(f.snapshot(), before);
+  } finally { sql.close(); }
+});
+
+test('reading, saving unchanged subject metadata and editing non-course events produce no versions', async () => {
+  const { db, sql } = database();
+  try {
+    const first = await seedHistory(db);
+    const original = await db.getTimetableHistory('b');
+    const subject = original.current.subjects[0];
+    await db.saveCourseColor(subject.id, 'b', subject.color);
+    await db.saveSubjectType(subject.id, 'b', subject.type);
+    await db.saveEvent(event('memo', EasEventType.OTHER, 'b'));
+    await db.saveEvent(event('exam', EasEventType.EXAM, 'b'));
+    await db.deleteEvent('exam');
+    assert.deepEqual(await db.getTimetableHistory('b'), original);
+    await db.deleteEvent(first.id);
+    const after = await db.getTimetableHistory('b');
+    assert.equal(after.versions.length, 1);
+    assert.deepEqual(after.versions[0].snapshot, original.current);
+  } finally { sql.close(); }
+});
+
+test('invalid history cannot be restored but can be removed independently of good versions', async () => {
+  const { db, sql } = database();
+  try {
+    await seedHistory(db);
+    await db.saveCourseColor('math', 'b', 0xff123456);
+    await db.saveSubjectType('math', 'b', 'OPT_A');
+    const good = await db.getTimetableHistory('b');
+    const id = good.versions[0].id;
+    sql.prepare("UPDATE timetable_history SET payload = 'invalid' WHERE id = ?").run(id);
+    const mixed = await db.getTimetableHistory('b');
+    assert.equal(mixed.versions[0].unreadable, true);
+    assert.deepEqual(mixed.versions[1], good.versions[1]);
+    const rows = () => sql.prepare('SELECT * FROM timetable_history ORDER BY id').all();
+    const before = rows();
+    await assert.rejects(db.restoreTimetableHistory('b', id, mixed.expectedCurrent));
+    assert.deepEqual(rows(), before);
+    assert.deepEqual((await db.getTimetableHistory('b')).current, mixed.current);
+    await db.deleteTimetableHistory('b', id);
+    assert.deepEqual((await db.getTimetableHistory('b')).versions, [good.versions[1]]);
+  } finally { sql.close(); }
+});
+
+test('a reimport moving the term and changing a room commits just one undo point, including its baseline', async () => {
+  const { db, sql } = database();
+  try {
+    const { TimetableUpdateDiff } = load('feature/timetable/data/TimetableUpdateDiff.ets');
+    const first = event('first');
+    await db.saveImportedTimetable(table(), [subject()], [first], false, TimetableUpdateDiff.baseOf([first]));
+    const original = await db.getTimetableHistory('a');
+    const next = table();
+    next.startTime += 7 * day;
+    next.endTime += 7 * day;
+    const moved = Object.assign(event('first', EasEventType.CLASS, 'a', 7 * day), { place: 'B202' });
+    const plan = { timetable: next, subjects: [subject()], events: [moved], replaceCourses: true, owner: 'school-a' };
+    const run = () => EasTimetableImporter.reimport(db, plan);
+    db.historyOwner = async () => 'school-b';
+    await assert.rejects(run(), { message: RdbHelper.STALE_MERGE });
+    db.historyOwner = async () => 'school-a';
+    sql.exec("CREATE TRIGGER fail_merge BEFORE UPDATE OF place ON events BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    await assert.rejects(run(), /disk full/);
+    assert.deepEqual(await db.getTimetableHistory('a'), original);
+    sql.exec('DROP TRIGGER fail_merge');
+    await run();
+    const after = await db.getTimetableHistory('a');
+    assert.equal(after.versions.length, 1);
+    assert.deepEqual(after.versions[0].snapshot, original.current);
+    assert.equal(after.current.events[0].from, moved.from);
+    assert.equal(after.current.events[0].place, 'B202');
+    await db.restoreTimetableHistory('a', after.versions[0].id, after.expectedCurrent);
+    assert.deepEqual((await db.getTimetableHistory('a')).current, original.current);
+  } finally { sql.close(); }
+});
+
+const physicsModules = new Map();
+async function physicsFixture(db) {
+  const { WeihaiPhysicsImport } = load('feature/eas/data/WeihaiPhysicsImport.ets', {}, physicsModules);
+  const { WeihaiPhysicsParser } = load('feature/eas/data/WeihaiPhysicsParser.ets', {}, physicsModules);
+  const { TimetableUpdateDiff } = load('feature/timetable/data/TimetableUpdateDiff.ets', {}, physicsModules);
+  const term = Object.assign(table(), { code: 'WEIHAI:2026-20271', scheduleStructure: EasTimetable.getWeihaiTimeStructure() });
+  const math = Object.assign(event('math-1', EasEventType.CLASS, 'a', day), { name: 'Math' });
+  await db.saveImportedTimetable(term, [subject()], [math], false, TimetableUpdateDiff.baseOf([math]));
+  await db.saveEvent(event('exam', EasEventType.EXAM, 'a', 14 * day));
+  const prepare = (changes = {}, id = 'a', platform) => {
+    const row = { scheduleId: 'l1', subjectName: '声速测量', classDate: '2026-08-31', startTime: '08:00',
+      labName: 'A123', tableNo: 3, ...changes };
+    const { lessons } = WeihaiPhysicsParser.parse(JSON.stringify({ status: 'ok', rows: [row] }));
+    return WeihaiPhysicsImport.prepare(db, id, lessons, 'school-a', platform);
+  };
+  const apply = (plan, active = () => true) => WeihaiPhysicsImport.apply(db, plan, active);
+  return { prepare, apply, term, math, TimetableUpdateDiff };
+}
+
+test('Weihai physics adds one undoable lesson without changing existing classes, exams or the school base', async () => {
+  const { db, sql } = database();
+  try {
+    const { prepare, apply } = await physicsFixture(db);
+    const original = await db.getTimetableHistory('a');
+    const exam = await db.getEventById('exam');
+    const plan = await prepare();
+    assert.equal(plan.inserts.length, 1);
+    assert.deepEqual(await db.getTimetableHistory('a'), original, 'preview does not write');
+    await apply(plan);
+    const after = await db.getTimetableHistory('a');
+    assert.equal(after.versions.length, 1);
+    assert.deepEqual(after.versions[0].snapshot, original.current);
+    assert.deepEqual(after.current.base, original.current.base);
+    assert.deepEqual(after.current.subjects.filter(s => s.id === 'math'), original.current.subjects);
+    assert.deepEqual(after.current.events.filter(e => e.id === 'math-1'), original.current.events);
+    assert.equal(after.current.events.length, 2);
+    const lab = after.current.events.find(e => e.id !== 'math-1');
+    assert.ok(after.current.subjects.some(s => s.id === lab.subjectId && s.id !== 'math'));
+    assert.deepEqual([lab.from, lab.to], [new Date(2026, 7, 31, 7, 45).getTime(), new Date(2026, 7, 31, 9, 30).getTime()]);
+    assert.match(lab.place, /A123.*座位 3/);
+    assert.deepEqual(await db.getEventById('exam'), exam);
+    await db.restoreTimetableHistory('a', after.versions[0].id, after.expectedCurrent);
+    assert.deepEqual((await db.getTimetableHistory('a')).current, original.current);
+    assert.deepEqual(await db.getEventById('exam'), exam);
+  } finally { sql.close(); }
+});
+
+test('Weihai physics matches a rescheduled lesson by scheduleId and preserves local changes', async () => {
+  const { db, sql } = database();
+  try {
+    const { prepare, apply } = await physicsFixture(db);
+    await apply(await prepare());
+    const history = await db.getTimetableHistory('a');
+    const first = history.current.events.find(e => e.id !== 'math-1');
+    const same = await prepare();
+    assert.deepEqual([same.inserts.length, same.updates.length], [0, 0]);
+    await apply(same);
+    assert.deepEqual(await db.getTimetableHistory('a'), history);
+    const changes = { classDate: '2026-09-02', labName: 'B206', tableNo: 8 };
+    const moved = await prepare(changes);
+    assert.deepEqual([moved.inserts.length, moved.updates.length], [0, 1]);
+    await apply(moved);
+    const saved = await db.getEventById(first.id);
+    assert.equal(saved.from, first.from + 2 * day);
+    assert.match(saved.place, /B206.*座位 8/);
+    assert.equal((await db.getTimetableHistory('a')).current.events.length, 2);
+    await db.saveEvent({ ...saved, place: '我的地点' });
+    const conflict = await prepare({ ...changes, labName: 'C305' });
+    assert.deepEqual([conflict.inserts.length, conflict.updates.length], [0, 0]);
+    await apply(conflict);
+    assert.equal((await db.getEventById(first.id)).place, '我的地点');
+    await db.deleteClassOccurrences([first.id], 'a');
+    await apply(await prepare(changes));
+    assert.deepEqual((await db.getTimetableHistory('a')).current.events.map(e => e.id), ['math-1']);
+  } finally { sql.close(); }
+});
+
+test('Weihai platforms isolate identical schedule IDs and topics, including legacy physics and history restore', async () => {
+  const { db, sql } = database();
+  try {
+    const { prepare, apply } = await physicsFixture(db);
+    const physics = await prepare();
+    assert.equal(Object.hasOwn(JSON.parse(physics.subjects[0].key), 'platform'), false);
+    assert.equal(physics.inserts[0].name, '大物实验 · 声速测量');
+    await apply(physics);
+    const names = ['大学物理实验', '计算机科学实验', '工科化学实验'];
+    for (const name of names.slice(1)) {
+      const plan = await prepare({}, 'a', name);
+      assert.deepEqual([plan.inserts.length, plan.updates.length], [1, 0]);
+      assert.equal(JSON.parse(plan.subjects[0].key).platform, name);
+      assert.equal(plan.inserts[0].name, name + ' · 声速测量');
+      assert.ok(plan.rows[0].conflict, 'other platforms conflict without suppressing the new reservation');
+      await apply(plan);
+    }
+    const before = await db.getTimetableHistory('a');
+    assert.deepEqual(before.versions.map(v => v.reason), ['工科化学实验导入前', '计算机科学实验导入前', '大物实验导入前']);
+    assert.equal(before.current.events.length, 4);
+    for (const name of names) {
+      const same = await prepare({}, 'a', name);
+      assert.deepEqual([same.inserts.length, same.updates.length], [0, 0]);
+    }
+    const changed = await prepare({ classDate: '2026-09-03', labName: 'B302' }, 'a', '计算机科学实验');
+    assert.equal(changed.updates.length, 1);
+    assert.equal(changed.rows[0].conflict, '');
+    await apply(changed);
+    const after = await db.getTimetableHistory('a');
+    assert.equal(after.versions[0].reason, '计算机科学实验导入前');
+    for (const original of before.current.events) {
+      const saved = await db.getEventById(original.id);
+      if (original.name.startsWith('计算机科学实验')) {
+        assert.equal(saved.from, original.from + 3 * day);
+        assert.match(saved.place, /B302/);
+      } else assert.deepEqual(saved, original);
+    }
+    assert.deepEqual(after.current.base, before.current.base);
+    await db.restoreTimetableHistory('a', after.versions[0].id, after.expectedCurrent);
+    assert.equal((await db.getTimetableHistory('a')).expectedCurrent, before.expectedCurrent);
+    await assert.rejects(prepare({}, 'a', '  '), /选择实验平台/);
+  } finally { sql.close(); }
+});
+
+test('Weihai platform cards match only their own source even if another lesson was renamed locally', async () => {
+  const { db, sql } = database();
+  try {
+    const { prepare, apply } = await physicsFixture(db);
+    const card = { scheduleId: '' };
+    const first = await prepare(card);
+    await apply(first);
+    const local = { ...first.inserts[0], name: '声速测量', place: '手动修改' };
+    await db.saveEvent(local);
+    const other = await prepare(card, 'a', '工科化学实验');
+    assert.equal(other.inserts.length, 1);
+    assert.equal(other.rows[0].conflict, local.name);
+    await apply(other);
+    const linked = await prepare({ subjectName: '工科化学实验 · 声速测量' }, 'a', '工科化学实验');
+    assert.equal(linked.updates[0].id, other.inserts[0].id);
+    await apply(linked);
+    assert.equal((await db.getEventById(local.id)).place, '手动修改');
+    assert.equal((await prepare(card)).rows[0].action, '保留本地修改');
+    await db.deleteClassOccurrences([other.inserts[0].id], 'a');
+    const skipped = await prepare({}, 'a', '工科化学实验');
+    assert.deepEqual([skipped.inserts.length, skipped.updates.length], [0, 0]);
+  } finally { sql.close(); }
+});
+
+test('Weihai physics rejects other campuses, graduates, switched accounts, inactive or stale previews', async () => {
+  const { db, sql } = database();
+  try {
+    const { prepare, apply, math } = await physicsFixture(db);
+    for (const code of ['BENBU:2026-20271', 'WEIHAI:GRAD:2026-20271']) {
+      await db.saveTimetable(Object.assign(table(code), { code }));
+      await assert.rejects(prepare({}, code));
+    }
+    const plan = await prepare();
+    const original = await db.getTimetableHistory('a');
+    await assert.rejects(apply(plan, () => false));
+    const inserted = sql.prepare("SELECT id FROM events WHERE type = 'CLASS' AND id <> 'math-1'");
+    await assert.rejects(apply(plan, () => !inserted.get()), 'leaving during the write must still roll it back');
+    db.historyOwner = async () => 'school-b';
+    await assert.rejects(apply(plan));
+    db.historyOwner = async () => 'school-a';
+    assert.deepEqual(await db.getTimetableHistory('a'), original);
+    await db.saveEvent({ ...math, place: 'B305' });
+    const edited = await db.getTimetableHistory('a');
+    await assert.rejects(apply(plan));
+    assert.deepEqual(await db.getTimetableHistory('a'), edited);
+  } finally { sql.close(); }
+});
+
+test('Weihai physics rolls back its subject and undo point when inserting the class fails', async () => {
+  const { db, sql } = database();
+  try {
+    const { prepare, apply } = await physicsFixture(db);
+    const original = await db.getTimetableHistory('a');
+    const plan = await prepare();
+    sql.exec("CREATE TRIGGER fail_lab BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    await assert.rejects(apply(plan), /disk full/);
+    assert.deepEqual(await db.getTimetableHistory('a'), original);
+  } finally { sql.close(); }
+});
+
+test('Weihai physics survives both the school three-way merge and a full replacement of ordinary courses', async () => {
+  const { db, sql } = database();
+  try {
+    const { prepare, apply, term, math, TimetableUpdateDiff } = await physicsFixture(db);
+    await apply(await prepare());
+    const lab = (await db.getTimetableHistory('a')).current.events.find(e => e.id !== math.id);
+    const computer = await prepare({}, 'a', '计算机科学实验');
+    await apply(computer);
+    const second = await db.getEventById(computer.inserts[0].id);
+    const revised = { ...math, place: 'C305' };
+    await EasTimetableImporter.reimport(db, { timetable: term, subjects: [subject()], events: [revised],
+      replaceCourses: true, owner: 'school-a' });
+    assert.equal((await db.getEventById(math.id)).place, 'C305');
+    assert.deepEqual(await db.getEventById(lab.id), lab);
+    assert.deepEqual(await db.getEventById(second.id), second);
+    const next = { ...revised, id: 'math-2', place: 'D410' };
+    await db.saveImportedTimetable(term, [subject()], [next], true, TimetableUpdateDiff.baseOf([next]));
+    assert.equal(await db.getEventById(math.id), undefined);
+    assert.equal((await db.getEventById(next.id)).place, 'D410');
+    assert.deepEqual(await db.getEventById(lab.id), lab);
+    assert.deepEqual(await db.getEventById(second.id), second);
+    assert.ok((await db.getSubjectsOfTimetable('a')).some(s => s.id === lab.subjectId));
+    assert.deepEqual(baseRows(sql).map(row => row.name), ['Math']);
+  } finally { sql.close(); }
+});
+
+test('Weihai physics keeps absolute reservations across term moves and blocks cross-account reimports', async () => {
+  const { db, sql } = database();
+  try {
+    const { prepare, apply, term, math, TimetableUpdateDiff } = await physicsFixture(db);
+    await apply(await prepare({ classDate: '2026-09-10' }));
+    const first = (await db.getEventsOfTimetable('a')).find(e => e.place.includes('座位'));
+    const changed = { ...term, startTime: term.startTime + 7 * day, endTime: term.endTime + 7 * day };
+    const revised = { ...math, from: math.from + 7 * day, to: math.to + 7 * day, place: 'J201' };
+    await EasTimetableImporter.reimport(db, { timetable: changed, subjects: [subject()],
+      events: [revised], owner: 'school-a', replaceCourses: true });
+    assert.equal((await db.getEventById(math.id)).from, revised.from);
+    assert.deepEqual(await db.getEventById(first.id), first);
+    const before = await db.getTimetableHistory('a');
+    db.historyOwner = async () => 'school-b';
+    await assert.rejects(db.saveImportedTimetable(changed, [subject()], [{ ...revised, id: 'new' }], true,
+      TimetableUpdateDiff.baseOf([revised]), undefined, 'school-b'), { message: RdbHelper.HISTORY_SCOPE });
+    db.historyOwner = async () => 'school-a';
+    assert.deepEqual(await db.getTimetableHistory('a'), before);
+  } finally { sql.close(); }
+});
+
+test('Weihai physics reconciles fallback cards with later schedule IDs and previews conflicts', async () => {
+  const { db, sql } = database();
+  try {
+    const { prepare, apply } = await physicsFixture(db);
+    const when = { classDate: '2026-09-01' };
+    const card = await prepare({ ...when, scheduleId: '' });
+    assert.equal(card.rows[0].conflict, 'Math');
+    await apply(card);
+    const official = await prepare(when);
+    assert.equal(official.inserts.length, 0);
+    await apply(official);
+    await apply(await prepare({ classDate: '2026-09-02', tableNo: 10 }));
+    const labs = (await db.getEventsOfTimetable('a')).filter(e => e.place.includes('座位'));
+    assert.equal(labs.length, 1);
+    assert.equal(labs[0].id, card.inserts[0].id);
+    assert.match(labs[0].place, /座位 10/);
+    await assert.rejects(prepare({ classDate: '2027-04-01' }));
+    await assert.rejects(prepare({ classDate: '2026-09-21', eduWeek: 7 }));
+    await apply(await prepare({ classDate: '2026-09-21', eduWeek: 4 }));
+    assert.equal((await db.getTimetableById('a')).endTime, start + 28 * day - 1);
+  } finally { sql.close(); }
+});
+
+test('only the 20 newest versions survive, and manual and cascade deletion leave the right history', async () => {
+  const { db, sql } = database();
+  try {
+    await seedHistory(db);
+    const colors = Array.from({ length: 23 }, (_, i) => 0xff000000 + i);
+    for (const color of colors) await db.saveCourseColor('math', 'b', color);
+    const recent = await db.getTimetableHistory('b');
+    assert.deepEqual(recent.versions.map(v => v.snapshot.subjects[0].color), colors.slice(-21, -1).reverse());
+    const removed = recent.versions[2].id;
+    await db.deleteTimetableHistory('b', removed);
+    const remaining = await db.getTimetableHistory('b');
+    assert.deepEqual(remaining.versions, recent.versions.filter(v => v.id !== removed));
+    await assert.rejects(db.restoreTimetableHistory('b', removed, remaining.expectedCurrent));
+    await db.deleteTimetablesCascade(['b']);
+    assert.equal(sql.prepare('SELECT count(*) AS n FROM timetable_history').get().n, 0);
+    assert.equal(sql.prepare('SELECT count(*) AS n FROM timetable_owner').get().n, 0);
+  } finally { sql.close(); }
+});
+
 test('Shenzhen future import never falls back to preview or modifies a previously synced term until published', async t => {
   const f = database();
   t.mock.method(Date, 'now', () => new Date(2026, 11, 25).getTime());
@@ -279,6 +757,10 @@ test('Shenzhen future import never falls back to preview or modifies a previousl
   }
   const { EasTimetableImporter: importer } = load('feature/eas/EasTimetableImporter.ets', {
     '../../common/db/RdbHelper': { RdbHelper: { getInstance: () => f.db } },
+    '../timetable/data/TimetableHistoryAccount': { TimetableHistoryAccount: {
+      isSchool: code => code.startsWith('SHENZHEN:'),
+      key: async active => { assert.equal(active.stuId, 'student'); return 'school-a'; }
+    } },
     './EasSessionStore': { EasSessionStore: { getInstance: () => ({
       init: async () => {}, loadPreferred: async () => session, load: async () => session
     }) } },
@@ -294,7 +776,7 @@ test('Shenzhen future import never falls back to preview or modifies a previousl
     assert.equal(selections, 0);
     const unavailable = await run();
     assert.equal(unavailable.success, false);
-    assert.equal(unavailable.message, '课表为空，未导入。可通过选课预览查看下学期课表');
+    assert.equal(unavailable.message, '课表为空，未导入。可点右上角「选课预览」查看已选课程');
     assert.equal(selections, 0);
     assert.equal((await f.db.getTimetables()).length, 0);
     const { ShenzhenSelectionPreview } = load('feature/eas/data/ShenzhenSelectionPreview.ets');
@@ -839,6 +1321,8 @@ test('backup snapshot reads all tables strictly and restore keeps original ident
     await f.db.saveImportedTimetable(table(), [subject()], [event('base-event')], true,
       [new EasImportBaseEntry('Math', start, start + 3600000, 'signature')]);
     const before = f.snapshot();
+    const history = await f.db.getTimetableHistory('a');
+    assert.ok(history.versions.length > 0);
     const snapshot = await f.db.createBackupSnapshot();
     assert.equal(snapshot.length, 2);
     assert.equal(snapshot.find(s => s.timetable.id === 'a').importBase[0].signature, 'signature');
@@ -854,6 +1338,8 @@ test('backup snapshot reads all tables strictly and restore keeps original ident
     let applied = 0;
     await f.db.restoreBackup(copy, 'receipt', async () => { applied++; });
     assert.equal(applied, 1);
+    assert.deepEqual(await f.db.getTimetableHistory('a'), history);
+    assert.deepEqual((await f.db.getTimetableHistory('a-restored')).versions, []);
     assert.equal(await f.db.hasBackupReceipt('receipt'), true);
     const after = f.snapshot();
     for (let i = 0; i < after.length; i++) {
@@ -910,6 +1396,36 @@ test('backup snapshot refuses cursor failures instead of exporting partial data'
 function learningTask(values = {}) {
   return Object.assign(new LearningTask(), { title: 'Exercises', timetableId: 'a', subjectId: 'math', courseName: 'Math' }, values);
 }
+
+test('platform tasks merge with Today and matched courses, without changing local tasks or leaking across sources', async () => {
+  const f = database();
+  try {
+    await seed(f.db);
+    await f.db.saveLearningTask(learningTask({ id: 'manual' }), true);
+    const row = { id: '1', title: 'Online HW', course: 'Math', courseId: '55', dueAt: Date.now() + day, link: '' };
+    const board = { platform: 'grader', binding: 'grader-one', parts: 1, updatedAt: Date.now(), items: [row], warning: '' };
+    await f.db.storeHomeworkBoard(board);
+    await f.db.storeHomeworkBoard({ ...board, items: [{ ...row, title: 'Updated' }] });
+    await f.db.storeHomeworkBoard({ ...board, platform: 'rain', binding: 'rain-two' });
+    const tasks = await f.db.getLearningTasks(true);
+    assert.equal(tasks.length, 3);
+    assert.equal(new Set(tasks.map(t => t.id)).size, 3);
+    assert.equal((await f.db.getPendingLearningTasks()).length, 3);
+    assert.deepEqual((await f.db.getLearningTasks()).map(t => t.id), ['manual']);
+    const t = tasks.find(t => t.platform === 'grader');
+    assert.equal(t.title, 'Updated');
+    assert.ok(LearningTaskRules.storedValidation(t));
+    const data = { subjects: [subject(), subject('other', 'b')] };
+    assert.ok(LearningTaskRules.belongsToSubject(t, data, 'a', 'math'));
+    data.subjects.push(subject('ambiguous', 'a'));
+    assert.equal(LearningTaskRules.belongsToSubject(t, data, 'a', 'math'), false);
+    assert.ok(LearningTaskRules.belongsToSubject(tasks.find(item => item.id === 'manual'), data, 'a', 'math'));
+    await f.db.removeHomeworkBoard('rain');
+    assert.equal((await f.db.getPendingLearningTasks()).length, 2);
+    await f.db.storeHomeworkBoard({ ...board, items: [] });
+    assert.deepEqual((await f.db.getPendingLearningTasks()).map(t => t.id), ['manual']);
+  } finally { f.sql.close(); }
+});
 
 test('upgraded learning tasks default to Today and support hiding independently of notifications', async () => {
   const f = database();
@@ -1404,6 +1920,7 @@ test('an ICS file merged into a timetable updates same-name same-time entries in
     });
     f.sql.exec("UPDATE events SET name = 'Math' WHERE id = 'old-one'");
     const before = f.snapshot();
+    const history = await f.db.getTimetableHistory('a');
     const stamp = ms => { const d = new Date(ms); const p = n => String(n).padStart(2, '0');
       return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}T${p(d.getHours())}${p(d.getMinutes())}00`; };
     const vevent = (uid, from, to, summary, extra = []) => ['BEGIN:VEVENT', 'UID:' + uid, 'DTSTART:' + stamp(from),
@@ -1418,6 +1935,8 @@ test('an ICS file merged into a timetable updates same-name same-time entries in
     assert.equal(result.success, true, result.message);
     assert.equal(result.timetableId, 'a');
     assert.deepEqual(selected, [], 'merging keeps the current timetable selection');
+    const merged = await f.db.getTimetableHistory('a');
+    assert.deepEqual(merged.versions[0].snapshot, history.current);
     const after = f.snapshot();
     assert.equal(after[0].length, before[0].length, 'no timetable is created');
     const replaced = after[2].find(row => row.id === 'old-one');
@@ -1434,6 +1953,7 @@ test('an ICS file merged into a timetable updates same-name same-time entries in
     assert.deepEqual(after[1].filter(row => row.timetableId === 'a').map(row => row.name).sort(), ['Math', 'Physics']);
     const again = await TimetableIcsImporter.importText({}, ics, 'Imported', 'a');
     assert.equal(again.eventCount, 0, 'importing the same file twice changes nothing');
+    assert.deepEqual(await f.db.getTimetableHistory('a'), merged);
     assert.equal(f.snapshot()[2].length, after[2].length);
   } finally { f.sql.close(); }
 });

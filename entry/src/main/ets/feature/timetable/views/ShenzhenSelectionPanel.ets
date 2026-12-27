@@ -32,8 +32,11 @@ const MODE_WIDTH: number = HitaDesign.compactControlHeight * 4;
 @Component
 export struct ShenzhenSelectionPanel {
   @Prop timetableId: string = '';
-  @Prop @Watch('load') timetableCode: string = '';
-  @Prop @Watch('load') calendarDay: string = '';
+  @Prop @Watch('load') selectedTerm: EasTermItem | undefined = undefined;
+  @Prop selectedStartTime: number = 0;
+  @Prop selectedSchedule: EasTimePeriodInDay[] = [];
+  @Prop visible: boolean = true;
+  onBusy: (busy: boolean) => void = () => {};
   onClose: () => void = () => {};
   onSynced: () => void = () => {};
   @StorageProp('hita_nav_bar_vp') navBarInset: number = NAV_BAR_INSET_FALLBACK;
@@ -59,6 +62,11 @@ export struct ShenzhenSelectionPanel {
     this.generation++;
     this.picker?.close();
     this.picker = undefined;
+    this.onBusy(false);
+  }
+
+  private active(request: number): boolean {
+    return this.visible && request === this.generation;
   }
 
   private async checkSession(): Promise<void> {
@@ -66,7 +74,7 @@ export struct ShenzhenSelectionPanel {
     if (!active) return;
     const request = this.generation;
     const latest = await EasSessionStore.getInstance().loadPreferred();
-    if (request !== this.generation) return;
+    if (!this.active(request)) return;
     if (!latest || latest.campus !== EasCampus.SHENZHEN || latest.demoMode ||
       latest.stuId !== active.stuId || latest.username !== active.username ||
       latest.getStudentType() !== active.getStudentType()) {
@@ -75,11 +83,12 @@ export struct ShenzhenSelectionPanel {
       this.term = undefined;
       this.preview = new ShenzhenSelectionPreview();
       this.loading = false;
-      this.error = '教务账号已变化，请返回更多重新打开';
+      this.error = '教务账号已变化，请重新打开导入课表';
     }
   }
 
   private async load(): Promise<void> {
+    if (!this.visible) return;
     const request = ++this.generation;
     const previous = this.term;
     const currentWeek = this.week;
@@ -94,40 +103,33 @@ export struct ShenzhenSelectionPanel {
       const store = EasSessionStore.getInstance();
       await store.init(this.getUIContext().getHostContext() as common.Context);
       const session = await store.loadPreferred();
-      if (request !== this.generation) return;
+      if (!this.active(request)) return;
       if (!session || session.campus !== EasCampus.SHENZHEN || session.demoMode || !session.isLogin()) {
         this.error = '请先在更多页登录深圳校区教务';
         return;
       }
       this.session = session;
       const provider = new EasDataProvider(new EasApiClient());
-      const terms = await provider.getShenzhenTeachingTerms(session);
-      if (request !== this.generation) return;
-      const term = ShenzhenSelectionPreview.nextTerm(terms, this.timetableCode);
-      if (!term) {
-        this.error = '教务暂未公布下学期信息';
+      const term = this.selectedTerm;
+      if (!term || !term.yearCode || !term.termCode) {
+        this.error = '请返回导入课表选择学期';
         return;
       }
       this.term = term;
-      // 校历、作息可能晚于选课发布，不能因此丢掉已选课程。
-      const date = provider.getStartDate(session, term).catch((): undefined => undefined);
-      const schedule = provider.getShenzhenScheduleStructure(session, term).catch((): EasTimePeriodInDay[] => []);
+      // 沿用导入页确定的学期、校历和作息，保留用户在导入前所做的调整。
+      const start = EasAcademicCalendar.matchesTerm(this.selectedStartTime, term) ? this.selectedStartTime : undefined;
       const courses = await provider.getShenzhenSelection(session, term);
-      if (request !== this.generation) return;
-      if (courses.length === 0) return;
-      const start = await date;
-      const periods = await schedule;
-      if (request !== this.generation) return;
-      const result = ShenzhenSelectionPreview.build(courses, start, periods);
+      if (!this.active(request) || courses.length === 0) return;
+      const result = ShenzhenSelectionPreview.build(courses, start, this.selectedSchedule);
       this.preview = result;
       this.week = term.equalsKey(previous) ? Math.max(1, Math.min(currentWeek, result.weeks.length)) : 1;
       this.listMode = result.weeks.length === 0 || (term.equalsKey(previous) && this.listMode);
     } catch (e) {
-      if (request === this.generation) {
+      if (this.active(request)) {
         this.error = EasUserMessages.fromError(e instanceof Error ? e.message : '', '暂时无法获取选课数据，请稍后重试');
       }
     } finally {
-      if (request === this.generation) this.loading = false;
+      if (this.active(request)) this.loading = false;
     }
   }
 
@@ -156,12 +158,12 @@ export struct ShenzhenSelectionPanel {
 
   private async sync(): Promise<void> {
     const term = this.term;
-    if (this.syncing || this.loading || !term || !this.preview.events.length) return;
+    if (!this.visible || this.syncing || this.loading || !term || !this.preview.events.length) return;
     const request = this.generation;
     const id = this.timetableId;
     const prompt = this.getUIContext().getPromptAction();
     if (!id) {
-      prompt.showToast({ message: '请先新建或选择一张课表' });
+      try { prompt.showToast({ message: '请先新建或选择一张课表' }); } catch (_) {}
       return;
     }
     if (!this.preview.hasCalendar) {
@@ -172,7 +174,7 @@ export struct ShenzhenSelectionPanel {
           buttons: [{ text: '取消', color: $r('app.color.hita_text_secondary') },
             { text: '选择日期', color: HitaColors.primary }]
         });
-        if (choice.index !== 1 || request !== this.generation || id !== this.timetableId) return;
+        if (choice.index !== 1 || !this.active(request) || id !== this.timetableId) return;
       } catch (_) {
         return;
       }
@@ -180,10 +182,10 @@ export struct ShenzhenSelectionPanel {
         start: new Date(),
         selected: new Date(),
         onDateAccept: (date: Date) => {
-          if (request !== this.generation || id !== this.timetableId || this.syncing) return;
+          if (!this.active(request) || id !== this.timetableId || this.syncing) return;
           const monday = EasTimetable.mondayMsOf(date.getTime());
           if (!EasAcademicCalendar.matchesTerm(monday, term)) {
-            prompt.showToast({ message: '开学日期与下学期不符' });
+            prompt.showToast({ message: '开学日期与所选学期不符' });
             return;
           }
           this.preview = ShenzhenSelectionPreview.build(this.preview.courses, monday,
@@ -194,17 +196,23 @@ export struct ShenzhenSelectionPanel {
       return;
     }
     this.syncing = true;
+    this.onBusy(true);
     try {
       await this.checkSession();
-      if (request !== this.generation || id !== this.timetableId || !this.session) return;
+      if (!this.active(request) || id !== this.timetableId || !this.session) return;
       const message = await ShenzhenSelectionSync.append(RdbHelper.getInstance(), id, term, this.preview,
-        () => request === this.generation && id === this.timetableId);
-      if (request === this.generation) prompt.showToast({ message: message });
+        () => this.active(request) && id === this.timetableId);
+      if (this.active(request)) {
+        try { prompt.showToast({ message: message }); } catch (_) {}
+      }
       this.onSynced();
     } catch (_) {
-      if (request === this.generation) prompt.showToast({ message: '同步失败，请稍后重试' });
+      if (this.active(request)) {
+        try { prompt.showToast({ message: '同步失败，请稍后重试' }); } catch (_) {}
+      }
     } finally {
       this.syncing = false;
+      this.onBusy(false);
     }
   }
 
@@ -214,7 +222,7 @@ export struct ShenzhenSelectionPanel {
       range: this.preview.weeks.map((week: number) => '第 ' + week.toString() + ' 周'),
       selected: this.week - 1, canLoop: false,
       onAccept: (value: TextPickerResult) => {
-        if (request !== this.generation || this.listMode || typeof value.index !== 'number' ||
+        if (!this.active(request) || this.listMode || typeof value.index !== 'number' ||
           !this.preview.weeks[value.index] || value.index === this.week - 1) return;
         // 跨多周跳转时，提前绘制相邻周以外的目标页。
         this.targetWeek = value.index + 1;
@@ -255,7 +263,7 @@ export struct ShenzhenSelectionPanel {
       Row() {
         ImmersiveHeader({ barHeight: TOOLBAR_HEIGHT, materialEnabled: CompatibleSheetMaterial.isEnabled() }) {
           Row({ space: HitaDesign.spaceXs }) {
-            HeaderBackButton({ onBack: () => this.onClose() })
+            HeaderBackButton({ onBack: () => { if (!this.syncing) this.onClose(); } })
             Column() {
               Text('选课预览').fontSize(HitaDesign.title).fontWeight(FontWeight.Medium)
                 .minFontSize(HitaDesign.body).maxFontSize(HitaDesign.title)

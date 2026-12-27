@@ -87,6 +87,7 @@ test('course color is constrained to its subject and timetable; errors reach edi
   const db = new RdbHelper();
   const calls = [];
   db.store = { update: async (values, pred) => { calls.push({values, pred}); return 1; } };
+  db.store.createTransaction = async () => ({ update: db.store.update, commit() {}, rollback() {} });
   await db.saveCourseColor('subject-a', 'table-a', 0xFF123456);
   assert.deepEqual(calls[0].values, {color: 0xFF123456});
   assert.equal(calls[0].pred.table, 'subject');

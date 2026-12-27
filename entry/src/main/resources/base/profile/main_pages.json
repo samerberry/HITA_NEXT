@@ -18,6 +18,7 @@
     "pages/ExamPage",
     "pages/TimetableManagerPage",
     "pages/TimetableDetailPage",
+    "pages/CourseResourcesPage",
     "pages/ImportTimetablePage",
     "pages/WebBrowserPage"
   ]

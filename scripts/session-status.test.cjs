@@ -13,6 +13,7 @@ function load(file) {
   const mod = { exports: {} };
   cache.set(file, mod);
   const req = name => {
+    if (name === '@kit.ArkTS') return { url: { URL: { parseURL: (input, base) => new URL(input, base) } } };
     if (name === '@kit.PerformanceAnalysisKit') return { hilog: { info() {}, warn() {}, error() {} } };
     if (name === '@kit.NetworkKit') return { http: {
       createHttp: () => ({
@@ -571,6 +572,77 @@ test('a marked session keeps a readable reason until the next successful login c
   assert.match(sheet, /if \(this\.sessionSheetStatus === EasSessionStatus\.EXPIRED && this\.sessionSheetInfo\.expiredReason\.length > 0\) \{\s*Text\('失效原因：' \+ this\.sessionSheetInfo\.expiredReason\b/);
 });
 
+test('Benbu requests ignore the persisted HTTP route and only follow HTTPS redirects on the same application', async () => {
+  const base = 'https://jwts-hit-edu-cn.vpn.hit.edu.cn:1080';
+  const old = base.replace('https:', 'http:');
+  const saved = session(Campus.BENBU);
+  saved.webBaseUrl = old;
+  const account = EasSession.decode(saved.encode());
+  const cfg = easWebLoginConfigFor(Campus.BENBU, '1');
+  const api = new EasApiClient();
+  const opts = new EasApiClientOptions();
+  opts.method = 'POST';
+  opts.body = 'xnxq=2026-20271';
+  opts.useCache = false;
+  const original = EasApiClient.requestFirstHop;
+  const calls = [];
+  try {
+    let target = '/kbcx/result';
+    EasApiClient.requestFirstHop = async (url, method, headers, body, timeout) => {
+      calls.push({ url, method, headers: new Map(headers), body, timeout });
+      return url.endsWith('/result') ? response(terms('xnxq')) : { ...response('', 302), location: target };
+    };
+    assert.equal((await api.request(account, cfg, '/kbcx/queryGrkb', opts)).body, terms('xnxq'));
+    assert.deepEqual(calls.map(c => [c.url, c.method, c.body]), [
+      [base + '/kbcx/queryGrkb', 'POST', opts.body], [base + '/kbcx/result', 'GET', '']
+    ]);
+    assert.ok(calls.every(c => c.headers.get('Cookie') === 'JSESSIONID=synthetic-session'));
+    assert.ok(calls.every(c => c.headers.get('Cache-Control') === 'no-cache, no-store'));
+    assert.ok(calls[1].timeout <= calls[0].timeout);
+    assert.equal(calls[1].headers.has('Content-Type'), false);
+    for (target of [old + '/downgrade', '//example.invalid/', base.replace(':1080', ':1081') + '/',
+      'https://other.vpn.hit.edu.cn:1080/', base.replace('://', '://user@') + '/', base + '/\\bad',
+      'https://vpn.hit.edu.cn/portal/index?service=login']) {
+      calls.length = 0;
+      const result = await api.request(account, cfg, '/cjcx/queryQmcj', opts);
+      assert.equal(isExpiredEasResponse(result), false);
+      assert.deepEqual(calls.map(c => c.url), [base + '/cjcx/queryQmcj']);
+    }
+    assert.equal(account.loginExpired, false);
+    calls.length = 0;
+    await assert.rejects(api.request(account, cfg, old + '/kbcx/queryGrkb', opts), /本部教务地址无效/);
+    await assert.rejects(api.request(account, cfg, 'https://example.invalid/', opts), /本部教务地址无效/);
+    assert.equal(calls.length, 0);
+    target = '/loop';
+    assert.equal((await api.request(account, cfg, '/loop', opts)).statusCode, 0);
+    assert.equal(calls.length, 6);
+    assert.equal(account.loginExpired, false);
+  } finally { EasApiClient.requestFirstHop = original; }
+});
+
+test('Benbu HTTPS first hop returns real VPN or CAS authentication evidence for renewal without leaving JWTS', async () => {
+  const original = EasApiClient.requestFirstHop;
+  try {
+    for (const location of ['https://vpn.hit.edu.cn/controller/v1/public/verify?service=fixture',
+      'https://ids.hit.edu.cn/authserver/login']) {
+      const saved = session(Campus.BENBU);
+      const api = new EasApiClient();
+      const hops = [];
+      let retries = 0;
+      api.setReloginHandler(async () => { retries++; return true; });
+      EasApiClient.requestFirstHop = async url => {
+        hops.push(url);
+        return retries ? response(terms('xnxq')) : { ...response('', 302), location };
+      };
+      const result = await api.request(saved, easWebLoginConfigFor(Campus.BENBU, '1'),
+        '/kbcx/queryGrkb', new EasApiClientOptions());
+      assert.equal(retries, 1);
+      assert.equal(result.body, terms('xnxq'));
+      assert.deepEqual(hops, Array(2).fill(EasCampusUrls.JWTS_BASE + '/kbcx/queryGrkb'));
+    }
+  } finally { EasApiClient.requestFirstHop = original; }
+});
+
 test('Benbu graduate redirect evidence flags VPN verify and CAS login while allowing gcourse SSO hops', () => {
   assert.equal(benbuGraduateRedirectEvidence({ statusCode: 302, body: '',
     location: 'https://ivpn.hit.edu.cn:443/controller/v1/public/verify?t=1' }), 'vpn-verify-redirect');
@@ -580,5 +652,14 @@ test('Benbu graduate redirect evidence flags VPN verify and CAS login while allo
     location: 'http://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080/common/casLogin' }), 'login-redirect');
   assert.equal(benbuGraduateRedirectEvidence({ statusCode: 302, body: '',
     location: 'http://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080/to-welcome?ticket=ok' }), '');
+  for (const host of ['gcourse', 'yjsgl']) {
+    const base = 'https://' + host + '-hit-edu-cn.vpn.hit.edu.cn:1080';
+    assert.equal(benbuGraduateRedirectEvidence({ statusCode: 302, body: '',
+      location: base + '/common/casLogin' }), 'login-redirect');
+    assert.equal(benbuGraduateRedirectEvidence({ statusCode: 302, body: '',
+      location: base + '/to-welcome?ticket=fixture' }), '');
+    assert.equal(benbuGraduateRedirectEvidence({ statusCode: 302, body: '',
+      location: base.replace(':1080', '.example.invalid:1080') + '/common/casLogin' }), '');
+  }
   assert.equal(benbuGraduateRedirectEvidence({ statusCode: 200, body: '', location: '' }), '');
 });

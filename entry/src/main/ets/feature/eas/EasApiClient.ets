@@ -8,6 +8,7 @@
  * 请求路径由 EasDataProvider 配置。
  */
 import { http } from '@kit.NetworkKit';
+import { url as netUrl } from '@kit.ArkTS';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -28,6 +29,13 @@ function isBenbuGraduateUrl(url: string): boolean {
     url.startsWith(EasCampusUrls.GRADUATE_COURSE_BASE + '/');
 }
 
+function benbuGatewayOrigin(url: string): string {
+  if (!url.startsWith('https://')) return '';
+  const origins: string[] = [EasCampusUrls.JWTS_BASE, EasCampusUrls.GRADUATE_BASE, EasCampusUrls.GRADUATE_COURSE_BASE,
+    EasCampusUrls.BENBU_BASE, EasCampusUrls.SJJX_BASE, EasCampusUrls.EELABINFO_URL, 'https://vpn.hit.edu.cn'];
+  return origins.find((origin: string) => url === origin || url.startsWith(origin + '/')) ?? '';
+}
+
 export enum EasHttpMethod {
   GET = 'GET',
   POST = 'POST'
@@ -40,6 +48,7 @@ export class EasApiResponse implements EasSessionResponse {
   location: string = '';
   shenzhenBase?: string;
   weihaiDirect?: boolean;
+  benbuTeaching?: boolean;
 }
 
 export class EasApiClientOptions {
@@ -119,6 +128,9 @@ export class EasApiClient {
       const directWeihai: boolean = weihai && isWeihaiDirect(base);
       const requestPath: string = directWeihai ? path.replace(/\?vpn-12-o1-jwts\.hitwh\.edu\.cn$/, '') : path;
       const url: string = EasApiClient.joinUrl(base, requestPath);
+      if (session.campus === EasCampus.BENBU && benbuGatewayOrigin(url) !== base) {
+        throw new Error('本部教务地址无效');
+      }
       const header: Map<string, string> = new Map<string, string>();
       options.extraHeaders.forEach((value: string, key: string) => {
         header.set(key, value);
@@ -183,6 +195,7 @@ export class EasApiClient {
         }
       }
       if (directWeihai) resp.weihaiDirect = true;
+      if (base === EasCampusUrls.JWTS_BASE) resp.benbuTeaching = true;
       if (gatewayChecked) resp.shenzhenBase = base;
       const rawEvidence: string = (isBenbuGraduateUrl(url) ? benbuGraduateRedirectEvidence(resp) : '') ||
         expiredEvidence(resp);
@@ -311,8 +324,13 @@ export class EasApiClient {
 
   static async doHttp(url: string, method: EasHttpMethod, header: Map<string, string>, body: string,
     timeoutMs: number, useCache: boolean = true, followRedirects: boolean = true): Promise<EasApiResponse> {
+    if (/^http:\/\/(?:[\w-]+\.)?i?vpn\.hit\.edu\.cn(?::\d+)?(?:[/?#]|$)/i.test(url)) return new EasApiResponse();
+    const benbuOrigin = benbuGatewayOrigin(url);
+    if (benbuOrigin) {
+      return EasApiClient.requestBenbu(benbuOrigin, url, method, header, body, timeoutMs, useCache, followRedirects);
+    }
     // 威海的校园网探测、登录校验和后续查询统一沿用 NetworkKit。
-    if (!followRedirects && (shenzhenTeachingBase(url).length > 0 || isBenbuGraduateUrl(url))) {
+    if (!followRedirects && shenzhenTeachingBase(url).length > 0) {
       const firstHopHeaders: Map<string, string> = new Map<string, string>(header);
       if (!useCache) firstHopHeaders.set('Cache-Control', 'no-cache, no-store');
       return EasApiClient.requestFirstHop(url, method, firstHopHeaders, body, timeoutMs);
@@ -348,12 +366,42 @@ export class EasApiClient {
     }
   }
 
+  // 只允许同一 HTTPS 应用内跳转。跨系统 SSO 由研究生和实验桥接分别处理各自的 Cookie。
+  private static async requestBenbu(origin: string, url: string, method: EasHttpMethod, header: Map<string, string>,
+    body: string, timeoutMs: number, useCache: boolean, followRedirects: boolean): Promise<EasApiResponse> {
+    const headers = new Map<string, string>(header);
+    if (!useCache) headers.set('Cache-Control', 'no-cache, no-store');
+    const deadline = Date.now() + timeoutMs;
+    for (let hop = 0; hop < 6; hop++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const response = await EasApiClient.requestFirstHop(url, method, headers, body, remaining);
+      const location = response.location?.trim() ?? '';
+      if (!followRedirects || ![301, 302, 303, 307, 308].includes(response.statusCode) ||
+        !location || /[\\\x00-\x20]/.test(location) ||
+        (isBenbuGraduateUrl(url) && benbuGraduateRedirectEvidence(response))) return response;
+      try {
+        const target = netUrl.URL.parseURL(location, url);
+        if (target.origin !== origin || target.username || target.password) return response;
+        url = target.toString();
+      } catch (_) {
+        return response;
+      }
+      if (response.statusCode === 303 || ((response.statusCode === 301 || response.statusCode === 302) &&
+        method === EasHttpMethod.POST)) {
+        method = EasHttpMethod.GET;
+        body = '';
+        headers.delete('Content-Type');
+      }
+    }
+    return new EasApiResponse();
+  }
+
   // Network Kit reports a redirect-limit error if maxRedirects is zero. Use the actual first response here.
   static async requestFirstHop(url: string, method: EasHttpMethod, header: Map<string, string>, body: string,
     timeoutMs: number): Promise<EasApiResponse> {
     const out: EasApiResponse = new EasApiResponse();
-    // The Benbu graduate VPN bridge is the only first-hop flow that uses plaintext HTTP.
-    if (!url.startsWith('https://') && !isBenbuGraduateUrl(url)) return out;
+    if (!url.startsWith('https://')) return out;
     let session: rcp.Session | undefined;
     try {
       const connectMs: number = shenzhenTeachingBase(url).length > 0 ? Math.min(timeoutMs, 3000) : timeoutMs;
@@ -362,7 +410,8 @@ export class EasApiClient {
       });
       const headers: rcp.RequestHeaders = EasApiClient.headerToObject(header);
       const resp: rcp.Response = await session.fetch(new rcp.Request(url, method, headers,
-        body.length > 0 || (method === EasHttpMethod.POST && shenzhenTeachingBase(url).length > 0) ? body : undefined));
+        body.length > 0 || (method === EasHttpMethod.POST &&
+          (shenzhenTeachingBase(url).length > 0 || benbuGatewayOrigin(url).length > 0)) ? body : undefined));
       out.statusCode = resp.statusCode;
       out.body = resp.toString() ?? '';
       out.cookies = EasApiClient.responseHeader(resp.headers, 'set-cookie');

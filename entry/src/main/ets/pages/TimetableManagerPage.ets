@@ -245,7 +245,7 @@ struct TimetableManagerPage {
     }
     this.getUIContext().getPromptAction().showDialog({
       title: '删除课表',
-      message: '确定删除选中的 ' + count.toString() + ' 张课表及其全部课程吗？',
+      message: '确定删除选中的 ' + count.toString() + ' 张课表及其全部课程和历史版本吗？',
       buttons: [
         { text: '取消', color: $r('app.color.hita_text_secondary_7b8190') },
         { text: '删除', color: HitaColors.error }

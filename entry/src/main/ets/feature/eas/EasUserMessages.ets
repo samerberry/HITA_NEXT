@@ -2,6 +2,8 @@
 export class EasUserMessages {
   static fromError(message: string, fallback: string): string {
     switch (message.trim()) {
+      case '请切换至此课表的教务账号':
+        return '请切换至此课表的教务账号';
       case '教务会话已失效，请重新登录':
       case '深圳教务会话已失效，请重新登录':
       case '返回的不是课表页，请重新登录后再试':

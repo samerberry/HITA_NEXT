@@ -28,6 +28,8 @@ import {
   hostOf,
   isAuthenticationPage,
   isBenbuEasPage,
+  isConnectedBenbuVpnPage,
+  isCurrentBenbuDocument,
   isBlank,
   isJwtsPage,
   isIvpnRedirectPage,
@@ -96,6 +98,7 @@ export class EasWebLoginController {
   private shenzhenReauthenticationStarted: boolean = false;
   private shenzhenForceWebModeApplied: boolean = false;
   private autoOpeningJwts: boolean = false;
+  private benbuVpnResumed: boolean = false;
   private portalOpenAttempts: number = 0;
 
   // —— 深圳校区自动点击推进 ——
@@ -155,6 +158,7 @@ export class EasWebLoginController {
     this.shenzhenRoleSelectionClicked = false;
     this.shenzhenAutoAdvanceScheduledGeneration = -1;
     this.autoOpeningJwts = false;
+    this.benbuVpnResumed = false;
     this.portalOpenAttempts = 0;
     this.pendingSjjxCookies = new Map<string, string>();
     this.pendingGcourseCookies = new Map<string, string>();
@@ -268,7 +272,8 @@ export class EasWebLoginController {
     this.shenzhenAutoAdvanceGeneration++;
 
     if (isAuthenticationPage(url) || isMfaPage(url) ||
-      (this.cfg !== undefined && (isIvpnRedirectPage(url, this.cfg.campus) || isPortalHomePage(url, this.cfg.campus)))) {
+      (this.cfg !== undefined && (isIvpnRedirectPage(url, this.cfg.campus) ||
+        isPortalHomePage(url, this.cfg.campus, this.cfg.studentType)))) {
       this.autoOpeningJwts = false;
     }
 
@@ -389,10 +394,20 @@ export class EasWebLoginController {
     }
 
     // 3. 通用页面判定（门户首页、认证成功、目标系统打开）
-    if (isPortalHomePage(url, this.cfg.campus)) {
+    if (isPortalHomePage(url, this.cfg.campus, this.cfg.studentType)) {
       hilog.info(DOMAIN, TAG, 'Portal home detected, auto opening JWTS: %{public}s', logUrl(url));
-      this.setPhase(EasLoginPhase.LOADING, '已登录校园门户，正在进入研究生系统…');
+      this.setPhase(EasLoginPhase.LOADING, this.cfg.studentType === '2' ?
+        '正在进入研究生系统…' : '正在进入教务系统…');
       this.autoOpenJwts(wc);
+      return;
+    }
+    if (this.cfg.campus === EasCampus.BENBU && !isBenbuEasPage(url, this.cfg.studentType)) {
+      this.stopCookiePolling();
+      if (!this.benbuVpnResumed && isConnectedBenbuVpnPage(url)) {
+        this.benbuVpnResumed = true;
+        this.autoOpeningJwts = false;
+        this.autoOpenJwts(wc);
+      }
       return;
     }
 
@@ -745,7 +760,13 @@ export class EasWebLoginController {
     this.autoOpeningJwts = true;
     hilog.info(DOMAIN, TAG, 'autoOpenJwts: loading %{public}s', this.cfg.jwtsUrl);
     this.setWeihaiGraduateUserAgent(this.cfg.jwtsUrl);
-    wc.loadUrl(this.cfg.jwtsUrl);
+    try {
+      wc.loadUrl(this.cfg.jwtsUrl);
+    } catch (_) {
+      this.autoOpeningJwts = false;
+      this.setPhase(EasLoginPhase.ERROR, '无法打开教务页面');
+      this.setError('无法打开教务页面，请刷新重试');
+    }
   }
 
   private startCookiePolling(): void {
@@ -1210,12 +1231,16 @@ export class EasWebLoginController {
       });
       return out;
     }
-    // Prefer the current page over old cookies from another EAS host or path.
-    const urls: string[] = url.startsWith('http') && (this.cfg.campus !== EasCampus.WEIHAI ||
-      this.isWeihaiTeachingPage(url)) ? [url] : [];
-    if (this.cfg.campus === EasCampus.BENBU && this.cfg.studentType === '2') {
-      // Prefer the scoped cookies for the native business request over the browser landing page.
-      urls.unshift(EasCampusUrls.GRADUATE_BASE + BenbuGraduateData.PROFILE_PATH);
+    const benbu = this.cfg.campus === EasCampus.BENBU;
+    const urls: string[] = [];
+    if (benbu) {
+      if (!isBenbuEasPage(url, this.cfg.studentType)) return out;
+      // 优先使用教务业务路径的 Cookie，门户只补充网关字段，不提供教务会话号。
+      urls.push(this.cfg.studentType === '2' ? EasCampusUrls.GRADUATE_BASE + BenbuGraduateData.PROFILE_PATH :
+        EasCampusUrls.JWTS_BASE + '/kbcx/queryGrkb');
+      if (url !== urls[0]) urls.push(url);
+    } else if (url.startsWith('http') && this.isWeihaiTeachingPage(url)) {
+      urls.push(url);
     }
     for (let i: number = 0; i < this.cfg.cookieProbeUrls.length; i++) {
       if (urls.indexOf(this.cfg.cookieProbeUrls[i]) < 0) {
@@ -1225,7 +1250,9 @@ export class EasWebLoginController {
     const headers: string[] = await Promise.all(urls.map((probe: string): Promise<string> =>
       EasWebLoginController.tryFetchCookieWithPartitioned(probe)));
     for (let i = 0; i < urls.length; i++) {
-      EasWebLoginController.mergePutIfAbsent(out, parseCookiesHeader(headers[i]));
+      const values = parseCookiesHeader(headers[i]);
+      if (benbu && urls[i].startsWith(EasCampusUrls.BENBU_BASE + '/')) values.delete('JSESSIONID');
+      EasWebLoginController.mergePutIfAbsent(out, values);
     }
     if (!out.has('JSESSIONID') && (this.cfg.campus !== EasCampus.WEIHAI || this.isWeihaiTeachingPage(url))) {
       const fromUrl: string = EasWebLoginController.extractJsessionid(url);
@@ -1307,8 +1334,7 @@ export class EasWebLoginController {
   }
 
   private async advanceSjjxIfReady(): Promise<void> {
-    const sjjxHost: string = hostOf(EasCampusUrls.SJJX_BASE);
-    if (hostOf(this.lastUrl) !== sjjxHost) {
+    if (!this.lastUrl.startsWith(EasCampusUrls.SJJX_BASE + '/')) {
       return;
     }
     if (this.sjjxFetching || this.sjjxFetchTimer >= 0) {
@@ -1316,7 +1342,7 @@ export class EasWebLoginController {
     }
     this.sjjxFetchTimer = setTimeout(() => {
       this.sjjxFetchTimer = -1;
-      if (!this.finished && this.navigatingToSjjx) {
+      if (!this.finished && this.navigatingToSjjx && this.lastUrl.startsWith(EasCampusUrls.SJJX_BASE + '/')) {
         this.fetchSjjxCookies();
       }
     }, 1000);
@@ -1432,13 +1458,16 @@ export class EasWebLoginController {
     }, GCOURSE_POLL_INTERVAL_MS);
   }
 
-  private isGcourseHost(url: string): boolean {
-    const h: string = hostOf(url);
-    return h === hostOf(EasCampusUrls.GRADUATE_COURSE_BASE) || h === 'gcourse.hit.edu.cn';
+  private currentGcourseDocument(url: string): boolean {
+    try {
+      return isCurrentBenbuDocument(this.webController?.getUrl() ?? '', url);
+    } catch (_) {
+      return false;
+    }
   }
 
   private advanceGcourseIfReady(url: string): void {
-    if (!this.isGcourseHost(url)) {
+    if (!url.startsWith(EasCampusUrls.GRADUATE_COURSE_BASE + '/') && !url.startsWith('https://gcourse.hit.edu.cn/')) {
       return;
     }
     if (pathOf(url).includes('/to-welcome')) {
@@ -1458,7 +1487,7 @@ export class EasWebLoginController {
   }
 
   private async fetchGcourseCookies(currentUrl: string, retried: boolean): Promise<void> {
-    if (this.finished || !this.navigatingToGcourse || this.gcourseFetching) {
+    if (this.finished || !this.navigatingToGcourse || this.gcourseFetching || !this.currentGcourseDocument(currentUrl)) {
       return;
     }
     const generation: number = this.loginGeneration;
@@ -1472,6 +1501,10 @@ export class EasWebLoginController {
       const headers: string[] = await Promise.all(probes.map((probe: string): Promise<string> =>
         EasWebLoginController.tryFetchCookieWithPartitioned(probe)));
       if (this.finished || !this.navigatingToGcourse || generation !== this.loginGeneration) {
+        return;
+      }
+      if (!this.currentGcourseDocument(currentUrl)) {
+        this.gcourseFetching = false;
         return;
       }
       const merged: Map<string, string> = new Map<string, string>();
@@ -1546,8 +1579,7 @@ export class EasWebLoginController {
 
   private async advanceEelabIfReady(): Promise<void> {
     const url: string = this.lastUrl;
-    const eelabHost: string = hostOf(EasCampusUrls.EELABINFO_URL);
-    if (hostOf(url) !== eelabHost) {
+    if (!url.startsWith(EasCampusUrls.EELABINFO_URL + '/')) {
       // Android 在离开 EELAB 且尚未开始取 Token 时立即完成登录。
       if (this.eelabFetchTimer >= 0) {
         clearTimeout(this.eelabFetchTimer);
@@ -1696,6 +1728,7 @@ export class EasWebLoginController {
         'hit.edu.cn',
         'vpn.hit.edu.cn',
         'ivpn.hit.edu.cn',
+        EasCampusUrls.BENBU_PORTAL_HOST,
         'i-hit-edu-cn.vpn.hit.edu.cn',
         'jwts-hit-edu-cn.vpn.hit.edu.cn',
         'sjjx-hit-edu-cn.vpn.hit.edu.cn',

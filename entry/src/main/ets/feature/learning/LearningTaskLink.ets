@@ -42,15 +42,14 @@ export struct LearningTaskLink {
       const rdb: RdbHelper = RdbHelper.getInstance();
       await rdb.init(this.getUIContext().getHostContext() as common.Context);
       const data: LearningContext = await rdb.getLearningContext();
-      const tasks: LearningTask[] = await rdb.getLearningTasks();
+      const tasks: LearningTask[] = await rdb.getLearningTasks(this.event.type !== EasEventType.EXAM);
       if (!this.active || generation !== this.generation) return;
       const matches: EasTermSubject[] = data.subjects.filter(subject => subject.timetableId === this.event.timetableId &&
         (this.event.subjectId.length > 0 ? subject.id === this.event.subjectId : subject.name === this.event.name));
       this.subjectId = matches.length === 1 ? matches[0].id : '';
       const related: LearningTask[] = tasks.filter(task => this.event.type === EasEventType.EXAM ?
         task.examId === this.event.id && task.timetableId === this.event.timetableId :
-        task.kind === 'HOMEWORK' && task.timetableId === this.event.timetableId &&
-        this.subjectId.length > 0 && LearningTaskRules.subject(task, data)?.id === this.subjectId);
+        LearningTaskRules.belongsToSubject(task, data, this.event.timetableId, this.subjectId));
       this.count = related.filter(task => task.completedAt === 0).length;
       this.total = related.length;
       this.failed = false;

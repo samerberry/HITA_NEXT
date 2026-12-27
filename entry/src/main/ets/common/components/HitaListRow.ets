@@ -16,6 +16,7 @@ export enum HitaRowAccessory {
 @Component
 export struct HitaListRow {
   symbol: Resource = $r('sys.symbol.chevron_right');
+  @Prop showIcon: boolean = true;
   @Prop title: string = '';
   @Prop subtitle: string = '';
   @Prop detail: string = '';
@@ -34,19 +35,21 @@ export struct HitaListRow {
         Divider()
           .strokeWidth(HitaDesign.hairline)
           .color(HitaColors.divider)
-          .margin({ left: HitaDesign.listTextInset, right: HitaDesign.inset });
+          .margin({ left: this.showIcon ? HitaDesign.listTextInset : HitaDesign.inset, right: HitaDesign.inset });
       }
       Row() {
-        Stack() {
-          SymbolGlyph(this.symbol)
-            .fontSize(HitaDesign.iconMd)
-            .fontColor([HitaColors.primary]);
+        if (this.showIcon) {
+          Stack() {
+            SymbolGlyph(this.symbol)
+              .fontSize(HitaDesign.iconMd)
+              .fontColor([HitaColors.primary]);
+          }
+          .width(HitaDesign.listIconSize)
+          .height(HitaDesign.listIconSize)
+          .borderRadius(HitaDesign.listIconSize / 2)
+          .alignContent(Alignment.Center)
+          .backgroundColor(HitaColors.selected);
         }
-        .width(HitaDesign.listIconSize)
-        .height(HitaDesign.listIconSize)
-        .borderRadius(HitaDesign.listIconSize / 2)
-        .alignContent(Alignment.Center)
-        .backgroundColor(HitaColors.selected);
         Column() {
           Text(this.title)
             .fontSize(HitaDesign.body)
@@ -71,7 +74,7 @@ export struct HitaListRow {
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
-        .margin({ left: HitaDesign.spaceSm });
+        .margin({ left: this.showIcon ? HitaDesign.spaceSm : undefined });
         if (this.value.length > 0) {
           Text(this.value)
             .fontSize(HitaDesign.caption)

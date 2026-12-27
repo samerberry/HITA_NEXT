@@ -169,6 +169,10 @@ test('database type update preserves SQLite row order and every other subject fi
       pred.filters.map(([key]) => key + '=?').join(' AND '))
       .run(...fields.map(key => values[key]), ...pred.filters.map(([, value]) => value)).changes;
   } };
+  db.store.createTransaction = async () => {
+    sql.exec('BEGIN IMMEDIATE');
+    return { update: db.store.update, commit: () => sql.exec('COMMIT'), rollback: () => sql.exec('ROLLBACK') };
+  };
   try {
     const before = sql.prepare('SELECT rowid, * FROM subject ORDER BY credit DESC').all();
     await db.saveSubjectType('target', 'term', EasSubjectType.OPT_A);

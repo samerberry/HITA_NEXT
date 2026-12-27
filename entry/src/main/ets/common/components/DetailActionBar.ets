@@ -1,25 +1,31 @@
 import { HitaDesign } from '../theme/HitaDesign';
 import { CompatibleMaterialModifier } from '../theme/CompatibleMaterialModifier';
 import { CompatibleSheetMaterial } from '../theme/CompatibleSheetMaterial';
-import { EasEventItem } from '../model/timetable/TimetableModels';
+import { EasEventItem, EasEventType } from '../model/timetable/TimetableModels';
 import { LearningTaskLink } from '../../feature/learning/LearningTaskLink';
 import { ImmersiveHeader } from './ImmersiveHeader';
+import { HeaderActionButton } from './HeaderActionButton';
 
 /** Compact, trailing actions shared by course and exam detail sheets. */
 @Component
 export struct DetailActionBar {
   @Prop deleteLabel: string = '删除';
   @Prop busy: boolean = false;
-  /** Course or exam whose homework / review list opens from the leading button; omit to hide it. */
+  /** 课程可查看资料和作业，考试仅显示复习入口。 */
   @Prop taskEvent: EasEventItem | undefined = undefined;
+  onResources: () => void = () => {};
   onEdit: () => void = () => {};
   onDelete: () => void = () => {};
 
   build() {
     Column() {
       ImmersiveHeader({ barHeight: 44, materialEnabled: CompatibleSheetMaterial.isEnabled() }) {
-        Row({ space: 8 }) {
+        Row({ space: HitaDesign.spaceXs }) {
           if (this.taskEvent !== undefined) {
+            if (this.taskEvent.type === EasEventType.CLASS && !!this.taskEvent.timetableId) {
+              HeaderActionButton({ label: '课程资料', disabled: this.busy,
+                materialEnabled: CompatibleSheetMaterial.isEnabled(), onTap: () => this.onResources() })
+            }
             LearningTaskLink({ event: this.taskEvent, disabled: this.busy });
           }
           Button('编辑', { type: ButtonType.Capsule })

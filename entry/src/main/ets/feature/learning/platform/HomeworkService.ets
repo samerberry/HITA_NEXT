@@ -1,0 +1,157 @@
+import { RdbHelper } from '../../../common/db/RdbHelper';
+import { newId } from '../../../common/model/timetable/TimetableModels';
+import { GeniusTa } from './GeniusTa';
+import { Grader } from './Grader';
+import { RainClass } from './RainClass';
+import { HomeworkAuth, HomeworkFailure, HomeworkSnapshot } from './HomeworkTypes';
+import { HOMEWORK_SOURCES, HomeworkBoard } from './HomeworkBoard';
+import { HomeworkTransport } from './HomeworkTransport';
+import { HomeworkVault } from './HomeworkVault';
+
+const AUTO_REFRESH_MS: number = 10 * 60 * 1000;
+
+export function homeworkMessage(reason: string, platform: string, connecting: boolean = false): string {
+  if (reason === 'auth') {
+    if (connecting) return platform === 'genius' ? '请检查账号和密码' : '请完成网页登录后重新读取';
+    return '登录已过期，请重新连接';
+  }
+  if (reason === 'limit') return '请求频繁，请稍后刷新';
+  if (reason === 'partial') return '部分课程未更新';
+  if (reason === 'storage') return '本机存储不可用，请解锁后重试';
+  if (reason === 'access') return '课程暂时无法访问';
+  if (reason === 'network') {
+    return platform === 'genius' ? '连接失败，请检查深圳校园网或学校 VPN' : '网络请求失败，请稍后重试';
+  }
+  if (reason === 'busy') return '正在同步，请稍后再试';
+  return '平台数据读取失败，请稍后重试';
+}
+
+export class HomeworkService {
+  private static running = new Set<string>();
+  private static attempted = new Map<string, number>();
+
+  static reason(error: Error): string {
+    return error instanceof HomeworkFailure ? error.reason : 'storage';
+  }
+
+  static canOpen(platform: string, url: string): boolean {
+    if (platform === 'genius') return url === GeniusTa.ORIGIN + '/';
+    if (platform === 'rain') return url === RainClass.LOGIN_URL;
+    if (platform !== 'grader') return false;
+    return (url.startsWith(Grader.DIRECT + '/') || url.startsWith(Grader.GATEWAY + '/')) &&
+      /^\/courses\/\d+\/?$/.test(url.substring(url.indexOf('/', 8)));
+  }
+
+  static async boards(): Promise<HomeworkBoard[]> {
+    return RdbHelper.getInstance().getHomeworkBoards();
+  }
+
+  private static async current(platform: string): Promise<HomeworkBoard | undefined> {
+    return (await HomeworkService.boards()).find(board => board.platform === platform);
+  }
+
+  private static async read(auth: HomeworkAuth, active: () => boolean): Promise<HomeworkSnapshot> {
+    const http = new HomeworkTransport(auth.origin, active);
+    let snapshot: HomeworkSnapshot;
+    if (auth.platform === 'genius') snapshot = await GeniusTa.read(auth, http);
+    else if (auth.platform === 'grader') snapshot = await Grader.read(auth, http);
+    else if (auth.platform === 'rain') snapshot = await RainClass.read(auth, http);
+    else throw new HomeworkFailure('access');
+    if (!snapshot.accountId || (auth.accountId && snapshot.accountId !== auth.accountId)) {
+      throw new HomeworkFailure('auth');
+    }
+    return snapshot;
+  }
+
+  // 登录、刷新、断开互斥，但不阻塞其他来源。并发进入同一平台不重复发起请求。
+  private static async run(platform: string, work: () => Promise<void>): Promise<void> {
+    if (!HOMEWORK_SOURCES.includes(platform)) throw new HomeworkFailure('access');
+    if (HomeworkService.running.has(platform)) throw new HomeworkFailure('busy');
+    HomeworkService.running.add(platform);
+    try {
+      await work();
+    } finally {
+      HomeworkService.running.delete(platform);
+    }
+  }
+
+  static async connectGenius(user: string, password: string, active: () => boolean): Promise<void> {
+    await HomeworkService.run('genius', async () => {
+      const auth = await GeniusTa.login(user, password, new HomeworkTransport(GeniusTa.ORIGIN, active));
+      await HomeworkService.bind(auth, active);
+    });
+  }
+
+  static async connectWeb(auth: HomeworkAuth, active: () => boolean): Promise<void> {
+    if (auth.platform !== 'grader' && auth.platform !== 'rain') throw new HomeworkFailure('access');
+    await HomeworkService.run(auth.platform, () => HomeworkService.bind(auth, active));
+  }
+
+  private static async bind(auth: HomeworkAuth, active: () => boolean): Promise<void> {
+    const platform = auth.platform;
+    const previous = await HomeworkService.current(platform);
+    const snapshot = await HomeworkService.read(auth, active);
+    if (!active()) throw new HomeworkFailure('cancel');
+    auth.accountId = snapshot.accountId;
+    // 重新登录时只有核实是同一账号，才可沿用读取失败的课程。
+    let same = false;
+    if (previous && snapshot.failedCourses.length) {
+      try {
+        const old = await HomeworkVault.read(previous.binding, previous.parts);
+        same = old.platform === platform && old.accountId === auth.accountId;
+      } catch (_) {}
+    }
+    const binding = newId();
+    const board = HomeworkBoard.merge(platform, previous && same ? previous.binding : binding, snapshot, previous);
+    board.binding = binding;
+    if (!active()) throw new HomeworkFailure('cancel');
+    board.parts = await HomeworkVault.save(binding, auth);
+    try {
+      if (!active()) throw new HomeworkFailure('cancel');
+      await RdbHelper.getInstance().storeHomeworkBoard(board);
+    } catch (error) {
+      await HomeworkVault.remove(binding, board.parts);
+      throw error as Error;
+    }
+    if (previous) {
+      try { await HomeworkVault.remove(previous.binding, previous.parts); } catch (_) {}
+    }
+  }
+
+  static async refresh(platform: string, automatic: boolean = false): Promise<void> {
+    await HomeworkService.run(platform, async () => {
+      const board = await HomeworkService.current(platform);
+      if (!board) return;
+      const now = Date.now();
+      if (automatic && (board.warning === 'auth' || now - Math.max(board.updatedAt,
+        HomeworkService.attempted.get(platform) ?? 0) < AUTO_REFRESH_MS)) return;
+      HomeworkService.attempted.set(platform, now);
+      let updated: HomeworkBoard;
+      try {
+        const auth = await HomeworkVault.read(board.binding, board.parts);
+        if (auth.platform !== platform) throw new HomeworkFailure('auth');
+        const snapshot = await HomeworkService.read(auth, () => true);
+        updated = HomeworkBoard.merge(platform, board.binding, snapshot, board);
+        updated.parts = board.parts;
+      } catch (error) {
+        const reason = HomeworkService.reason(error as Error);
+        if (board.warning !== reason) {
+          board.warning = reason;
+          await RdbHelper.getInstance().storeHomeworkBoard(board);
+        }
+        throw error as Error;
+      }
+      await RdbHelper.getInstance().storeHomeworkBoard(updated);
+    });
+  }
+
+  static async disconnect(platform: string): Promise<void> {
+    await HomeworkService.run(platform, async () => {
+      const board = await HomeworkService.current(platform);
+      if (!board) return;
+      await HomeworkVault.remove(board.binding, board.parts);
+      await RdbHelper.getInstance().removeHomeworkBoard(platform);
+      HomeworkService.attempted.delete(platform);
+    });
+  }
+}

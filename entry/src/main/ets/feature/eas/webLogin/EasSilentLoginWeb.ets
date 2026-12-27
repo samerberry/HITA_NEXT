@@ -38,7 +38,7 @@ function silentLoginWeb(params: EasSilentWebParams) {
     .multiWindowAccess(true)
     .allowWindowOpenMethod(true)
     .onOverrideUrlLoading((request: WebResourceRequest): boolean => {
-      return request.isMainFrame() && params.login.redirectInsecureShenzhenPage(request.getRequestUrl());
+      return request.isMainFrame() && params.login.redirectInsecurePage(request.getRequestUrl(), request.getRequestMethod());
     })
     .onWindowNew((event) => {
       params.login.windowNew(event !== undefined && event !== null && event.targetUrl ? event.targetUrl : '');
@@ -57,8 +57,12 @@ function silentLoginWeb(params: EasSilentWebParams) {
     })
     .onErrorReceive((event) => {
       if (event !== undefined && event !== null && event.request !== undefined && event.request.isMainFrame()) {
-        params.login.mainFrameError(event.error !== undefined && event.error !== null ? event.error.getErrorInfo() : '');
+        params.login.mainFrameError(event.error !== undefined && event.error !== null ? event.error.getErrorInfo() : '',
+          event.request.getRequestUrl());
       }
+    })
+    .onHttpErrorReceive((event) => {
+      if (event?.request.isMainFrame()) params.login.benbuHttpError(event.request.getRequestUrl());
     })
     .width(SILENT_WEB_WIDTH)
     .height(SILENT_WEB_HEIGHT)

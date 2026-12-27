@@ -1,5 +1,6 @@
 import { HitaDesign } from '../common/theme/HitaDesign';
 import { CourseDetailContent } from '../feature/timetable/views/CourseDetailContent';
+import { TimetableHistoryPanel } from '../feature/timetable/views/TimetableHistoryPanel';
 import { SheetContent } from '../common/components/SheetContent';
 /** Android HITA-style timetable detail and course management. */
 import { common } from '@kit.AbilityKit';
@@ -35,7 +36,6 @@ const SUBJECT_RAIL_WIDTH: number = 4;
 const PERIOD_BADGE_SIZE: number = 32;
 const PAGE_BG: ResourceColor = $r('app.color.hita_page_f6f7fa');
 const PAGE_BG_RGB: string = '245,246,248';
-const DAY_MS: number = 24 * 60 * 60 * 1000;
 
 class TimetableSubjectRow {
   subject: EasTermSubject = new EasTermSubject();
@@ -73,6 +73,7 @@ struct TimetableDetailPage {
   private detailScroller: ListScroller = new ListScroller();
   private timetableId: string = '';
   private subjectTypeMenuOpen: boolean = false;
+  private resourcesAfterDismiss?: EasEventItem;
 
   async aboutToAppear(): Promise<void> {
     const params: Object | undefined = this.getUIContext().getRouter().getParams();
@@ -93,6 +94,7 @@ struct TimetableDetailPage {
   }
 
   onPageHide(): void {
+    this.resourcesAfterDismiss = undefined;
     this.deleteEffects.pause();
   }
 
@@ -181,6 +183,14 @@ struct TimetableDetailPage {
     this.selectedEvent = undefined;
     this.eventSheetMode = 2;
     this.sheetVisible = true;
+  }
+
+  private async refreshRestoredTimetable(): Promise<void> {
+    this.detailScroller.closeAllSwipeActions();
+    this.expandedSubjectId = '';
+    this.creditDraft = '';
+    // The commit signal already schedules widget, calendar and reminder updates.
+    await this.load();
   }
 
   private chooseStartDate(): void {
@@ -373,7 +383,7 @@ struct TimetableDetailPage {
     this.detailScroller.closeAllSwipeActions();
     this.getUIContext().getPromptAction().showDialog({
       title: '删除整门课程',
-      message: '确定删除「' + row.subject.name + '」及其全部 ' + row.classCount.toString() + ' 次课吗？此操作无法撤销。',
+      message: '确定删除「' + row.subject.name + '」及其全部 ' + row.classCount.toString() + ' 次课吗？',
       buttons: [
         { text: '取消', color: $r('app.color.hita_text_secondary_7b8190') },
         { text: '删除', color: HitaColors.error }
@@ -485,7 +495,7 @@ struct TimetableDetailPage {
           .fontSize(HitaDesign.title).fontWeight(FontWeight.Medium)
           .fontColor(HitaColors.onSurface).layoutWeight(1).maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        HitaTag({ text: TimetableDetailPage.weekCount(timetable).toString() + ' 周', tone: HitaTagTone.BRAND })
+        HitaTag({ text: CourseDateSelection.weekCount(timetable).toString() + ' 周', tone: HitaTagTone.BRAND })
       }.width('100%')
       Row() {
         Text('开学日期').fontSize(HitaDesign.body).fontColor(HitaColors.onSurfaceVariant)
@@ -777,6 +787,11 @@ struct TimetableDetailPage {
         this.courseColorEditing = false;
       },
       onEdit: () => { this.openEditEvent(event); },
+      onResources: () => {
+        if (!this.sheetVisible || this.deletingEvent || event.type !== EasEventType.CLASS) return;
+        this.resourcesAfterDismiss = event;
+        this.closeSheet();
+      },
       onDelete: () => { void this.deleteOccurrence(event); }
     })
   }
@@ -965,6 +980,14 @@ struct TimetableDetailPage {
             .layoutWeight(1)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (this.timetable !== undefined) {
+            TimetableHistoryPanel({
+              timetableId: this.timetableId,
+              disabled: this.recoloring || this.changingStartDate || this.pendingDeleteCourseId.length > 0 ||
+                this.sheetVisible,
+              onRestored: () => this.refreshRestoredTimetable()
+            })
+          }
         }
         .width('100%')
         .height(HEADER_HEIGHT)
@@ -991,6 +1014,16 @@ struct TimetableDetailPage {
       onDisappear: () => {
         this.sheetVisible = false;
         this.resetSheetState();
+        const event = this.resourcesAfterDismiss;
+        this.resourcesAfterDismiss = undefined;
+        if (event) {
+          this.getUIContext().getRouter().pushUrl({
+            url: 'pages/CourseResourcesPage',
+            params: { timetableId: event.timetableId, subjectId: event.subjectId, name: event.name }
+          }).catch(() => {
+            try { this.getUIContext().getPromptAction().showToast({ message: '无法打开课程资料' }); } catch (_) {}
+          });
+        }
       }
     }))
   }
@@ -1002,10 +1035,6 @@ struct TimetableDetailPage {
 
   private static pad2(value: number): string {
     return value < 10 ? '0' + value.toString() : value.toString();
-  }
-
-  private static weekCount(timetable: EasTimetable): number {
-    return Math.max(1, Math.ceil((timetable.endTime - timetable.startTime + 1) / (7 * DAY_MS)));
   }
 
   private static numberText(value: number): string {

@@ -15,6 +15,10 @@ export class LearningTask {
   timetableId: string = '';
   subjectId: string = '';
   courseName: string = '';
+  // 仅在作业列表和今日待办中投影，平台记录不写入个人待办表。
+  platform: string = '';
+  platformKind: string = '';
+  platformLink: string = '';
   courseCode: string = '';
   examId: string = '';
   examName: string = '';
@@ -93,6 +97,7 @@ export class LearningTaskRules {
 
   /** Checks that hold for a saved task in any device time zone; reads and restores use only these. */
   static storedValidation(task: LearningTask): string {
+    if (task.platform) return '平台作业由同步更新';
     if (task.id.trim().length === 0) return '待办标识无效';
     if (task.title.trim().length === 0) return '请填写待办名称';
     if (task.title.length > 120 || task.note.length > 4000) return '名称或备注过长';
@@ -116,6 +121,15 @@ export class LearningTaskRules {
       return '提醒时间不能晚于截止时间';
     }
     return '';
+  }
+
+  static belongsToSubject(task: LearningTask, data: LearningContext, timetableId: string, subjectId: string): boolean {
+    if (!subjectId || task.kind !== LearningTaskKind.HOMEWORK) return false;
+    if (!task.platform) return task.timetableId === timetableId && LearningTaskRules.subject(task, data)?.id === subjectId;
+    const name = task.courseName.trim();
+    if (!name) return false;
+    const matches = data.subjects.filter(subject => subject.timetableId === timetableId && subject.name.trim() === name);
+    return matches.length === 1 && matches[0].id === subjectId;
   }
 
   static subject(task: LearningTask, context: LearningContext): EasTermSubject | undefined {

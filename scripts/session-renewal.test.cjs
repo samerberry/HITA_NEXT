@@ -44,11 +44,22 @@ function setup() {
       isThirdPartyCookieAllowed: () => true
     }
   };
+  const requestFixture = async () => ({ responseCode: 200, result: terms });
   const http = {
     RequestMethod: { GET: 'GET', POST: 'POST' }, HttpDataType: { STRING: 'STRING' },
-    createHttp: () => ({
-      request: async () => ({ responseCode: 200, result: terms }),
-      destroy() {}
+    createHttp: () => ({ request: requestFixture, destroy() {} })
+  };
+  const rcp = {
+    Request: class {
+      constructor(url, method, headers) { Object.assign(this, { url, method, headers }); }
+    },
+    createSession: configuration => ({
+      fetch: async ({ url, method, headers }) => {
+        const result = await requestFixture(url, { method, header: headers,
+          autoRedirect: configuration.requestConfiguration.transfer.autoRedirect });
+        return { statusCode: result.responseCode, headers: result.header ?? {}, toString: () => result.result };
+      },
+      close() {}
     })
   };
   const appState = new Map();
@@ -61,6 +72,7 @@ function setup() {
     const localRequire = name => {
       if (name === '@kit.ArkWeb') return { webview };
       if (name === '@kit.NetworkKit') return { http };
+      if (name === '@kit.RemoteCommunicationKit') return { rcp };
       if (name === '@kit.ArkTS') return { url: { URL: Object.assign(URL, { parseURL: URL.parse }) } };
       if (name === '@kit.BasicServicesKit') return { deviceInfo: { apiAvailable: () => true, sdkApiVersion: 26 } };
       if (name === '@kit.PerformanceAnalysisKit') return { hilog: { info() {}, warn() {}, error() {} } };
@@ -404,7 +416,7 @@ test('hidden login completes through the shared login flow and releases its web 
   h.state.cookie = 'JSESSIONID=fresh; HIT=gateway';
   h.web.loadUrl = () => { throw Error('optional laboratory site unavailable'); };
   const run = silent(h, h.EasCampus.BENBU);
-  // Hidden login opens whatever entry the campus config names (Benbu undergraduates moved to the VPN jwts entry).
+  // Both visible and hidden login start with the configured campus entry.
   assert.equal(run.url, h.easWebLoginConfigFor(h.EasCampus.BENBU, '1').loginUrl);
   assert.ok(h.state.activations > 0, 'an unattached web view must be activated to run scripts');
   await run.page(h.EasCampusUrls.BENBU_JWTS);
@@ -467,6 +479,89 @@ test('a main-frame load failure ends hidden login at once, but a navigation canc
   assert.deepEqual(run.result(), { value: undefined });
   assert.equal(run.releases, 1);
   assert.equal(h.timers.size, 0);
+});
+
+test('Benbu silent login ignores stale documents, but a current main-frame error stops login before page end', async () => {
+  for (const failure of ['http', 'network']) {
+    const h = setup();
+    const run = silent(h, h.EasCampus.BENBU);
+    const page = h.EasCampusUrls.BENBU_LOGIN + '?lang=zh';
+    h.state.currentUrl = page + '#/home';
+    run.login.pageBegin(page);
+    run.login.benbuHttpError(run.url);
+    run.login.mainFrameError('ERR_EMPTY_RESPONSE', run.url);
+    run.login.mainFrameError('ERR_ABORTED', page);
+    run.login.pageEnd(run.url);
+    run.login.loadFinished(run.url);
+    await h.tick(0);
+    assert.equal(run.result(), undefined);
+    assert.deepEqual(h.state.navigations, []);
+    if (failure === 'http') run.login.benbuHttpError(page);
+    else run.login.mainFrameError('ERR_EMPTY_RESPONSE', page);
+    run.login.pageEnd(page);
+    run.login.loadFinished(page);
+    await h.tick(0);
+    assert.deepEqual(run.result(), { value: undefined });
+    assert.equal(run.login.requiresInteraction, false);
+    assert.equal(run.releases, 1);
+    assert.deepEqual(h.state.navigations, []);
+    assert.equal(h.timers.size, 0);
+  }
+});
+
+test('Benbu portal hash changes advance only after the main document loads and only once', async () => {
+  const base = 'https://ivpn.hit.edu.cn/portal/';
+  for (const viaProbe of [true, false]) {
+    const h = setup();
+    const run = silent(h, h.EasCampus.BENBU);
+    h.state.currentUrl = base + '#/login';
+    run.login.pageBegin(base);
+    await h.tick(1600);
+    assert.deepEqual(h.state.scripts, []);
+    if (viaProbe) {
+      run.login.pageEnd(base);
+      await h.tick(1600);
+    }
+    assert.deepEqual(h.state.navigations, []);
+    h.state.currentUrl = base + '#/service';
+    if (!viaProbe) run.login.loadFinished(base);
+    await h.tick(1600);
+    run.login.pageEnd(base);
+    run.login.loadFinished(base);
+    await h.tick(1600);
+    assert.deepEqual(h.state.navigations, [h.EasCampusUrls.BENBU_JWTS]);
+    run.login.cancel();
+  }
+});
+
+test('a Benbu HTTP error on an optional experiment preserves the verified teaching session', async () => {
+  const h = setup();
+  h.state.cookie = 'JSESSIONID=verified; HIT=gateway';
+  const run = silent(h, h.EasCampus.BENBU);
+  await run.page(h.EasCampusUrls.BENBU_JWTS);
+  const lab = h.EasCampusUrls.SJJX_BASE + '/index';
+  h.state.currentUrl = lab;
+  run.login.pageBegin(lab);
+  run.login.benbuHttpError(lab);
+  await h.tick(0);
+  assert.equal(run.result().value.webCookies.get('JSESSIONID'), 'verified');
+  assert.equal(run.releases, 1);
+  assert.equal(h.timers.size, 0);
+});
+
+test('silent HTTP failure handling is limited to Benbu main-frame requests', async () => {
+  const web = fs.readFileSync(path.join(root, 'feature/eas/webLogin/EasSilentLoginWeb.ets'), 'utf8');
+  assert.match(web, /\.onHttpErrorReceive\(\(event\) => \{\s*if \(event\?\.request\.isMainFrame\(\)\) params\.login\.benbuHttpError/);
+  for (const name of ['SHENZHEN', 'WEIHAI']) {
+    const h = setup();
+    const run = silent(h, h.EasCampus[name]);
+    h.state.currentUrl = run.url;
+    run.login.pageBegin(run.url);
+    run.login.benbuHttpError(run.url);
+    await h.tick(0);
+    assert.equal(run.result(), undefined);
+    run.login.cancel();
+  }
 });
 
 test('optional laboratory steps cannot fail a hidden renewal that already verified the EAS session', () => {

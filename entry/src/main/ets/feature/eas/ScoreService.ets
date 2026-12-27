@@ -69,7 +69,8 @@ export class ScoreService {
     });
   }
 
-  async query(session: EasSession, term: EasTermItem, type: ScoreTestType): Promise<ScoreQueryResult> {
+  async query(session: EasSession, term: EasTermItem, type: ScoreTestType,
+    includeSummary: boolean = true): Promise<ScoreQueryResult> {
     if (DemoAccount.isSession(session)) return new ScoreQueryResult();
     const result = new ScoreQueryResult();
     if (isWeihaiGraduate(session)) {
@@ -110,7 +111,7 @@ export class ScoreService {
       if (items === undefined) throw new Error('未识别到成绩表，请确认教务登录状态后重试');
       result.items = items;
     }
-    if (type === ScoreTestType.MIDTERM && session.campus === EasCampus.WEIHAI) return result;
+    if (!includeSummary || (type === ScoreTestType.MIDTERM && session.campus === EasCampus.WEIHAI)) return result;
     try {
       if (session.campus === EasCampus.SHENZHEN) {
         const response = await this.request(session, '/cjgl/grcjcx/getgpa', JSON.stringify({

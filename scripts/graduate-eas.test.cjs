@@ -56,7 +56,7 @@ function reply(body, statusCode = 200, location = '', cookies = '') {
 }
 
 const profile = { isSuccess: true, module: { data: { XH: 'SYNTH101' } } };
-const origin = 'http://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080';
+const origin = 'https://gcourse-hit-edu-cn.vpn.hit.edu.cn:1080';
 const monday = {
   JCMC: '5,6',
   MON: '<a>计算方法</a>◇教师甲[1-5周(单)]虚构楼101，教师乙[2-6周(双)]虚构楼202[5,6]节',
@@ -65,6 +65,7 @@ const monday = {
 
 test('Benbu graduate requests can read timetable and grade redirects when Network Kit rejects zero-hop redirects', async () => {
   const base = EasCampusUrls.GRADUATE_BASE;
+  assert.equal(base, 'https://yjsgl-hit-edu-cn.vpn.hit.edu.cn:1080');
   const loginHop = origin + '/course-sso?ticket=fixture';
   const resultsPage = origin + '/xscjb/queryXscjbByXh?xh=SYNTH101';
   const gradeTable = '<table><tr><th>课程名称</th><th>成绩</th></tr><tr><td>甲</td><td>85</td></tr></table>';
@@ -112,7 +113,51 @@ test('Benbu graduate requests can read timetable and grade redirects when Networ
   const requestCount = calls.length;
   const blocked = await Client.requestFirstHop('http://other.example.invalid/', 'GET', new Map(), '', 20000);
   assert.equal(blocked.statusCode, 0);
+  for (const secure of [base, origin]) {
+    const legacy = secure.replace('https:', 'http:') + '/test';
+    assert.equal((await Client.requestFirstHop(legacy, 'GET', new Map(), '', 5000)).statusCode, 0);
+    assert.equal((await Client.doHttp(legacy, 'GET', new Map(), '', 5000)).statusCode, 0);
+  }
   assert.equal(calls.length, requestCount);
+});
+
+test('Benbu graduate HTML and Location redirects only send credentials to the exact HTTPS application', async () => {
+  const expected = origin + '/to-welcome?credential=fixture';
+  const old = expected.replace('https:', 'http:');
+  const handlers = [
+    url => '<script>window.location.href="' + url + '";</script>',
+    url => '<script>location.replace("' + url + '")</script>',
+    url => '<form action="' + url + '"></form>',
+    url => '<meta http-equiv="refresh" content="0;url=' + url + '">'
+  ];
+  for (const handler of handlers) {
+    assert.equal(Benbu.extractHtmlRedirect(handler(expected)), expected);
+    assert.equal(Benbu.extractHtmlRedirect(handler(old)), expected);
+    for (const malicious of [old.replace(':1080', ':1081'), old.replace(':1080', '.example.invalid:1080'),
+      old.replace(':1080', ':1080@example.invalid'), old.replace('://', '://guest@'), old + '\\extra']) {
+      assert.equal(Benbu.extractHtmlRedirect(handler(malicious)), '');
+    }
+  }
+  const requests = [];
+  const original = Client.doHttp;
+  try {
+    Client.doHttp = async (url, _method, headers) => {
+      requests.push(url);
+      assert.equal(headers.get('Cookie'), '');
+      return reply('ready');
+    };
+    for (const first of [reply('', 302, old), reply(handlers[0](old)), reply(handlers[1](expected))]) {
+      const client = new Benbu({ request: async () => first });
+      assert.equal(await client.bridge(session(EasCampus.BENBU), '/yjsgl/outInterface/grkb', new Map()), 'ready');
+    }
+    assert.deepEqual(requests, [expected, expected, expected]);
+    for (const location of [old.replace(':1080', ':1081'), old.replace(':1080', '.example.invalid:1080'),
+      old.replace(':1080', ':1080@example.invalid'), '//example.invalid/', old + '\\extra']) {
+      const client = new Benbu({ request: async () => reply('', 302, location) });
+      await assert.rejects(client.bridge(session(EasCampus.BENBU), '/yjsgl/outInterface/grkb', new Map()));
+    }
+    assert.equal(requests.length, 3);
+  } finally { Client.doHttp = original; }
 });
 
 test('Benbu grad imports distinct alternating weeks and uses the graduate bell schedule', () => {

@@ -9,8 +9,9 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EasCas } from '../auth/EasCas';
 import { EasCampus, EasSession } from '../EasSession';
 import { EasWebLoginController } from './EasWebLoginController';
-import { EasCampusConfig, easWebLoginConfigFor, isDirectEasBase, secureShenzhenDirectUrl } from './EasWebLoginConfig';
-import { ignoresLoginFormDuringRenewal, isCredentialPromptPage } from './EasWebLoginProbe';
+import { EasCampusConfig, easWebLoginConfigFor, isDirectEasBase, secureBenbuGatewayUrl, secureShenzhenDirectUrl } from './EasWebLoginConfig';
+import { ignoresLoginFormDuringRenewal, isConnectedBenbuVpnPage, isCredentialPromptPage,
+  isCurrentBenbuDocument } from './EasWebLoginProbe';
 
 const TAG: string = 'HitaSilentLogin';
 const DOMAIN: number = 0x0000;
@@ -129,10 +130,27 @@ export class EasSilentLogin {
     this.loginController.notifyPageBegin(url);
   }
 
-  pageEnd(url: string): void {
-    if (this.done || url !== this.currentPageUrl) {
-      return;
+  /** 主文档的完成和失败都可能迟到。本部只允许同一文档内的 hash 变化。 */
+  private liveDocumentUrl(callback: string): string {
+    if (!callback) return '';
+    try {
+      const live = this.webController.getUrl();
+      if (this.cfg.campus === EasCampus.BENBU) return isCurrentBenbuDocument(live, callback) ? live : '';
+      return live === callback ? live : '';
+    } catch (_) {
+      return '';
     }
+  }
+
+  pageEnd(callback: string): void {
+    if (this.done) return;
+    const benbu = this.cfg.campus === EasCampus.BENBU;
+    const url = benbu ? this.liveDocumentUrl(callback) : callback;
+    if (benbu) {
+      if (!url || !isCurrentBenbuDocument(this.currentPageUrl, url)) return;
+      if (this.pageReady && this.currentPageUrl === url) return;
+      this.currentPageUrl = url;
+    } else if (url !== this.currentPageUrl) return;
     this.pageReady = true;
     if (isCredentialPromptPage(url) && !this.loginController.inOptionalSteps()) {
       this.prompt(url);
@@ -143,32 +161,32 @@ export class EasSilentLogin {
   }
 
   /** 从最终主框架回调补齐 ArkWeb 未报告的跳转。 */
-  loadFinished(url: string): void {
-    if (this.done || url.length === 0) {
-      return;
-    }
-    try {
-      if (this.webController.getUrl() !== url) {
-        return;
-      }
-    } catch (e) {
-      return;
-    }
-    if (url === this.currentPageUrl && this.pageReady) {
-      return;
-    }
-    if (url !== this.currentPageUrl) {
+  loadFinished(callback: string): void {
+    if (this.done) return;
+    const url = this.liveDocumentUrl(callback);
+    if (!url || (url === this.currentPageUrl && this.pageReady)) return;
+    if (url !== this.currentPageUrl &&
+      !(this.cfg.campus === EasCampus.BENBU && isCurrentBenbuDocument(this.currentPageUrl, url))) {
       this.navigation++;
       this.currentPageUrl = url;
+      this.pageReady = false;
       this.loginController.notifyPageBegin(url);
     }
     this.pageEnd(url);
   }
 
+  benbuHttpError(url: string): void {
+    if (this.cfg.campus === EasCampus.BENBU) this.mainFrameError('HTTP error', url);
+  }
+
   /** 主框架加载失败时登录无法推进，立即放弃；被新导航取消（UA 切换后重载）的不算。 */
-  mainFrameError(errorInfo: string): void {
+  mainFrameError(errorInfo: string, url: string = ''): void {
     if (this.done || /ABORTED/i.test(errorInfo)) {
       return;
+    }
+    if (this.cfg.campus === EasCampus.BENBU) {
+      if (!this.liveDocumentUrl(url)) return;
+      errorInfo = 'Benbu page load failed';
     }
     // 只差可选的实验系统时，控制器会带着已验证的教务会话直接完成。
     if (this.loginController.notifyLoadError(errorInfo, true)) {
@@ -177,9 +195,9 @@ export class EasSilentLogin {
     this.fail('page load failed');
   }
 
-  redirectInsecureShenzhenPage(url: string): boolean {
-    if (this.cfg.campus !== EasCampus.SHENZHEN) return false;
-    const secure: string = secureShenzhenDirectUrl(url);
+  redirectInsecurePage(url: string, method: string): boolean {
+    if (this.cfg.campus !== EasCampus.SHENZHEN && (this.cfg.campus !== EasCampus.BENBU || method !== 'GET')) return false;
+    const secure: string = this.cfg.campus === EasCampus.BENBU ? secureBenbuGatewayUrl(url) : secureShenzhenDirectUrl(url);
     if (secure === url) return false;
     this.windowNew(secure);
     return true;
@@ -190,7 +208,7 @@ export class EasSilentLogin {
       return;
     }
     try {
-      this.webController.loadUrl(url);
+      this.webController.loadUrl(this.cfg.campus === EasCampus.BENBU ? secureBenbuGatewayUrl(url) : url);
     } catch (e) {}
   }
 
@@ -252,6 +270,17 @@ export class EasSilentLogin {
     if (url === undefined || url === null || url.length === 0) {
       return;
     }
+    if (this.cfg.campus === EasCampus.BENBU) {
+      if (!this.pageReady || !isCurrentBenbuDocument(this.currentPageUrl, url)) return;
+      // 网关切换至服务页时可能只有 hash 变化，不会再次触发主框架加载回调。
+      if (url !== this.currentPageUrl) {
+        this.currentPageUrl = url;
+        if (isConnectedBenbuVpnPage(url)) {
+          this.loginController.notifyPageEnd(url);
+          return;
+        }
+      }
+    }
     if (isCredentialPromptPage(url)) {
       this.prompt(url);
       return;
@@ -266,8 +295,11 @@ export class EasSilentLogin {
       return;
     }
     this.probing = true;
+    const navigation = this.navigation;
     probe.then((raw: string) => {
       this.probing = false;
+      if (this.cfg.campus === EasCampus.BENBU &&
+        (this.done || !this.pageReady || navigation !== this.navigation || this.liveDocumentUrl(url) !== url)) return;
       if (!this.done && this.currentPageUrl === url && raw !== undefined && raw !== null && raw.indexOf(PROMPT_FOUND) >= 0) {
         this.requiresInteraction = true;
         this.fail('credential input');
