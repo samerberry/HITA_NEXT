@@ -18,6 +18,9 @@ import { EasDataProvider } from '../feature/eas/EasDataProvider';
 import { EasApiClient } from '../feature/eas/EasApiClient';
 import { EasCourseScoreItem, EasTermItem } from '../feature/eas/model/EasModels';
 import { ScoreService } from '../feature/eas/ScoreService';
+import { AcademicChange, AcademicChanges } from '../feature/eas/data/AcademicChanges';
+import { AcademicChangeStore } from '../feature/eas/AcademicChangeStore';
+import { AcademicChangesCard } from '../feature/eas/AcademicChangesCard';
 import { ScoreDistribution, ScoreTrend } from '../feature/eas/data/ScoreAnalysis';
 import { ScoreDistributionCard, ScoreTrendCard, scoreBandColor } from '../feature/eas/ScoreCharts';
 import { CourseModeSegment } from '../feature/timetable/views/CourseModeSegment';
@@ -51,6 +54,7 @@ export struct ScorePage {
   @State webCurrentUrl: string = '';
   @State terms: EasTermItem[] = [];
   @State scores: EasCourseScoreItem[] = [];
+  @State private scoreChanges: AcademicChange[] = [];
   @State summary: OfficialScoreSummary = new OfficialScoreSummary();
   @State statistics: LocalScoreStatistics = new LocalScoreStatistics();
   @State private viewIndex: number = 0;
@@ -118,6 +122,7 @@ export struct ScorePage {
 
   private resetResult(): void {
     this.resetCharts();
+    this.scoreChanges = [];
     this.scores = []; this.summary = new OfficialScoreSummary();
     this.statistics = new LocalScoreStatistics();
     this.errorText = ''; this.summaryMessage = ''; this.queried = false;
@@ -238,11 +243,11 @@ export struct ScorePage {
     const session = this.session;
     const term = this.terms[this.termIndex];
     if (session === undefined || term === undefined) { await this.loadTerms(); return; }
+    const generation = ++this.generation;
     if (this.benbuGraduateSession && this.benbuCachedAllScores !== undefined) {
       this.applyBenbuGradeItems(this.benbuCachedAllScores, term, false);
       return;
     }
-    const generation = ++this.generation;
     this.resetResult(); this.loading = true;
     try {
       const result = await this.service.query(session, term, TYPES[this.typeIndex]);
@@ -251,6 +256,7 @@ export struct ScorePage {
       this.statistics = localScoreStatistics(result.items, TYPES[this.typeIndex] !== ScoreTestType.MIDTERM && TYPES[this.typeIndex] !== ScoreTestType.CREDIT);
       this.summaryMessage = result.summaryMessage; this.queried = true;
       this.updateCharts();
+      await this.recordScores(session, term, generation);
     } catch (error) {
       if (generation !== this.generation) return;
       if (this.benbuGraduateSession && error instanceof BenbuGcourseBridgeNeededError) {
@@ -263,8 +269,23 @@ export struct ScorePage {
     }
   }
 
+  private async recordScores(session: EasSession, term: EasTermItem, generation: number): Promise<void> {
+    if (this.demoMode || (!session.stuId && !session.username)) return;
+    const type = TYPES[this.typeIndex];
+    const allTerms = term.name === '全部学期';
+    // 本部研究生的网页可能只提供不分学期的全量表，不可覆盖单学期的比较基线。
+    if (this.benbuGraduateSession && !allTerms && this.scores.length > 0 &&
+      this.scores.every(item => !item.termName.trim())) return;
+    const active = (): boolean => this.generation === generation && this.session === session &&
+      this.terms[this.termIndex] === term && TYPES[this.typeIndex] === type;
+    const changes = await AcademicChangeStore.record(this.getUIContext().getHostContext() as common.Context,
+      session, term, type, AcademicChanges.scores(this.scores, allTerms), active);
+    if (active()) this.scoreChanges = changes;
+  }
+
   private applyBenbuGradeItems(items: EasCourseScoreItem[], term: EasTermItem, fromWeb: boolean): void {
     this.resetCharts();
+    this.scoreChanges = [];
     this.errorText = '';
     try {
       const filtered: BenbuGraduateScores = BenbuGraduateData.filterScoresForTerm(items, term);
@@ -278,6 +299,7 @@ export struct ScorePage {
           (fromWeb ? '已通过网页通道同步研究生成绩' : '教务未提供官方统计');
       }
       this.queried = true;
+      if (fromWeb && this.session) void this.recordScores(this.session, term, this.generation);
     } catch (e) {
       this.scores = [];
       this.summary = new OfficialScoreSummary();
@@ -662,6 +684,10 @@ export struct ScorePage {
               }).width('100%')
             }
             if (this.viewIndex === 0) {
+              if (this.scoreChanges.length > 0) {
+                AcademicChangesCard({ changes: this.scoreChanges,
+                  onOpen: (index: number) => { if (this.scores[index]) void this.details(this.scores[index]); } })
+              }
               this.statisticsCard()
             } else if (this.viewIndex === 1) {
               ScoreDistributionCard({

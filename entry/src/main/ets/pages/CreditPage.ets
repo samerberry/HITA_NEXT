@@ -1,4 +1,7 @@
-import { PlanYear, WeihaiStudyPlan, WeihaiPlanService } from '../feature/credit/WeihaiStudyPlan';
+import { AppliedClaim, PlanYear, WeihaiStudyPlan, WeihaiPlanService } from '../feature/credit/WeihaiStudyPlan';
+import { CreditClaimDialog } from '../feature/credit/CreditClaimDialog';
+import { HitaListRow } from '../common/components/HitaListRow';
+import { TimetableHistoryAccount } from '../feature/timetable/data/TimetableHistoryAccount';
 import { LegacyCourseAttributes } from '../feature/eas/data/EasLegacyCourseCatalogParser';
 import { HitaDesign } from '../common/theme/HitaDesign';
 import { common } from '@kit.AbilityKit';
@@ -36,6 +39,9 @@ export struct CreditPage {
   onClose: () => void = () => {};
   @State manualTarget: number = 0;
   private targetKey: string = '';
+  private claimKey: string = '';
+  @State savingClaim: boolean = false;
+  @State claimRevision: number = 0;
   @State plan: WeihaiStudyPlan | undefined = undefined;
   @State official: boolean = false;
   @State loading: boolean = true;
@@ -100,6 +106,8 @@ export struct CreditPage {
     this.plan = undefined;
     this.manualTarget = 0;
     this.targetKey = '';
+    this.claimKey = '';
+    this.savingClaim = false;
     try {
       const context = this.getUIContext().getHostContext() as common.Context;
       const store = EasSessionStore.getInstance();
@@ -126,7 +134,21 @@ export struct CreditPage {
               plan.notices.push('本机毕业学分目标暂不可用');
             }
           }
-          this.plan = plan;
+          let result = plan;
+          if (plan.scoresReady && plan.outside.length) {
+            try {
+              const key = CreditGoalStore.claimKey(await TimetableHistoryAccount.key(session), plan.profileKey);
+              await this.goalStore.init(context);
+              const claims = await this.goalStore.loadClaims(key);
+              if (generation !== this.generation) return;
+              result = plan.withClaims(claims);
+              this.claimKey = key;
+            } catch (_) {
+              if (generation !== this.generation) return;
+              plan.notices.push('本机课程关联暂不可用');
+            }
+          }
+          this.plan = result;
           this.ready = true;
           return;
         } catch (error) {
@@ -244,6 +266,66 @@ export struct CreditPage {
     } finally {
       if (generation === this.generation) this.groupLoading = this.groupLoading.filter((id: string) => id !== group.id);
     }
+  }
+
+  private async saveClaim(source: string, target: string, generation: number): Promise<void> {
+    const key = this.claimKey;
+    const plan = this.plan;
+    if (this.savingClaim || generation !== this.generation || !key || !plan) throw new Error('方案已更新');
+    this.savingClaim = true;
+    try {
+      const session = await EasSessionStore.getInstance().loadPreferred();
+      if (!session || session.campus !== EasCampus.WEIHAI || session.getStudentType() !== '1' ||
+        CreditGoalStore.claimKey(await TimetableHistoryAccount.key(session), plan.profileKey) !== key ||
+        generation !== this.generation) throw new Error('教务账号已切换');
+      const next = plan.withClaimChange(source, target);
+      const stored = await this.goalStore.loadClaims(key);
+      if (generation !== this.generation || JSON.stringify(stored) !== JSON.stringify(plan.storedClaims)) {
+        throw new Error('方案已更新');
+      }
+      await this.goalStore.saveClaims(key, next.storedClaims);
+      if (generation === this.generation) {
+        this.plan = next;
+        this.claimRevision++;
+      }
+    } finally {
+      if (generation === this.generation) this.savingClaim = false;
+    }
+  }
+
+  private claimCourse(row: EasCourseScoreItem): void {
+    const plan = this.plan;
+    if (!plan || this.savingClaim || !this.claimKey) return;
+    const generation = this.generation;
+    const source = WeihaiStudyPlan.scoreKey(row);
+    this.goalDialog?.close();
+    this.goalDialog = new CustomDialogController({
+      builder: CreditClaimDialog({
+        source: row.courseName + ' · ' + creditNumber(row.credits) + ' 学分',
+        choices: plan.claimTargets(),
+        matched: plan.matched,
+        onPreview: (target: string): number => plan.withClaimChange(source, target).matched,
+        onSave: async (target: string) => { await this.saveClaim(source, target, generation); }
+      }),
+      customStyle: true,
+      autoCancel: false,
+      alignment: DialogAlignment.Center
+    });
+    this.goalDialog.open();
+  }
+
+  private undoClaim(item: AppliedClaim): void {
+    const generation = this.generation;
+    this.getUIContext().showAlertDialog({
+      title: '撤销课程关联？',
+      message: '“' + item.row.courseName + '”将回到未匹配课程中。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '撤销', action: () => {
+        void this.saveClaim(WeihaiStudyPlan.scoreKey(item.row), '', generation).catch(() => {
+          if (generation === this.generation) this.getUIContext().getPromptAction().showToast({ message: '撤销失败，请刷新后重试' });
+        });
+      } }
+    });
   }
 
   private editPlanTarget(): void {
@@ -537,6 +619,9 @@ export struct CreditPage {
             if (plan.passed.has(WeihaiStudyPlan.key(course.code, course.name))) {
               Text('已通过 · ' + plan.passed.get(WeihaiStudyPlan.key(course.code, course.name))?.displayScore())
                 .fontSize(HitaDesign.caption).fontColor($r('app.color.hita_primary'))
+            } else if (plan.recognized.has(WeihaiStudyPlan.key(course.code, course.name))) {
+              Text('已关联 · ' + plan.recognized.get(WeihaiStudyPlan.key(course.code, course.name))?.courseName)
+                .fontSize(HitaDesign.caption).fontColor($r('app.color.hita_primary')).constraintSize({ maxWidth: '50%' })
             }
           }.width('100%')
           Text([course.code, course.termText.split('|')[1], course.property, course.category,
@@ -577,9 +662,27 @@ export struct CreditPage {
     this.section('培养方案', plan.years.length + ' 个学年')
     ForEach(plan.years, (year: PlanYear) => {
       this.planYear(year, plan)
-    }, (year: PlanYear) => year.title)
-    this.planLines('未匹配方案的已通过课程', plan.outside.map((row: EasCourseScoreItem) =>
-      [row.courseName, row.courseCode, creditNumber(row.credits) + ' 学分', row.termName].join(' · ')))
+    }, (year: PlanYear) => year.title + ':' + this.claimRevision)
+    if (plan.outside.length > 0) {
+      this.section('未匹配方案的已通过课程', plan.outside.length + ' 门')
+      Column() {
+        ForEach(plan.outside, (row: EasCourseScoreItem, index: number) => {
+          HitaListRow({ title: row.courseName, showIcon: false, divider: index > 0,
+            subtitle: [row.courseCode, creditNumber(row.credits) + ' 学分', row.termName].filter((s: string) => !!s).join(' · '),
+            value: this.claimKey ? '关联' : '', disabled: this.savingClaim || !this.claimKey, onTap: () => this.claimCourse(row) })
+        }, (row: EasCourseScoreItem, index: number) => index + ':' + WeihaiStudyPlan.scoreKey(row))
+      }.width('100%').backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.cardRadius)
+    }
+    if (plan.applied.length > 0) {
+      this.section('本机手动关联', plan.applied.length + ' 门')
+      Column() {
+        ForEach(plan.applied, (item: AppliedClaim, index: number) => {
+          HitaListRow({ title: item.row.courseName, showIcon: false, divider: index > 0,
+            subtitle: (item.target.key.startsWith('group:') ? '课组 · ' : '课程 · ') + item.target.title,
+            value: '撤销', disabled: this.savingClaim, onTap: () => this.undoClaim(item) })
+        }, (item: AppliedClaim, index: number) => index + ':' + WeihaiStudyPlan.scoreKey(item.row) + ':' + item.target.key)
+      }.width('100%').backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.cardRadius)
+    }
   }
 
   @Builder
@@ -672,7 +775,7 @@ export struct CreditPage {
           } })
           Text(this.plan ? '学分进度' : this.official ? '培养方案完成度' : '学分统计').fontSize(HitaDesign.title).fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.hita_text')).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          HeaderActionButton({ label: '刷新', disabled: this.loading,
+          HeaderActionButton({ label: '刷新', disabled: this.loading || this.savingClaim,
             materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(), onTap: () => this.load() })
             .accessibilityText('刷新学分')
         }.width('100%').height(HEADER_HEIGHT).padding({ left: 16, right: 16 })

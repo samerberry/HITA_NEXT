@@ -23,6 +23,8 @@ export class HomeworkItem {
   courseId: string;
   link: string;
   assessment?: string;
+  // 仅由本机用户设置。0 表示截止时提醒，缺省表示关闭。
+  reminderMinutes?: number;
 
   constructor(id: string, title: string, course: string, dueAt: number, courseId: string, link: string = '') {
     this.id = id;

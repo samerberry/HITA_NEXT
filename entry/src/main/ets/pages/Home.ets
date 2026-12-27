@@ -936,7 +936,18 @@ struct Home {
     try {
       const event: EasEventItem | undefined = await RdbHelper.getInstance().getEventById(id);
       if (event === undefined) {
-        this.getUIContext().getPromptAction().showToast({ message: '这条课程或考试已被删除' }); return;
+        this.getUIContext().getPromptAction().showToast({ message: '这条安排已被删除' }); return;
+      }
+      if (event.type === EasEventType.OTHER && id.startsWith('library-booking-notify-')) {
+        const choice = await this.getUIContext().getPromptAction().showDialog({
+          title: event.name || '图书馆预约',
+          message: EasTimeTools.printDate(event.from) + ' ' + EasTimeTools.printTime(event.from) + ' – ' +
+            EasTimeTools.printTime(event.to) + (event.place ? '\n' + event.place : ''),
+          buttons: [{ text: '关闭', color: $r('app.color.hita_text_secondary') },
+            { text: '打开图书馆', color: $r('app.color.hita_primary') }]
+        });
+        if (choice.index === 1 && this.pageVisible) await this.getUIContext().getRouter().pushUrl({ url: 'pages/ShenzhenLibraryPage' });
+        return;
       }
       if (this.activeSheetVisible) {
         this.closeActiveSheet();
@@ -1288,13 +1299,63 @@ struct Home {
     if (!id || !this.canOpenSheet() || this.currentTimetable === undefined) return;
     const event = this.timetableEvents.find((item: EasEventItem): boolean => item.id === id &&
       (item.timetableId === this.currentTimetable?.id ||
-        (this.timeline !== undefined && (this.currentTab === TAB_TODAY || item.type === EasEventType.EXAM))));
+        (this.timeline !== undefined && (this.currentTab === TAB_TODAY || item.type === EasEventType.EXAM ||
+          item.type === EasEventType.OTHER))));
+    if (event && event.type === EasEventType.OTHER) {
+      void this.showPersonalEvent(event);
+      return;
+    }
     if (event !== undefined && (event.type === EasEventType.CLASS || event.type === EasEventType.EXAM)) {
       this.courseColorEditing = false;
       this.selectedCourse = event;
       this.courseSheetOpen = true;
       this.activeSheetVisible = true;
     }
+  }
+
+  private personalEventOpen: boolean = false;
+
+  private async showPersonalEvent(event: EasEventItem): Promise<void> {
+    if (this.personalEventOpen || !this.pageVisible || event.type !== EasEventType.OTHER) return;
+    this.personalEventOpen = true;
+    const ui = this.getUIContext().getPromptAction();
+    const booking = event.id.startsWith('library-booking-');
+    const details = EasTimeTools.printDate(event.from) + ' ' + EasTimeTools.printTime(event.from) + ' – ' +
+      EasTimeTools.printTime(event.to) + (event.place ? '\n' + event.place : '');
+    try {
+      const answer = await ui.showDialog({
+        title: event.name, message: details,
+        buttons: [{ text: '关闭', color: $r('app.color.hita_text_secondary') },
+          { text: booking ? '打开图书馆' : '编辑日程', color: $r('app.color.hita_primary') },
+          { text: '移除日程', color: $r('app.color.hita_error') }]
+      });
+      if (!this.pageVisible || !this.canOpenSheet()) return;
+      if (answer.index === 1) {
+        this.returningFromCourseEditor = true;
+        try {
+          if (booking) await this.getUIContext().getRouter().pushUrl({ url: 'pages/ShenzhenLibraryPage' });
+          else await this.getUIContext().getRouter().pushUrl({ url: 'pages/AddEventPage',
+            params: { id: event.id, type: 'OTHER', timetableId: event.timetableId } });
+        } catch (_) {
+          this.returningFromCourseEditor = false;
+          ui.showToast({ message: '无法打开，请重试' });
+        }
+      } else if (answer.index === 2) {
+        const confirm = await ui.showDialog({
+          title: '移除“' + event.name + '”？', message: booking ? '仅移除本机日程，馆方预约保留。' : details,
+          buttons: [{ text: '取消', color: $r('app.color.hita_text_secondary') },
+            { text: '移除', color: $r('app.color.hita_error') }]
+        });
+        if (confirm.index !== 1 || !this.pageVisible) return;
+        try {
+          await RdbHelper.getInstance().deleteEvent(event.id, event);
+        } catch (_) {
+          ui.showToast({ message: '日程已变化或无法移除，请刷新核对' });
+        }
+        if (this.pageVisible) await this.refreshSummaries(true);
+      }
+    } catch (_) { /* 对话框通过返回手势关闭。 */ }
+    finally { this.personalEventOpen = false; }
   }
 
   private async confirmSkipCourse(event: EasEventItem): Promise<void> {
@@ -3091,8 +3152,8 @@ struct Home {
         this.importPanelBusy = false;
         this.backupSheetOpen = false;
         this.backupBusy = false;
-        // The exam sheet adds, edits and deletes exams in this timetable; show them once it closes.
-        const examsClosed: boolean = this.academicPanelOpen && this.academicPanelKind === 1;
+        // 考试、学习待办和好友课表都可写入时间表，关闭面板后保留当前查看周。
+        const scheduleClosed = this.academicPanelOpen && [1, 5, 7].includes(this.academicPanelKind);
         this.academicPanelOpen = false;
         this.academicPanelKind = 0;
         this.friendPanelBack = undefined;
@@ -3108,7 +3169,7 @@ struct Home {
         this.calendarExportTimetable = undefined;
         this.finishCourseSheetDismissal();
         this.openPendingLearningTask();
-        if (examsClosed) {
+        if (scheduleClosed) {
           void this.refreshSummaries(true);
         }
       }
@@ -3401,6 +3462,7 @@ struct Home {
         this.linkedTaskSheetVisible = false;
         this.linkedTaskSheetExiting = false;
         this.learningBusy = false;
+        if (this.pageVisible) void this.refreshSummaries(true);
         this.openPendingLearningTask();
       }
     }))
@@ -3982,7 +4044,7 @@ struct Home {
     .clip(true)
     .opacity(1)
     .hitTestBehavior(immersive ? HitTestMode.Transparent : HitTestMode.Default)
-    .onClick(event.type === EasEventType.CLASS || event.type === EasEventType.EXAM ?
+    .onClick(event.type === EasEventType.CLASS || event.type === EasEventType.EXAM || event.type === EasEventType.OTHER ?
       () => this.openEventDetail(event.id) : undefined);
   }
 
@@ -4315,10 +4377,11 @@ struct Home {
             .attributeModifier(new CompatibleMaterialModifier(COLOR_NAV_ACTIVE))
             .flexShrink(0)
             .margin({ left: 8 })
-            .accessibilityText('添加课程或考试')
+            .accessibilityText('添加课程、考试或日程')
             .bindMenu([
               { value: '添加课程', action: () => this.openTimetableEntry(EasEventType.CLASS) },
-              { value: '添加考试', action: () => this.openTimetableEntry(EasEventType.EXAM) }
+              { value: '添加考试', action: () => this.openTimetableEntry(EasEventType.EXAM) },
+              { value: '添加日程', action: () => this.openTimetableEntry(EasEventType.OTHER) }
             ], {
               placement: Placement.BottomRight,
               transition: TransitionEffect.scale({ x: 0.2, y: 0.2,

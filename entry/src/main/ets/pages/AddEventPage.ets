@@ -186,15 +186,16 @@ export struct EventEditorForm {
           this.dayOffset = off;
         }
       }
-      if (this.typeIdx === 1) {
-        this.timeMode = 1;
+      if (this.typeIdx === 1 || this.isNewSchedule()) {
+        if (this.typeIdx === 1) this.timeMode = 1;
         await this.loadCourseTimetable();
-        if (this.sheetMode && this.targetSlot) {
-          if (!this.courseTimetable || !this.weekChoices.includes(this.targetWeek)) {
-            this.loadFailed = true;
-            this.hint = '所选教学周已变化，请重新打开时间表';
-            return;
-          }
+        if ((this.isNewSchedule() || (this.sheetMode && this.targetSlot)) &&
+          (!this.courseTimetable || !this.weekChoices.includes(this.targetWeek))) {
+          this.loadFailed = true;
+          this.hint = '所选教学周已变化，请重新打开时间表';
+          return;
+        }
+        if (this.typeIdx === 1 && this.sheetMode && this.targetSlot) {
           const slot = this.targetSlot;
           this.selectedWeekdays = [slot.weekday];
           this.acceptTime(true, Math.floor(slot.start / 60), slot.start % 60);
@@ -202,7 +203,7 @@ export struct EventEditorForm {
           this.matchClockPeriods();
           this.timeMode = this.fromPeriod > 0 ? 1 : 0;
         }
-        // 时间表的单日与每周模式从同一教学周开始，保存前重读课表时保留用户改选的日期。
+        // 从加号新建的课程和私人日程都以正在查看的周为准。
         if (this.sheetMode && this.courseTimetable && this.weekChoices.includes(this.targetWeek)) {
           const date = CourseDateSelection.weeklyDates(this.courseTimetable, [this.targetWeek], this.selectedWeekdays)[0];
           this.dayOffset = Math.round((date - this.todayBase) / DAY_MS);
@@ -276,6 +277,7 @@ export struct EventEditorForm {
       onAccept: (date: Date) => {
         const selected: Date = new Date(date.getFullYear(), date.getMonth(), date.getDate());
         this.dayOffset = Math.round((selected.getTime() - this.todayBase) / DAY_MS);
+        if (this.isNewSchedule()) this.hint = '';
       }
     });
   }
@@ -317,6 +319,10 @@ export struct EventEditorForm {
   private selectWeekPreset(mode: number): void {
     this.selectedWeeks = this.weekChoices.filter((week: number): boolean =>
       mode === 0 || (mode === 1 && week % 2 === 1) || (mode === 2 && week % 2 === 0));
+  }
+
+  private isNewSchedule(): boolean {
+    return this.sheetMode && this.initialType === EasEventType.OTHER && this.editId.length === 0;
   }
 
   private usesPeriods(): boolean { return this.typeIdx === 1 && this.timeMode === 1; }
@@ -615,7 +621,8 @@ export struct EventEditorForm {
   private pickEndTime(): void { this.pickTime(false); }
 
   private courseMaterialsEnabled(): boolean {
-    return (this.typeIdx === 1 || (this.sheetMode && this.typeIdx === 2)) && CompatibleSheetMaterial.isEnabled();
+    return (this.typeIdx === 1 || (this.sheetMode && (this.typeIdx === 2 || this.typeIdx === 0))) &&
+      CompatibleSheetMaterial.isEnabled();
   }
 
   private editorBackground(): ResourceColor {
@@ -730,6 +737,18 @@ export struct EventEditorForm {
     const rdb: RdbHelper = RdbHelper.getInstance();
     await rdb.init(ctx);
     const base: number = this.todayBase + this.dayOffset * DAY_MS;
+    if (this.isNewSchedule()) {
+      const table = await rdb.getTimetableById(this.timetableId, true);
+      if (!table) {
+        this.loadFailed = true;
+        this.hint = '所选课表已删除，请重新打开时间表';
+        return;
+      }
+      if (base < EasTimetable.mondayMsOf(table.startTime)) {
+        this.hint = BEFORE_TERM_HINT;
+        return;
+      }
+    }
     let ev: EasEventItem = new EasEventItem();
     if (this.editId.length > 0) {
       const existing: EasEventItem | undefined = await rdb.getEventById(this.editId);
@@ -901,6 +920,7 @@ export struct EventEditorForm {
   }
 
   private sheetTitle(): string {
+    if (this.typeIdx === 0) return this.editId.length > 0 ? '编辑日程' : '添加日程';
     if (this.editId.length > 0) {
       return this.typeIdx === 2 ? '编辑考试' : '编辑课程';
     }
@@ -914,6 +934,7 @@ export struct EventEditorForm {
     if (this.typeIdx === 1 && this.targetSlot && this.dateMode === 0 && !this.loading && !this.loadFailed) {
       return this.dateText() + ' · ' + this.startLabel() + '–' + this.endLabel();
     }
+    if (this.typeIdx === 0) return this.courseTimetable?.name || '当前课表';
     return this.typeIdx === 2 ? '考试将添加到当前课表' : '将课程添加到当前课表';
   }
 
@@ -950,6 +971,7 @@ export struct EventEditorForm {
               Text(this.sheetSubtitle())
                 .fontSize(HitaDesign.caption)
                 .fontColor($r('app.color.hita_text_secondary_72809a'))
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                 .margin({ top: 4 })
             }
             .layoutWeight(1)
@@ -967,7 +989,7 @@ export struct EventEditorForm {
               onBack: () => this.getUIContext().getRouter().back()
             })
               .margin({ right: 12 })
-            Text(this.typeIdx === 1 ? this.sheetTitle() : (this.editId.length > 0 ? '编辑事件' : '新建事件'))
+            Text(this.typeIdx === 1 || this.typeIdx === 0 ? this.sheetTitle() : (this.editId.length > 0 ? '编辑事件' : '新建事件'))
               .fontSize(HitaDesign.title)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('app.color.hita_text'))
@@ -1033,6 +1055,10 @@ export struct EventEditorForm {
       .enabled(!this.loading && !this.loadFailed && !this.saving && !this.saved)
 
       Column() {
+        if (this.isNewSchedule() && !this.loading && !this.hint && this.extensionHint()) {
+          Text(this.extensionHint()).fontSize(HitaDesign.caption).width('100%')
+            .fontColor(HitaColors.onSurfaceVariant).margin({ bottom: HitaDesign.spaceXs })
+        }
         if (this.typeIdx === 1 && !this.loading && this.hint.length === 0 &&
           this.courseSaveSummary().length > 0) {
           Text(this.courseSaveSummary())

@@ -63,6 +63,10 @@ function harness() {
     ${slice(home, '  private closeActiveSheet()', '  private requestCalendarExport()')}
   }`;
   const rdb = { getInstance: () => ({
+    deleteEvent: async (id, expected) => {
+      state.writes.push([id, expected]);
+      await state.write();
+    },
     deleteClassOccurrences: async (ids, table) => {
       state.writes.push([ids, table]);
       await state.write();
@@ -71,10 +75,10 @@ function harness() {
   const reminders = { sync: async () => state.syncs.push(page.timetableEvents.map(event => event.id)) };
   const page = new Function('course', 'nextWeek', 'exam', 'context', 'state', 'RdbHelper',
     'EasEventType', 'ClassReminderScheduler', '$r', 'TAB_TIMETABLE', 'TAB_TODAY', 'TIMETABLE_GRID_TOP_PADDING',
-    'TIMETABLE_SLIDE_MS', 'NextClassWidgetService',
+    'TIMETABLE_SLIDE_MS', 'NextClassWidgetService', 'EasTimeTools',
     compile(code) + '; return new Home();')(
-    course, nextWeek, exam, context, state, rdb, { CLASS: 'CLASS', EXAM: 'EXAM' },
-    reminders, value => value, 1, 0, 24, 220, { scheduleRefresh() {} });
+    course, nextWeek, exam, context, state, rdb, { CLASS: 'CLASS', EXAM: 'EXAM', OTHER: 'OTHER' },
+    reminders, value => value, 1, 0, 24, 220, { scheduleRefresh() {} }, { printDate: String, printTime: String });
   page.courseDeleteEffects = { play: async ids => {
     assert.equal(page.courseSheetOpen, false, 'particles must wait for actual sheet dismissal');
     assert.equal(state.writes.length, 1, 'persist before animating');
@@ -84,6 +88,38 @@ function harness() {
   } };
   return { page, state, course, nextWeek, exam };
 }
+
+test('other events open from the timetable, only remove after confirmation, and keep the library reservation', async () => {
+  const { page, state } = harness();
+  const row = { id: 'library-booking-notify-demo', name: '图书馆预约', type: 'OTHER',
+    timetableId: 'table', place: '静音仓', from: 5000, to: 6000 };
+  page.timetableEvents.push(row);
+  page.activeSheetVisible = false;
+  page.courseSheetOpen = false;
+  for (const choice of [0, 1]) {
+    const answers = [2, choice];
+    state.answer = async () => ({ index: answers.shift() });
+    page.openEventDetail(row.id);
+    page.openEventDetail(row.id);
+    await flush();
+    assert.equal(page.courseSheetOpen, false);
+    assert.equal(state.writes.length, choice);
+    assert.match(state.dialogs[0].message, /静音仓/);
+    assert.match(state.dialogs[1].message, /馆方预约保留/);
+  }
+  assert.deepEqual(state.writes, [[row.id, row]]);
+  assert.deepEqual(state.refreshes, [true]);
+});
+
+test('dismissing exams, tasks or friend timetables refreshes the current week without switching tables', () => {
+  for (const kind of [1, 5, 7, 3]) {
+    const { page, state } = harness();
+    page.academicPanelOpen = true;
+    page.academicPanelKind = kind;
+    page.disappear();
+    assert.deepEqual(state.refreshes, kind === 3 ? [] : [true]);
+  }
+});
 
 test('cancel and outside/back dismissal leave the class intact and produce no error toast', async () => {
   for (const reject of [false, true]) {

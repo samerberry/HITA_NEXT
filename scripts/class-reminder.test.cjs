@@ -47,6 +47,86 @@ test('calendar reminder coverage is checked separately for each teaching term', 
   assert.deepEqual(plans.map(p => p.event.id), ['first', 'third']);
 });
 
+function taskAt(h, id, minutes, platform = '') {
+  return { id, title: '模拟提醒', kind: 'HOMEWORK', platform, courseName: '模拟课', completedAt: 0,
+    remindAt: h.start + minutes * minute, dueAt: h.start + (minutes + 60) * minute, notifiedAt: 0 };
+}
+
+test('task and booking agents work independently of timetable options and track edits and removal', async t => {
+  const h = await setup(t);
+  const manual = taskAt(h, 'local', 60);
+  const platform = taskAt(h, 'remote-rain-demo', 30, 'rain');
+  const library = h.event('library-booking-notify-1', 60, { type: 'OTHER', name: '图书馆预约', place: '研讨室' });
+  h.state.bookings = [library, h.event('library-booking-2', 75, { type: 'OTHER' }),
+    h.event('library-booking-notify-3', 50, { type: 'CLASS' }), h.event('private', 100, { type: 'OTHER' })];
+  h.state.tasks = [manual, platform, { ...taskAt(h, 'off', 20), remindAt: 0 },
+    { ...taskAt(h, 'done', 15), completedAt: h.start }];
+  assert.equal((await h.sync()).scheduled, 3);
+  const [remote, booking, local] = h.reqs();
+  assert.equal(remote.wantAgent.parameters.hitaLearningTaskId, platform.id);
+  assert.equal(remote.wantAgent.parameters.hitaReminderEventId, undefined);
+  assert.equal(remote.wantAgent.parameters.hitaReminderFireAt, platform.remindAt);
+  assert.match(remote.content, /模拟课 · 截止/);
+  assert.equal(booking.wantAgent.parameters.hitaReminderEventId, library.id);
+  assert.equal(booking.wantAgent.parameters.hitaReminderFireAt, library.from - 15 * minute);
+  assert.match(booking.content, /15分钟后预约开始.*研讨室/);
+  assert.equal(local.wantAgent.parameters.hitaLearningTaskId, manual.id);
+  await h.sync();
+  assert.equal(h.agentCalls.length, 3);
+  manual.completedAt = h.start;
+  platform.dueAt += 80 * minute;
+  platform.remindAt += 80 * minute;
+  library.place = '自习室';
+  await h.sync();
+  assert.equal(h.reqs().length, 2);
+  assert.ok(h.reqs().some(r => r.wantAgent.parameters.hitaReminderFireAt === platform.remindAt));
+  assert.ok(h.reqs().some(r => r.content.includes('自习室')));
+  h.state.tasks = [];
+  h.state.bookings = [];
+  await h.sync();
+  assert.equal(h.agentRows.size, 0);
+});
+
+test('course, exam, booking and task agents share the same chronological queue and refill vacated slots', async t => {
+  const h = await setup(t);
+  await h.store.saveEnabled(true); await h.store.saveExamEnabled(true);
+  h.state.events = Array.from({ length: 70 }, (_, i) => h.event('c' + i, 120 + i));
+  h.state.events.push(h.event('exam', 80, { type: 'EXAM' }));
+  h.state.tasks = [taskAt(h, 'manual', 2), taskAt(h, 'online', 7, 'grader')];
+  h.state.bookings = [h.event('library-booking-notify-a', 20, { type: 'OTHER' })];
+  await h.sync();
+  assert.equal(h.agentRows.size, 64);
+  assert.deepEqual(h.reqs().slice(0, 4).map(r => r.wantAgent.parameters.hitaReminderFireAt),
+    [2, 5, 7, 20].map(offset => h.start + offset * minute));
+  h.state.tasks.pop();
+  await h.sync();
+  assert.equal(h.agentRows.size, 64);
+  assert.ok(h.reqs().some(r => r.wantAgent.parameters.hitaReminderEventId === 'c60'));
+});
+
+test('reserved task alerts do not repeat in the fallback loop after the OS notification is dismissed', async t => {
+  const h = await setup(t);
+  const { LearningTaskReminders } = h.load('feature/learning/LearningTaskReminders.ets');
+  const manual = taskAt(h, 'manual', 3);
+  h.state.tasks = [manual, taskAt(h, 'remote', 4, 'rain')];
+  await h.sync();
+  h.clock.mock.mockImplementation(() => h.start + 5 * minute);
+  h.agentRows.clear();
+  await h.sync();
+  const reserved = new Set((await h.store.reservations()).map(row => row.key));
+  await LearningTaskReminders.refresh(ctx, reserved);
+  assert.equal(manual.notifiedAt, manual.remindAt);
+  assert.equal(h.published.length, 0);
+  h.state.tasks.push(taskAt(h, 'remote-late', 1, 'rain'));
+  await h.sync(); await h.sync();
+  assert.equal(h.published.length, 1);
+  assert.equal(h.published[0].wantAgent.wants[0].parameters.hitaLearningTaskId, 'remote-late');
+  h.state.tasks = [];
+  await h.sync();
+  assert.equal(h.published.length, 0, 'disconnect must also cancel a catch-up notification');
+  assert.deepEqual(await h.store.reservations(), []);
+});
+
 test('live views start at the reserved agent time for both custom leads and follow the occurrence to its end', async t => {
   const h = await setup(t, true);
   const { COURSE_LIVE_ID: course, EXAM_LIVE_ID: exam } = h.load('feature/timetable/data/ReminderLiveView.ets');

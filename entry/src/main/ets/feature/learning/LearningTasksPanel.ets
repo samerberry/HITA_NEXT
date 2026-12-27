@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { promptAction } from '@kit.ArkUI';
 import { RdbHelper } from '../../common/db/RdbHelper';
 import { LearningContext, LearningTask, LearningTaskKind, LearningTaskRules } from '../../common/model/learning/LearningTask';
 import { EasEventItem, EasTermSubject, newId } from '../../common/model/timetable/TimetableModels';
@@ -6,6 +7,8 @@ import { EasTimeTools } from '../../common/util/EasTimeTools';
 import { ScheduleChangeSignal } from '../../common/util/ScheduleChangeSignal';
 import { HitaDesign } from '../../common/theme/HitaDesign';
 import { CompatibleSheetMaterial } from '../../common/theme/CompatibleSheetMaterial';
+import { CompatiblePickerMaterial } from '../../common/theme/CompatiblePickerMaterial';
+import { ClassReminderScheduler } from '../timetable/data/ClassReminderScheduler';
 import { ImmersiveHeader } from '../../common/components/ImmersiveHeader';
 import { HeaderBackButton } from '../../common/components/HeaderBackButton';
 import { HeaderActionButton } from '../../common/components/HeaderActionButton';
@@ -14,7 +17,7 @@ import { CourseModeSegment } from '../timetable/views/CourseModeSegment';
 import { LearningTaskEditor } from './LearningTaskEditor';
 import { LearningTaskReminders } from './LearningTaskReminders';
 import { HitaListRow } from '../../common/components/HitaListRow';
-import { HomeworkBoard, platformName } from './platform/HomeworkBoard';
+import { HOMEWORK_REMINDER_MINUTES, HomeworkBoard, platformName } from './platform/HomeworkBoard';
 import { HomeworkPlatforms } from './platform/HomeworkPlatforms';
 import { HomeworkService } from './platform/HomeworkService';
 
@@ -306,20 +309,76 @@ export struct LearningTasksPanel {
   }
 
   private async openPlatformTask(task: LearningTask): Promise<void> {
-    if (!HomeworkService.canOpen(task.platform, task.platformLink)) return;
     try {
       const name = platformName(task.platform);
+      const canOpen = HomeworkService.canOpen(task.platform, task.platformLink);
+      const canRemind = task.dueAt > Date.now();
+      const buttons: promptAction.Button[] = [{ text: '关闭', color: $r('app.color.hita_text_secondary') }];
+      if (canRemind) buttons.push({ text: task.remindAt ? '更改提醒' : '设置提醒', color: $r('app.color.hita_primary') });
+      if (canOpen) buttons.push({ text: '打开' + name, color: $r('app.color.hita_primary') });
       const answer = await this.getUIContext().getPromptAction().showDialog({
         title: task.title,
-        message: this.courseLabel(task) + '\n' + this.deadlineText(task),
-        buttons: [{ text: '关闭', color: $r('app.color.hita_text_secondary') },
-          { text: '打开' + name, color: $r('app.color.hita_primary') }]
+        message: this.courseLabel(task) + '\n' + this.deadlineText(task) +
+          (task.remindAt && canRemind ? '\n提醒 · ' + EasTimeTools.printDate(task.remindAt) + ' ' +
+            EasTimeTools.printTime(task.remindAt) : ''),
+        buttons: buttons
       });
-      if (answer.index !== 1 || !this.active) return;
+      if (!this.active || answer.index <= 0) return;
+      if (canRemind && answer.index === 1) {
+        this.pickPlatformReminder(task);
+        return;
+      }
+      if (!canOpen) return;
       await this.getUIContext().getRouter().pushUrl({
         url: 'pages/WebBrowserPage', params: { title: name, url: task.platformLink }
       });
     } catch (_) {}
+  }
+
+  private pickPlatformReminder(task: LearningTask): void {
+    const choices = HOMEWORK_REMINDER_MINUTES.filter(minutes => task.dueAt - minutes * 60000 > Date.now());
+    const labels: string[] = ['不提醒'];
+    for (const minutes of choices) {
+      labels.push(minutes === 0 ? '截止时' : minutes === 1440 ? '提前 1 天' :
+        minutes < 60 ? '提前 ' + minutes + ' 分钟' : '提前 ' + (minutes / 60) + ' 小时');
+    }
+    const current = task.remindAt ? choices.indexOf((task.dueAt - task.remindAt) / 60000) + 1 : 0;
+    this.getUIContext().showTextPickerDialog(CompatiblePickerMaterial.textOptions({
+      range: labels, selected: current, canLoop: false,
+      onAccept: (result: TextPickerResult) => {
+        const index = Number(result.index);
+        if (!Number.isInteger(index) || index < 0 || index > choices.length) return;
+        void this.savePlatformReminder(task, index ? choices[index - 1] : undefined);
+      }
+    }, true));
+  }
+
+  private async savePlatformReminder(task: LearningTask, minutes?: number): Promise<void> {
+    if (!this.active || this.busy) return;
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.setBusy(true);
+    let message = '';
+    try {
+      if (minutes !== undefined && !await ClassReminderScheduler.requestNotification(context)) {
+        message = '请开启通知权限后重试';
+      } else if (this.active) {
+        await HomeworkService.setReminder(task.platform, task.id, task.dueAt, minutes);
+        const result = await ClassReminderScheduler.sync(context);
+        message = result.error || (minutes === undefined ? '提醒已关闭' : '提醒已保存');
+      }
+    } catch (error) {
+      const reason = HomeworkService.reason(error as Error);
+      message = reason === 'busy' ? '正在同步，请稍后重试' : reason === 'changed' ? '作业已更新，请重新打开' :
+        reason === 'time' ? '请选择未来的提醒时间' : '提醒保存失败，请重试';
+    } finally {
+      this.setBusy(false);
+      if (this.active) {
+        await this.load();
+        if (this.active && message) {
+          try { this.getUIContext().getPromptAction().showToast({ message: message }); } catch (_) {}
+        }
+      }
+    }
   }
 
   private courseLabel(task: LearningTask): string {

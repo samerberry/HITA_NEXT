@@ -112,7 +112,8 @@ export class FriendSchedule {
   }
 
   // 以第一张表为网格，逐日排列。各校区作息不同，按绝对时刻比较左闭右开的课次区间。
-  static week(own: SharedTimetable, friends: SharedTimetable[], week: number): FriendSlot[] {
+  static week(own: SharedTimetable, friends: SharedTimetable[], week: number,
+    personal: EasEventItem[] = []): FriendSlot[] {
     const start = monday(own.startMillis) + (week - 1) * WEEK_MILLIS;
     const slots: FriendSlot[] = [];
     for (let day = 1; day <= 7; day++) {
@@ -123,6 +124,21 @@ export class FriendSchedule {
       }
     }
     FriendSchedule.mark(slots, own, start);
+    // 私人日程只遮住本机网格的对应时段，不会进入分享快照或好友详情。
+    for (const row of personal) {
+      if (row.type !== EasEventType.OTHER || row.from >= start + WEEK_MILLIS || row.to <= start) continue;
+      for (let i = 0; i < slots.length; i++) {
+        const slot = slots[i];
+        const previous = slots[i - 1];
+        if (row.from < slot.to && row.to > slot.from && !slot.busy.includes(own.nickname)) {
+          slot.busy.push(own.nickname);
+          slot.details.push(own.nickname + ' · 私人日程');
+        }
+        if (previous && previous.day === slot.day && row.from < slot.from && row.to > previous.to) {
+          slot.busyBefore = true;
+        }
+      }
+    }
     for (const friend of friends) FriendSchedule.mark(slots, friend, start);
     return slots;
   }

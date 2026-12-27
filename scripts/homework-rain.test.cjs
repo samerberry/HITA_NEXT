@@ -285,6 +285,21 @@ test('Rain Classroom keeps different exam sittings while deduplicating the same 
   assert.equal(http.calls.filter(c => c.url === origin + coverPath(42)).length, 1);
 });
 
+test('Rain Classroom keeps an exam identity for reminders after moving from upcoming to chapters', async () => {
+  const end = seconds() + 3600;
+  const before = await rain.read(bind(), mock({
+    [upcoming]: success([exam(77, '阶段测试', { end_time: end })]),
+    [coverPath(77)]: success({ result: { status: 1 } })
+  }));
+  const after = await rain.read(bind(), mock({
+    [treePath(11)]: chapter(leaf(12, { leaf_type: 5, name: '阶段测试', score_deadline: end + 900 })),
+    [infoPath(12)]: biz(77),
+    [coverPath(77)]: success({ result: { status: 2 } })
+  }));
+  assert.equal(after.items[0].id, before.items[0].id);
+  assert.equal(after.items[0].dueAt, (end + 900) * 1000);
+});
+
 test('Rain Classroom recognizes an explicit submitted quiz message but never infers submission from a routine error', async () => {
   const http = mock({
     [treePath(11)]: chapter(leaf(1, { leaf_type: 9, name: '首次' }), leaf(2, { leaf_type: 15, name: '二次' })),

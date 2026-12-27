@@ -3,6 +3,9 @@ import { reminderAgentManager } from '@kit.BackgroundTasksKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { RdbHelper } from '../../../common/db/RdbHelper';
+import { LearningTask } from '../../../common/model/learning/LearningTask';
+import { LearningTaskReminders } from '../../learning/LearningTaskReminders';
 import { EasEventItem, EasEventType } from '../../../common/model/timetable/TimetableModels';
 import { EasTimeTools } from '../../../common/util/EasTimeTools';
 import { CalendarReminderOptions, CalendarSyncStore } from './CalendarSyncStore';
@@ -14,9 +17,11 @@ const GROUP: string = 'hita.timetable';
 const SLOT: notificationManager.SlotType = notificationManager.SlotType.SERVICE_INFORMATION;
 
 interface PlannedReminder {
-  event: EasEventItem;
+  event?: EasEventItem;
+  task?: LearningTask;
   key: string;
   dueAt: number;
+  expiresAt: number;
   title: string;
   revision: string;
 }
@@ -83,11 +88,34 @@ export class ClassReminderScheduler {
       if (legacy.has(key) || (!exam && legacy.has(oldKey))) continue;
       const dueAt = event.from - minutes * 60000;
       const title = event.name && event.name !== 'NULL' ? event.name : (exam ? '考试提醒' : '课程提醒');
-      plans.push({ event, key, dueAt, title,
+      plans.push({ event, key, dueAt, expiresAt: event.from, title,
         // Replace future reservations from older builds which used the quiet content slot.
         revision: JSON.stringify([dueAt.toString(), title, event.place, EasTimeTools.printTime(event.from), SLOT.toString()]) });
     }
-    return plans.sort((a: PlannedReminder, b: PlannedReminder): number => a.dueAt - b.dueAt || a.event.from - b.event.from);
+    return plans;
+  }
+
+  // 学习待办和主动开启提醒的图书馆预约跨课表生效，不依赖课程/考试提醒开关。
+  private static async personalPlans(context: common.UIAbilityContext, plans: PlannedReminder[]): Promise<void> {
+    const rdb = RdbHelper.getInstance();
+    await rdb.init(context);
+    const now = Date.now();
+    for (const event of await rdb.getUpcomingLibraryReminders(now)) {
+      if (event.type !== EasEventType.OTHER || !event.id.startsWith('library-booking-notify-') ||
+        !Number.isFinite(event.from) || event.from <= now) continue;
+      const dueAt = event.from - 15 * 60000;
+      const title = event.name || '图书馆预约';
+      plans.push({ event, key: 'BOOKING:' + event.id + ':' + event.from.toString(), dueAt, expiresAt: event.from,
+        title, revision: JSON.stringify([title, event.place, event.timetableId, EasTimeTools.printTime(event.from)]) });
+    }
+    for (const task of await rdb.getLearningTasks(true)) {
+      if (task.completedAt > 0 || !(task.remindAt > 0) || (task.notifiedAt === task.remindAt && task.remindAt > now) ||
+        task.remindAt + 86400000 <= now) continue;
+      if (task.platform && task.remindAt < task.dueAt && task.dueAt <= now) continue;
+      const text = LearningTaskReminders.text(task);
+      plans.push({ task, key: LearningTaskReminders.key(task), dueAt: task.remindAt,
+        expiresAt: task.remindAt + 86400000, title: task.title, revision: JSON.stringify([task.title, text]) });
+    }
   }
 
   private static async reconcile(context: common.UIAbilityContext, result: ClassReminderSyncResult): Promise<void> {
@@ -97,16 +125,26 @@ export class ClassReminderScheduler {
     const blocks: EasEventItem[] = options.classes || options.exams ? await selectedReminderBlocks(context) : [];
     await ReminderLiveScheduler.sync(context, blocks, options);
     const saved = await store.reservations();
-    if (!options.classes && !options.exams && saved.length === 0) return;
     const plans = await ClassReminderScheduler.plans(context, store, options, blocks);
+    await ClassReminderScheduler.personalPlans(context, plans);
+    if (plans.length === 0 && saved.length === 0 && !options.classes && !options.exams) return;
+    plans.sort((a: PlannedReminder, b: PlannedReminder): number => a.dueAt - b.dueAt || a.expiresAt - b.expiresAt);
     const active = await reminderAgentManager.getAllValidReminders();
     const owned = active.filter((r: reminderAgentManager.ReminderInfo): boolean => r.reminderReq.groupId === GROUP);
     const now = Date.now();
     const enabledKeys = new Set<string>(plans.map((p: PlannedReminder): string => p.key));
     const history = new Map<string, number>();
     const liveTimes = new Map<string, number>();
+    const immediate = new Map<string, number>();
     // A dismissed notification disappears from the OS inventory. Keep its firing time until the event starts.
     for (const row of saved) {
+      if (row.alertId !== undefined) {
+        if (enabledKeys.has(row.key)) immediate.set(row.key, row.alertId);
+        else {
+          try { await notificationManager.cancel(row.alertId); } catch (_) {}
+        }
+      }
+      if ((row.key.startsWith('TASK:') || row.key.startsWith('BOOKING:')) && !enabledKeys.has(row.key)) continue;
       if (row.fireAt <= now && Number(row.key.substring(row.key.lastIndexOf(':') + 1)) > now) history.set(row.key, row.fireAt);
     }
     let displayed = 0;
@@ -123,12 +161,13 @@ export class ClassReminderScheduler {
     const quota = 64;
     const capacity = Math.max(0, quota - (active.length - owned.length) - displayed);
     const unhandled = plans.filter((p: PlannedReminder): boolean => !history.has(p.key));
-    const due = unhandled.filter((p: PlannedReminder): boolean => p.dueAt <= now);
+    // 未排入系统队列的手动提醒由 LearningTaskReminders 自行补发并写回通知时间。
+    const due = unhandled.filter((p: PlannedReminder): boolean => p.dueAt <= now && (!p.task || !!p.task.platform));
     const window = unhandled.filter((p: PlannedReminder): boolean => p.dueAt > now).slice(0, capacity);
     const wanted = new Map<string, PlannedReminder>();
     window.forEach((p: PlannedReminder): void => { wanted.set(p.key, p); });
     const pending = new Map<string, number>();
-    const notificationIds = new Set<number>();
+    const notificationIds = new Set<number>(Array.from(immediate.values()));
     active.forEach((r: reminderAgentManager.ReminderInfo): void => {
       if (r.reminderReq.notificationId !== undefined) notificationIds.add(r.reminderReq.notificationId);
     });
@@ -158,8 +197,9 @@ export class ClassReminderScheduler {
       }
       // Calendar agents require a future date. An event first seen inside its lead window is already due.
       for (const plan of due) {
-        if (plan.event.from <= Date.now() || history.has(plan.key)) continue;
-        await ClassReminderScheduler.publishDue(context, plan, notificationIds);
+        if (plan.expiresAt <= Date.now() || history.has(plan.key)) continue;
+        const alertId = await ClassReminderScheduler.publishDue(context, plan, notificationIds);
+        if (plan.task || plan.event?.type === EasEventType.OTHER) immediate.set(plan.key, alertId);
         history.set(plan.key, Date.now());
       }
       for (const plan of window) {
@@ -172,21 +212,37 @@ export class ClassReminderScheduler {
           pending.set(plan.key, fireAt);
           liveTimes.set(plan.key, fireAt);
         }
-        if (result.scheduled === 0) result.nextFire = EasTimeTools.printTime(fireAt);
+        if (!result.nextFire && plan.event?.type === EasEventType.CLASS) result.nextFire = EasTimeTools.printTime(fireAt);
         result.scheduled++;
       }
     } finally {
       liveTimes.forEach((at: number, key: string): void => { history.set(key, at); });
       const rows: AgentReservation[] = [];
-      history.forEach((fireAt: number, key: string): void => { rows.push({ key, fireAt }); });
+      history.forEach((fireAt: number, key: string): void => { rows.push({ key, fireAt, alertId: immediate.get(key) }); });
       if (JSON.stringify(rows) !== JSON.stringify(saved)) await store.saveReservations(rows);
     }
   }
 
-  private static content(event: EasEventItem, at: number): string {
+  private static content(plan: PlannedReminder, at: number): string {
+    if (plan.task) return LearningTaskReminders.text(plan.task);
+    const event = plan.event;
+    if (!event) return plan.title;
     const minutes = Math.max(1, Math.ceil((event.from - at) / 60000));
-    return minutes.toString() + (event.type === EasEventType.EXAM ? '分钟后考试 · ' : '分钟后上课 · ') +
+    const action = event.type === EasEventType.OTHER ? '分钟后预约开始 · ' :
+      event.type === EasEventType.EXAM ? '分钟后考试 · ' : '分钟后上课 · ';
+    return minutes.toString() + action +
       EasTimeTools.printTime(event.from) + ' · ' + (event.place || '地点待定');
+  }
+
+  private static parameters(plan: PlannedReminder): Record<string, Object> {
+    const params: Record<string, Object> = {};
+    if (plan.task) {
+      params['hitaLearningTaskId'] = plan.task.id;
+    } else if (plan.event) {
+      params['hitaReminderEventId'] = plan.event.id;
+      params['hitaReminderTimetableId'] = plan.event.timetableId;
+    }
+    return params;
   }
 
   private static notificationId(key: string, notificationIds: Set<number>): number {
@@ -199,39 +255,41 @@ export class ClassReminderScheduler {
   }
 
   private static async publishDue(context: common.UIAbilityContext, plan: PlannedReminder,
-    ids: Set<number>): Promise<void> {
-    const event = plan.event;
+    ids: Set<number>): Promise<number> {
     const id = ClassReminderScheduler.notificationId(plan.key, ids);
     const target = await wantAgent.getWantAgent({
       wants: [{ bundleName: context.abilityInfo.bundleName, abilityName: context.abilityInfo.name,
-        parameters: { hitaReminderEventId: event.id, hitaReminderTimetableId: event.timetableId } }],
+        parameters: ClassReminderScheduler.parameters(plan) }],
       operationType: wantAgent.OperationType.START_ABILITY, requestCode: id,
       wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
     });
     await notificationManager.publish({ id, notificationSlotType: SLOT, tapDismissed: true, isAlertOnce: true,
-      autoDeletedTime: event.from, wantAgent: target, content: {
+      autoDeletedTime: plan.expiresAt, wantAgent: target, content: {
         notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
-        normal: { title: plan.title, text: ClassReminderScheduler.content(event, Date.now()) }
+        normal: { title: plan.title, text: ClassReminderScheduler.content(plan, Date.now()) }
       } });
+    return id;
   }
 
   private static request(context: common.UIAbilityContext, plan: PlannedReminder,
     fireAt: number, notificationIds: Set<number>): reminderAgentManager.ReminderRequestCalendar {
-    const event = plan.event;
     const d = new Date(fireAt);
-    const content = ClassReminderScheduler.content(event, fireAt);
+    const content = ClassReminderScheduler.content(plan, fireAt);
+    const params = ClassReminderScheduler.parameters(plan);
+    params['hitaReminderKey'] = plan.key;
+    params['hitaReminderFireAt'] = fireAt;
+    params['hitaReminderRevision'] = plan.revision;
     return {
       reminderType: reminderAgentManager.ReminderType.REMINDER_TYPE_CALENDAR,
       dateTime: { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate(),
         hour: d.getHours(), minute: d.getMinutes(), second: d.getSeconds() },
       groupId: GROUP, notificationId: ClassReminderScheduler.notificationId(plan.key, notificationIds), slotType: SLOT,
       // Zero selects the system notification tone and respects the user's service-slot settings.
-      ringDuration: 0, snoozeTimes: 0, tapDismissed: true, autoDeletedTime: event.from,
+      ringDuration: 0, snoozeTimes: 0, tapDismissed: true, autoDeletedTime: plan.expiresAt,
       title: plan.title, content: content, expiredContent: content,
       actionButton: [{ title: '关闭', type: reminderAgentManager.ActionButtonType.ACTION_BUTTON_TYPE_CLOSE }],
       wantAgent: { pkgName: context.abilityInfo.bundleName, abilityName: context.abilityInfo.name,
-        parameters: { hitaReminderEventId: event.id, hitaReminderTimetableId: event.timetableId,
-          hitaReminderKey: plan.key, hitaReminderFireAt: fireAt, hitaReminderRevision: plan.revision } }
+        parameters: params }
     };
   }
 }

@@ -21,6 +21,126 @@ function load(file, overrides = {}, cache = new Map()) {
 }
 const { LearningTask, LearningContext, LearningTaskRules: rules } = load('common/model/learning/LearningTask.ets');
 const now = new Date(2026, 9, 27, 14, 0).getTime();
+
+const { TaskRecognition } = load('feature/learning/TaskRecognition.ets');
+const { EasTimetable } = load('common/model/timetable/TimetableModels.ets');
+const localTime = (day, hour = 0, minute = 0) => new Date(2026, 11, day, hour, minute).getTime();
+const scan = (text, table) => TaskRecognition.scan(text, localTime(27, 10), table);
+
+test('OCR keeps deadline lines with their titles and separates notices without inferring an extra task from the status bar', () => {
+  const rows = scan('10:56\n数据结构作业\n截止时间：2027 年 1 月 6 日 20:30\n小组自习 明天 14:00-15:00 地点：A302');
+  assert.deepEqual(rows.map(r => [r.title, r.dueAt, r.until, r.place]), [
+    ['数据结构作业', localTime(37, 20, 30), 0, ''],
+    ['小组自习', localTime(28, 14), localTime(28, 15), 'A302']
+  ]);
+  assert.equal(rows[0].source.includes('自习'), false);
+  assert.equal(scan('通知\n @全体成员').length, 0);
+  assert.equal(scan('2027年1月6日\n20:30\n数据结构作业')[0].title, '数据结构作业');
+});
+
+test('a shared study invitation creates a private preview for its actual date, excluding the room lookup time', () => {
+  const rows = scan('一起自习 2027/1/3 14:00–15:50 地点：正心楼203\n空教室查询于 12/27 09:45，未预约');
+  assert.equal(rows.length, 1);
+  const e = rows[0].asEvent('my timetable');
+  assert.deepEqual([e.name, e.place, e.type, e.from, e.to, e.timetableId],
+    ['一起自习', '正心楼203', 'OTHER', localTime(34, 14), localTime(34, 15, 50), 'my timetable']);
+  assert.notEqual(rows[0].asEvent('my timetable').id, e.id);
+});
+
+test('weekday, Chinese time, day-only and month rollover stay local and repeated lines are collapsed', () => {
+  const rows = scan('班会\n地点：正心楼203 时间：下周四下午两点至四点；明晚八点半截止 交报告\n明晚八点半截止 交报告\n01-08 读书会');
+  assert.equal(rows.length, 3);
+  assert.deepEqual([rows[0].title, rows[0].dueAt, rows[0].until, rows[0].place],
+    ['班会', localTime(31, 14), localTime(31, 16), '正心楼203']);
+  assert.equal(rows[1].dueAt, localTime(28, 20, 30));
+  assert.equal(rows[2].dueAt, localTime(39));
+  assert.equal(rows[2].allDay, true);
+  assert.equal(scan('今晚 23:59 前完成第 1.2 章')[0].dueAt, localTime(27, 23, 59));
+});
+
+test('absolute dates, numbered notices, a rescheduled event and invalid times do not silently roll forward', () => {
+  const numbered = scan('1.12月28日15:00提交作业\n2.12月30日19:00开会');
+  assert.deepEqual(numbered.map(r => [r.title, r.dueAt]), [['提交作业', localTime(28, 15)], ['开会', localTime(30, 19)]]);
+  const moved = scan('高数 从12月27日 9:00调整至12月29日 9:00')[0];
+  assert.deepEqual([moved.title, moved.dueAt], ['高数', localTime(29, 9)]);
+  for (const input of ['提交作业', '2027-02-29 14:20 开会', '明天 26:00 上课', '明天或后天交作业', '今晚十二点截止']) {
+    const row = scan(input)[0];
+    assert.ok(row.warning, input);
+    assert.equal(row.dueAt, 0, input);
+    assert.equal(row.until, 0);
+  }
+  assert.equal(scan('明天 15:00-13:00 班会')[0].until, 0);
+  assert.ok(scan('昨天 9:00 答辩')[0].warning);
+});
+
+test('week numbers resolve against the selected timetable only and require valid periods', () => {
+  const sheet = Object.assign(new EasTimetable(), {
+    startTime: localTime(21), endTime: localTime(35) - 1,
+    scheduleStructure: [{ from: { hour: 8, minute: 5 } }, { to: { hour: 9, minute: 50 } }]
+  });
+  const text = '第2周周二 第1-2节 大物实验';
+  const row = scan(text, sheet)[0];
+  assert.deepEqual([row.title, row.dueAt, row.until], ['大物实验', localTime(29, 8, 5), localTime(29, 9, 50)]);
+  assert.equal(scan(text)[0].dueAt, 0);
+  assert.equal(scan('第3周周一 第1-2节 实验', sheet)[0].dueAt, 0);
+  assert.equal(scan('明天第3-4节 实验', sheet)[0].dueAt, 0);
+});
+
+test('recognition preserves the source, existing associations and reminder offset without modifying the original draft', () => {
+  const data = new LearningContext();
+  const sheet = { id: 'autumn' };
+  data.subjects.push({ name: '高数', timetableId: 'autumn', id: '1', code: 'MA' },
+    { name: '高数', timetableId: 'spring', id: '2', code: 'MA' });
+  const row = scan('高数 明天 15:00 截止')[0];
+  const base = Object.assign(new LearningTask(), { note: 'memo', dueAt: localTime(29, 9), remindAt: localTime(29, 8) });
+  const draft = TaskRecognition.fill(row, base, data, sheet);
+  assert.deepEqual([draft.courseCode, draft.subjectId, draft.timetableId, draft.remindAt, draft.note],
+    ['MA', '1', 'autumn', localTime(28, 14), 'memo\n' + row.source]);
+  assert.equal(base.subjectId, '');
+  assert.equal(TaskRecognition.fill(row, base, data).subjectId, '');
+  assert.equal(TaskRecognition.fill(row, task({ subjectId: 'user-choice' }), data, sheet).subjectId, 'user-choice');
+  assert.equal(TaskRecognition.fill(row, { ...base, kind: 'OTHER' }, data, sheet).subjectId, '');
+});
+
+test('the local photo reader processes one URI and closes every resource on OCR failure, success and cancellation', async () => {
+  const calls = [];
+  let cancel = false;
+  let fail = true;
+  const { TaskPhotoReader } = load('feature/learning/TaskPhotoReader.ets', {
+    '@kit.MediaLibraryKit': { photoAccessHelper: {
+      PhotoSelectOptions: class {}, PhotoViewMIMETypes: { IMAGE_TYPE: 'image' },
+      PhotoViewPicker: class {
+        async select(options) {
+          assert.deepEqual([options.maxSelectNumber, options.MIMEType], [1, 'image']);
+          return { photoUris: cancel ? [] : ['photo'] };
+        }
+      }
+    }},
+    '@kit.CoreFileKit': { fileIo: { OpenMode: { READ_ONLY: 0 },
+      async open(uri) { calls.push(uri); return { fd: 7 }; }, async close() { calls.push('close'); } } },
+    '@kit.ImageKit': { image: { PixelMapFormat: { RGBA_8888: 1 }, createImageSource: fd => ({
+      getImageInfo: async () => ({ size: { width: 4000, height: 2000 } }),
+      createPixelMap: async options => {
+        calls.push(options.desiredSize);
+        return { release: async () => calls.push('pixels') };
+      },
+      release: async () => calls.push('image')
+    }) } },
+    '../../common/util/ImageOrientation': { ImageOrientation: { orientation: () => 1, applyOrientation: () => {} } },
+    '@kit.CoreVisionKit': { textRecognition: { init: async () => true,
+      recognizeText: async () => { if (fail) throw new Error('OCR failed'); return { value: '  读书会  ' }; },
+      release: async () => calls.push('ocr') } }
+  });
+  const expected = ['photo', { width: 3200, height: 1600 }, 'ocr', 'pixels', 'image', 'close'];
+  await assert.rejects(TaskPhotoReader.pick(), /识别失败/);
+  assert.deepEqual(calls.splice(0), expected);
+  fail = false;
+  assert.equal(await TaskPhotoReader.pick(), '读书会');
+  assert.deepEqual(calls.splice(0), expected);
+  cancel = true;
+  assert.equal(await TaskPhotoReader.pick(), '');
+  assert.deepEqual(calls, []);
+});
 const task = values => Object.assign(new LearningTask(), { title: 'Exercises', timetableId: 'term', subjectId: 'math', courseName: 'Math' }, values);
 
 test('a saved all-day reminder stays readable after a time-zone change; only saving enforces the deadline rule', () => {

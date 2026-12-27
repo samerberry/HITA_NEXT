@@ -4,7 +4,7 @@ import { RdbHelper } from '../../common/db/RdbHelper';
 import { LearningTask, LearningTaskKind, LearningTaskRules } from '../../common/model/learning/LearningTask';
 import { EasTimeTools } from '../../common/util/EasTimeTools';
 
-/** Uses the existing in-process reminder loop; no promise of delivery after process termination. */
+/** 代理提醒优先。手动待办未排入系统队列时，运行中的应用补发一次。 */
 export class LearningTaskReminders {
   private static published: Map<string, number> = new Map<string, number>();
 
@@ -19,7 +19,20 @@ export class LearningTaskReminders {
     LearningTaskReminders.published.delete(taskId);
   }
 
-  static async refresh(context: common.UIAbilityContext): Promise<void> {
+  static key(task: LearningTask): string {
+    // 代理记录保留至手动待办过期，通知被用户划走也不再补发。
+    return 'TASK:' + task.id + ':' + (task.remindAt + 86400000).toString();
+  }
+
+  static text(task: LearningTask): string {
+    const course = task.kind === LearningTaskKind.OTHER ? '其他待办' :
+      task.kind === LearningTaskKind.REVIEW ? task.examName : task.courseName;
+    const label = course || LearningTaskRules.kindLabel(task.kind);
+    return label + (task.dueAt > 0 ? ' · 截止 ' + EasTimeTools.printDate(task.dueAt) +
+      (task.allDay ? '' : ' ' + EasTimeTools.printTime(task.dueAt)) : '');
+  }
+
+  static async refresh(context: common.UIAbilityContext, reserved: Set<string> = new Set<string>()): Promise<void> {
     const rdb: RdbHelper = RdbHelper.getInstance();
     const tasks: LearningTask[] = await rdb.getLearningTasks();
     for (const id of Array.from(LearningTaskReminders.published.keys())) {
@@ -31,6 +44,10 @@ export class LearningTaskReminders {
     if (!(await notificationManager.isNotificationEnabled())) return;
     for (const task of tasks) {
       if (!LearningTaskRules.reminderDue(task, Date.now())) continue;
+      if (reserved.has(LearningTaskReminders.key(task))) {
+        await rdb.markLearningTaskNotified(task.id, task.remindAt);
+        continue;
+      }
       try {
         // A completion/delete during asynchronous notification setup must not resurrect an alert.
         const current: LearningTask | undefined = (await rdb.getLearningTasks()).find(item => item.id === task.id);
@@ -46,10 +63,7 @@ export class LearningTaskReminders {
           id: id, notificationSlotType: notificationManager.SlotType.SOCIAL_COMMUNICATION,
           tapDismissed: true, isAlertOnce: true, wantAgent: agent,
           content: { notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
-            normal: { title: task.title, text: (task.kind === LearningTaskKind.OTHER ? '其他待办' :
-              task.kind === LearningTaskKind.REVIEW ? task.examName : task.courseName) +
-              (task.dueAt > 0 ? ' · 截止 ' + EasTimeTools.printDate(task.dueAt) +
-                (task.allDay ? '' : ' ' + EasTimeTools.printTime(task.dueAt)) : '') } }
+            normal: { title: task.title, text: LearningTaskReminders.text(task) } }
         });
         LearningTaskReminders.published.set(task.id, task.remindAt);
         const latest: LearningTask | undefined = (await rdb.getLearningTasks()).find(item => item.id === task.id);

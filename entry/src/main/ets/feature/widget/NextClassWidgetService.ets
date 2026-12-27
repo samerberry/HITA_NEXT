@@ -93,7 +93,8 @@ export class NextClassWidgetService {
       snapshot.examJson = WidgetAgenda.exams(await rdb.getUpcomingExams(now), now);
     } catch (_) { hilog.warn(0x0000, 'NextClassWidget', 'exam list unavailable'); }
     try {
-      snapshot.taskJson = WidgetAgenda.tasks(await rdb.getLearningTasks());
+      // 与“今日”使用同一份本地平台摘要，卡片进程不读取平台会话或发起同步。
+      snapshot.taskJson = WidgetAgenda.tasks(await rdb.getLearningTasks(true));
     } catch (_) { hilog.warn(0x0000, 'NextClassWidget', 'task list unavailable'); }
     return snapshot;
   }

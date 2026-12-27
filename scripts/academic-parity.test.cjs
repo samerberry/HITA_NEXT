@@ -189,6 +189,41 @@ test('changing term/type discards old in-flight results and failures; leaving pa
   assert.equal(page.queried, false); assert.equal(page.scores.length, 0);
 });
 
+test('only the active score query can publish change details, and a failed query preserves the baseline', async t => {
+  const { AcademicChangeStore } = load('feature/eas/AcademicChangeStore.ets');
+  const { ScorePage } = load('pages/ScorePage.ets');
+  const original = AcademicChangeStore.record;
+  t.after(() => { AcademicChangeStore.record = original; });
+  const page = new ScorePage();
+  page.getUIContext = () => ({ getHostContext: () => ({}) });
+  page.session = Object.assign(session(C.SHENZHEN), { stuId: 'test-account' });
+  page.terms = [term];
+  const old = deferred();
+  const types = [];
+  const started = deferred();
+  AcademicChangeStore.record = async (ctx, owner, selected, type, readings) => {
+    types.push(type);
+    assert.equal(selected, term);
+    assert.equal(readings[0].value, '90');
+    if (type === T.NORMAL) { started.resolve(); return old.promise; }
+    return [{ label: '新成绩', detail: '90' }];
+  };
+  const result = new ScoreQueryResult();
+  result.items = [grade('90', 3)];
+  page.service = { query: async () => result };
+  const first = page.queryReal();
+  await started.promise;
+  page.typeIndex = 1;
+  await page.queryReal();
+  old.resolve([{ label: '成绩更正', detail: '50 → 90' }]);
+  await first;
+  assert.deepEqual(page.scoreChanges, [{ label: '新成绩', detail: '90' }]);
+  page.service = { query: async () => { throw new Error('offline'); } };
+  await page.queryReal();
+  assert.deepEqual(page.scoreChanges, []);
+  assert.deepEqual(types, [T.NORMAL, T.MIDTERM]);
+});
+
 test('score errors never reveal raw server content or internal paths', () => {
   assert.doesNotMatch(scores.scoreErrorMessage('HTTP 500 private/path user=abc'), /private|abc|500/);
   assert.match(scores.scoreErrorMessage('教务会话已失效，请重新登录'), /重新登录/);

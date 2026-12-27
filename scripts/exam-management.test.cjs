@@ -839,6 +839,41 @@ test('partial exam results never claim there are no exams or that the query comp
   }
 });
 
+test('the change list uses only complete exam queries and opens the synced event with its review link', async () => {
+  const pending = remoteExam({ courseCode: 'D02', courseName: '待定场次', examDate: '', examTime: '' });
+  let partial = true;
+  let updates = 0;
+  class Provider {
+    async getExamTerms() { return [term]; }
+    async getExamResult() { return { items: [pending, remoteExam()], failedTypes: partial ? ['补考'] : [] }; }
+  }
+  const { page, calls } = setup([], {
+    EasDataProvider: Provider,
+    '../feature/eas/AcademicChangeStore': { AcademicChangeStore: { async record(ctx, session, selected, kind, rows) {
+      updates++;
+      assert.equal(kind, 'EXAM');
+      assert.equal(selected, term);
+      assert.equal(rows.length, 2);
+      return [{ index: 0 }, { index: 1 }];
+    } } }
+  });
+  page.session = examSession('BENBU');
+  await page.queryEasExams();
+  assert.equal(updates, 0);
+  assert.deepEqual(page.examChanges, []);
+  partial = false;
+  await page.queryEasExams();
+  assert.equal(updates, 1);
+  assert.equal(page.examChanges.length, 2);
+  page.openChangedExam(0);
+  assert.equal(page.selectedRemote, pending);
+  page.resetSheetState();
+  page.openChangedExam(1);
+  assert.equal(page.examSheetMode, 1);
+  assert.ok(calls.syncs.some(sync => sync.exams.find(event => event.id === page.selectedExam.id)));
+  assert.equal(page.selectedExam.timetableId, 'current');
+});
+
 test('late exam requests cannot replace results or dismiss loading after leaving and starting a new query', async () => {
   let finishOld;
   let finishNew;

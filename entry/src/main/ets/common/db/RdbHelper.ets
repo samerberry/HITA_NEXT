@@ -1534,6 +1534,31 @@ export class RdbHelper {
     return RdbHelper.readRows(await this.s().query(predicate), RdbHelper.eventMapper, true);
   }
 
+  async getUpcomingLibraryReminders(now: number): Promise<EasEventItem[]> {
+    const predicate = new relationalStore.RdbPredicates('events').equalTo('type', EasEventType.OTHER)
+      .greaterThan('fromTime', now).orderByAsc('fromTime');
+    return RdbHelper.readRows(await this.s().query(predicate), RdbHelper.eventMapper, true)
+      .filter(event => event.id.startsWith('library-booking-notify-'));
+  }
+
+  /** 自习邀请和识别草稿只能新增私人日程。在写入时复查课表与时段，避免重复点击或并发改课。 */
+  async addPersonalEvent(event: EasEventItem): Promise<void> {
+    if (event.type !== EasEventType.OTHER || !event.timetableId || !event.name.trim() ||
+      !Number.isSafeInteger(event.from) || !Number.isSafeInteger(event.to) || event.from >= event.to ||
+      event.to <= Date.now()) throw new Error('请选择有效的日程时间');
+    await this.writeTransaction(async (tx: relationalStore.Transaction): Promise<void> => {
+      const table = RdbHelper.firstRow(await tx.query(new relationalStore.RdbPredicates('timetable')
+        .equalTo('id', event.timetableId)), RdbHelper.timetableMapper, true);
+      if (!table || event.from < table.startTime) throw new Error('请检查所选课表和日期');
+      const events = RdbHelper.readRows(await tx.query(new relationalStore.RdbPredicates('events')
+        .equalTo('timetableId', event.timetableId).greaterThan('toTime', event.from)), RdbHelper.eventMapper, true);
+      const conflict = events.find(row => row.type !== EasEventType.TAG && row.from < event.to);
+      if (conflict) throw new Error('与“' + conflict.name + '”时间重叠');
+      if (await tx.insert('events', RdbHelper.eventValues(event)) < 0) throw new Error('添加日程失败');
+      await RdbHelper.coverEvent(tx, event);
+    });
+  }
+
   /** 某课表全部事件（对应 getEventsOfTimetableSync）。 */
   async getEventsOfTimetable(timetableId: string, strict: boolean = false): Promise<EasEventItem[]> {
     const pred: relationalStore.RdbPredicates = new relationalStore.RdbPredicates('events');
@@ -1576,10 +1601,14 @@ export class RdbHelper {
   }
 
   /** 删除单条事件。 */
-  async deleteEvent(id: string): Promise<void> {
+  async deleteEvent(id: string, expected?: EasEventItem): Promise<void> {
     await this.writeTransaction(async (tx: relationalStore.Transaction): Promise<void> => {
       const pred = new relationalStore.RdbPredicates('events').equalTo('id', id);
       const event = RdbHelper.firstRow(await tx.query(pred), RdbHelper.eventMapper, true);
+      if (expected && (!event || expected.id !== id || expected.timetableId !== event.timetableId ||
+        expected.type !== event.type || expected.name !== event.name || expected.place !== event.place ||
+        expected.teacher !== event.teacher || expected.subjectId !== event.subjectId ||
+        expected.from !== event.from || expected.to !== event.to)) throw new Error('日程已变更，请刷新后重试');
       if (event?.type === EasEventType.CLASS) await this.recordHistory(tx, event.timetableId, '删除课次前');
       await tx.delete(pred);
     });

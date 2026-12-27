@@ -12,6 +12,8 @@ const RESERVATIONS_KEY: string = 'timetable_agent_reservations';
 export interface AgentReservation {
   key: string;
   fireAt: number;
+  // 首次同步时已进入提醒窗口，由应用立即发送的本地通知。
+  alertId?: number;
 }
 
 export class ClassReminderStore {

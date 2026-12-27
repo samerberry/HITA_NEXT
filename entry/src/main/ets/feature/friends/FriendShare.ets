@@ -21,6 +21,18 @@ function tokenData(token: string): systemShare.SharedData {
 }
 
 export class FriendShare {
+  /** 普通文本邀请仅包含单次起止时间和地点，不附带好友课表口令。 */
+  static async invite(context: common.UIAbilityContext, text: string): Promise<boolean> {
+    if (!canIUse('SystemCapability.Collaboration.SystemShare')) return false;
+    try {
+      const data = new systemShare.SharedData({
+        utd: uniformTypeDescriptor.UniformDataType.TEXT, content: text, title: '一起自习'
+      });
+      await new systemShare.ShareController(data).show(context, { selectionMode: systemShare.SelectionMode.SINGLE });
+      return true;
+    } catch (_) { return false; }
+  }
+
   private registry?: harmonyShare.SendCapabilityRegistry;
   private callback?: (target: harmonyShare.SharableTarget) => void;
   private token: string = '';

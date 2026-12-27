@@ -9,14 +9,14 @@ const methods = source.slice(source.indexOf('  aboutToDisappear()'), source.inde
 const js = ts.transpileModule(source.slice(source.indexOf('enum View'), source.indexOf('const SURFACE')) +
   'class Page {\n' + methods + '\n}', {compilerOptions:{target:ts.ScriptTarget.ES2020}}).outputText;
 
-function setup() {
+function setup(deps = {}, providedSchedule) {
   const events = [];
   const codec = {
     decode: async token => ({shareId: token, nickname: '小明'}),
     extract: value => value,
     encode: async table => table.full ? 'full' : 'busy'
   };
-  const schedule = {
+  const schedule = providedSchedule || {
     share: (_table, _events, _name, full) => ({full}),
     weekCount: () => 18,
     consecutive: (slots, from) => slots.filter(s => s.free && s.from >= from),
@@ -28,9 +28,10 @@ function setup() {
   class Target {
     constructor(from, to, timetableId) { Object.assign(this, {from, to, timetableId}); }
   }
-  const { Page, View } = new Function('FriendCodec', 'FriendSchedule', 'FriendBook', 'FriendRecord', 'ClassroomTarget', js +
-    ';return {Page,View}')(codec, schedule, {check(){}}, Record, Target);
+  const { Page, View } = new Function('FriendCodec', 'FriendSchedule', 'FriendBook', 'FriendRecord', 'ClassroomTarget',
+    ...Object.keys(deps), js + ';return {Page,View}')(codec, schedule, {check(){}}, Record, Target, ...Object.values(deps));
   const page = Object.assign(new Page(), {
+    studyPlace: '', studySaving: false, rangeRevision: -1, personal: [],
     range: [], revision: 0, endIndex: 0, week: 1, defaultNickname: '小鹿', working: false, foreground: true, screen: View.Compare, friends: [], checked: [], compareWeek: 1,
     selected: {id:'self'}, own:{}, full: false, token:'', visible:false, disposed:false,
     sender: { disable() {events.push('off');}, enable(_ctx, token) { events.push(token); return true; } },
@@ -239,6 +240,163 @@ test('a stale cell, detail view or dismissed comparison cannot start a classroom
   assert.equal(page.range.length, 0);
   page.queryRooms();
   assert.equal(page.roomTarget, undefined);
+});
+
+function studyModule(file) {
+  const text = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets', file + '.ets'), 'utf8');
+  return new Function('require', 'exports', 'canIUse', ts.transpileModule(text.split('@Component')[0], {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
+  }).outputText + ';return exports');
+}
+const timetableModels = studyModule('common/model/timetable/TimetableModels')(() => ({}), {});
+const { EasEventItem, EasEventType } = timetableModels;
+const { FriendSchedule } = studyModule('feature/friends/FriendSchedule')(() => timetableModels, {});
+const { friendDate, friendTime } = studyModule('feature/friends/FriendWeekGrid')(() => ({}), {});
+const loadShare = studyModule('feature/friends/FriendShare');
+
+function studyRange() {
+  const from = Date.parse('2099-03-02T08:00:00+08:00');
+  const to = from + 105 * 60000;
+  const state = { dialogs: [], saved: [], shares: [], rows: [], confirm: true, shareEnabled: true };
+  const { FriendShare } = loadShare(() => ({
+    uniformTypeDescriptor: { UniformDataType: { TEXT: 'general.text' } },
+    systemShare: {
+      SharedData: class { constructor(record) { this.record = record; } },
+      SelectionMode: { SINGLE: 0 },
+      ShareController: class {
+        constructor(data) { this.record = data.record; }
+        async show() { state.shares.push(this.record); }
+      }
+    }
+  }), {}, capability => state.shareEnabled && capability === 'SystemCapability.Collaboration.SystemShare');
+  const table = { id: 'self', name: '我的课表', startTime: from - 8 * 3600000, endTime: to + 86400000 };
+  const db = {
+    getTimetableById: async id => id === table.id ? table : undefined,
+    getEventsOfTimetable: async () => state.rows,
+    addPersonalEvent: async event => state.saved.push(event)
+  };
+  const { page, events } = setup({ EasEventItem, EasEventType, friendDate, friendTime, FriendShare,
+    RdbHelper: { getInstance: () => db }, $r: name => name, HitaColors: { primary: 'blue' } }, FriendSchedule);
+  delete page.readEvents; // Exercise the panel's actual timetable freshness check.
+  page.selected = { ...table };
+  page.getUIContext = () => ({ getPromptAction: () => ({ showDialog: async dialog => {
+    state.dialogs.push(dialog);
+    return { index: state.confirm ? 1 : 0 };
+  } }) });
+  page.own = { nickname: '我', startMillis: table.startTime, endMillis: table.endTime,
+    periods: [{ startMinute: 480, endMinute: 530 }, { startMinute: 535, endMinute: 585 }],
+    occurrences: [{ startMillis: from + 86400000, endMillis: to + 86400000 }] };
+  page.friends = [{ table: { ...page.own, nickname: '小明', shareId: 'friend-id' } }];
+  page.checked = ['friend-id'];
+  page.changeWeek(1);
+  page.chooseRange(from, page.revision);
+  page.endIndex = 1;
+  return Object.assign(state, { page, events, db, from, to, table });
+}
+
+test('study uses the selected range and room, requires confirmation, and shares only explicit plain text', async () => {
+  const s = studyRange();
+  const { page, from, to } = s;
+  page.token = 'HITA1:private';
+  page.queryRooms();
+  const onChoose = source.match(/onChooseRoom: \(place: string, checkedAt: number\) => \{([^}]+)\}/)[1];
+  new Function('place', 'checkedAt', onChoose).call(page, '  A101  ', from - 3600000);
+  assert.equal(page.roomTarget, undefined);
+  s.confirm = false;
+  await page.arrangeStudy();
+  assert.equal(s.dialogs[0].message, '我的课表\n2099/3/2 08:00 – 09:45\nA101\n空教室查询于 3/2 07:00，未预约');
+  await page.shareStudy();
+  assert.deepEqual(s.saved, []);
+  assert.deepEqual(s.shares, []);
+  s.confirm = true;
+  await Promise.all([page.arrangeStudy(), page.arrangeStudy()]);
+  assert.equal(s.dialogs.length, 2);
+  assert.equal(s.saved.length, 1);
+  const item = s.saved[0];
+  assert.deepEqual([item.timetableId, item.type, item.name, item.place, item.from, item.to],
+    ['self', 'OTHER', '一起自习', 'A101', from, to]);
+  assert.deepEqual(s.shares, []);
+  await page.shareStudy();
+  assert.deepEqual(s.shares, [{ utd: 'general.text', title: '一起自习',
+    content: '一起自习 2099/3/2 08:00–09:45 地点：A101\n空教室查询于 3/2 07:00，未预约' }]);
+  page.handleBack();
+  assert.equal(page.studyPlace, '');
+  assert.equal(page.studyEvent, undefined);
+  await page.shareStudy();
+  assert.equal(s.shares.length, 1);
+});
+
+test('back from a saved study event updates only my busy grid and never discloses the private location', async () => {
+  const { page } = studyRange();
+  assert.equal(page.freeCount, 2);
+  page.studyPlace = '私人地点';
+  await page.arrangeStudy();
+  page.handleBack();
+  assert.equal(page.freeCount, 0);
+  assert.deepEqual(page.slots.slice(0, 2).map(slot => slot.busy), [['我'], ['我']]);
+  assert.doesNotMatch(JSON.stringify([page.slots, page.own]), /私人地点|一起自习/);
+  page.detail = page.friends[0];
+  page.changeWeek(1);
+  assert.equal(page.freeCount, 2);
+});
+
+test('an identical study event is reused, while a different place or an overlapping lesson blocks the invitation', async () => {
+  const s = studyRange();
+  const { page, from, to } = s;
+  const row = { type: 'OTHER', name: '一起自习', from, to, place: '' };
+  s.rows = [{ ...row, type: 'CLASS', name: '高数', from: to - 1 }];
+  await page.arrangeStudy();
+  assert.match(s.events.at(-1), /“高数”时间重叠/);
+  s.rows = [{ ...row, place: '其他教室' }];
+  await page.arrangeStudy();
+  assert.match(s.events.at(-1), /时间重叠/);
+  s.rows = [row];
+  await page.arrangeStudy();
+  assert.equal(page.studyEvent, row);
+  assert.equal(s.dialogs.length, 0);
+  assert.equal(s.saved.length, 0);
+  s.shareEnabled = false;
+  await page.shareStudy();
+  assert.match(s.events.at(-1), /无法打开分享面板/);
+  s.shareEnabled = true;
+  await page.shareStudy();
+  assert.equal(s.shares[0].content, '一起自习 2099/3/2 08:00–09:45');
+});
+
+test('expired or stale study ranges and a dismissed dialog never save or open sharing', async () => {
+  for (const invalidate of [
+    s => s.page.revision++,
+    s => s.page.queryRooms(),
+    s => { s.page.range[1].to = Date.now() - 1; },
+    s => s.table.startTime++,
+    s => { s.page.getUIContext = () => ({ getPromptAction: () => ({ showDialog: async () => {
+      s.page.aboutToDisappear();
+      return { index: 1 };
+    } }) }); }
+  ]) {
+    const s = studyRange();
+    invalidate(s);
+    await s.page.arrangeStudy();
+    await s.page.shareStudy();
+    assert.equal(s.page.studyEvent, undefined);
+    assert.equal(s.saved.length, 0);
+    assert.equal(s.shares.length, 0);
+  }
+});
+
+test('a conflict at commit leaves the invitation disabled and a retry can succeed', async () => {
+  const s = studyRange();
+  s.rows = [{ type: 'TAG', from: s.from, to: s.to }, { type: 'EXAM', from: s.to, to: s.to + 60000 }];
+  const add = s.db.addPersonalEvent;
+  s.db.addPersonalEvent = async () => { throw Error('与“新课”时间重叠'); };
+  await s.page.arrangeStudy();
+  assert.equal(s.page.studySaving, false);
+  assert.match(s.events.at(-1), /“新课”时间重叠/);
+  await s.page.shareStudy();
+  assert.equal(s.shares.length, 0);
+  s.db.addPersonalEvent = add;
+  await s.page.arrangeStudy();
+  assert.equal(s.saved.length, 1);
 });
 
 test('only green comparison cells leave existing detail prompts and classroom has its own header', () => {

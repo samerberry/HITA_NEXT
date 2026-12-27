@@ -243,6 +243,7 @@ test('board excludes stale bindings, other platforms, invalid records and duplic
     assert.throws(() => HomeworkBoard.merge('grader', 'first', new HomeworkSnapshot('account', items)), { reason: 'format' });
   }
   for (const corrupt of ['{', 'null', JSON.stringify({ ...old, platform: 'other' }), JSON.stringify({ ...old, items: [{}] }),
+    JSON.stringify({ ...old, taskScope: 2 }), JSON.stringify({ ...old, taskScope: '' }),
     JSON.stringify({ ...old, binding: 2 }), JSON.stringify({ ...old, parts: 0 }), JSON.stringify({ ...old, parts: 25 })]) {
     assert.equal(HomeworkBoard.decode(corrupt), undefined);
   }
@@ -295,6 +296,85 @@ test('reconnecting checks the old vault identity before keeping any failed cours
   assert.deepEqual(third.items, []);
   assert.equal((await HomeworkVault.read(third.binding, third.parts)).accountId, 'account-two');
   assert.equal(state.entries.size, third.parts);
+});
+
+test('reconnecting after a reminder fired retains its identity only for the verified account', async () => {
+  const { state, HomeworkService, HomeworkBoard, HomeworkSnapshot, HomeworkItem } = harness();
+  const connect = account => HomeworkService.connectGenius(account, 'fixture', () => true);
+  const current = async () => HomeworkBoard.tasks(await HomeworkService.boards())[0];
+  const due = state.now + 120 * 60000;
+  const row = new HomeworkItem('report', '实验报告', '模拟实验课', due, 'lab');
+  state.remote = auth => new HomeworkSnapshot(auth.accountId, [row]);
+  await connect('first');
+  await HomeworkService.setReminder('genius', (await current()).id, due, 60);
+  // Legacy boards used the credential binding as the task scope.
+  const legacy = JSON.parse(state.boards.get('genius'));
+  delete legacy.taskScope;
+  state.boards.set('genius', JSON.stringify(legacy));
+  const fired = await current();
+  assert.equal(fired.id, 'remote-genius-' + legacy.binding + '-report');
+  state.now = fired.remindAt + 10 * 60000;
+  for (const action of [() => connect('first'), () => HomeworkService.refresh('genius'), () => connect('first')]) {
+    await action();
+    assert.notEqual((await HomeworkService.boards())[0].binding, legacy.binding);
+    const renewed = await current();
+    assert.equal(renewed.id, fired.id);
+    assert.equal(renewed.remindAt, fired.remindAt);
+  }
+  await connect('second');
+  assert.notEqual((await current()).id, fired.id);
+  assert.equal((await current()).remindAt, 0);
+  await assert.rejects(HomeworkService.setReminder('genius', fired.id, due, 15), { reason: 'changed' });
+  const second = await current();
+  await HomeworkService.setReminder('genius', second.id, due, 15);
+  state.entries.clear(); // No stored credentials to verify this reconnect against.
+  await connect('second');
+  assert.notEqual((await current()).id, second.id);
+  assert.equal((await current()).remindAt, 0);
+});
+
+test('homework reminders follow deadline changes only for the same assignment, course and account', async () => {
+  const { state, HomeworkService, HomeworkBoard, HomeworkSnapshot, HomeworkItem } = harness();
+  const minute = 60000;
+  let due = state.now + 120 * minute;
+  let course = 'c1';
+  const connect = account => HomeworkService.connectGenius(account, 'fixture', () => true);
+  const current = async () => HomeworkBoard.tasks(await HomeworkService.boards())[0];
+  state.remote = auth => new HomeworkSnapshot(auth.accountId,
+    [Object.assign(new HomeworkItem('a1', '单元测验', '模拟课', due, course), { reminderMinutes: 15 })]);
+  await connect('first');
+  const initial = await current();
+  assert.equal(initial.remindAt, 0, 'server data cannot opt in');
+  const set = (task, minutes) => HomeworkService.setReminder('genius', task.id, task.dueAt, minutes);
+  await assert.rejects(set(initial, 180), { reason: 'time' });
+  await assert.rejects(set(initial, 14), { reason: 'time' });
+  await set(initial, 60);
+  assert.equal((await current()).remindAt, due - 60 * minute);
+  due += 5 * minute;
+  await HomeworkService.refresh('genius');
+  assert.equal((await current()).remindAt, due - 60 * minute);
+  await assert.rejects(set(initial, 15), { reason: 'changed' });
+  await connect('first');
+  const renewed = await current();
+  assert.equal(renewed.remindAt, due - 60 * minute);
+  await set(renewed, 0);
+  assert.equal((await current()).remindAt, due);
+  await set(renewed, undefined);
+  assert.equal((await current()).remindAt, 0);
+  await set(renewed, 15);
+  course = 'c2';
+  await HomeworkService.refresh('genius');
+  assert.equal((await current()).remindAt, 0);
+  await set(await current(), 60);
+  await connect('second');
+  assert.equal((await current()).remindAt, 0);
+  await assert.rejects(set(renewed, 15), { reason: 'changed' });
+  await set(await current(), 15);
+  state.remote = auth => new HomeworkSnapshot(auth.accountId, []);
+  await HomeworkService.refresh('genius');
+  assert.equal(await current(), undefined);
+  await HomeworkService.disconnect('genius');
+  assert.deepEqual(await HomeworkService.boards(), []);
 });
 
 test('a failed board commit or cancelled bind rolls back the new secret without losing the previous board', async () => {

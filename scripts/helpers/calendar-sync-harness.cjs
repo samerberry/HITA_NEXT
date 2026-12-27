@@ -58,7 +58,12 @@ function harness() {
     }
   };
   const rdb = {
-    getLearningTasks: async () => [],
+    getLearningTasks: async includePlatforms => (state.tasks ?? []).filter(task => includePlatforms || !task.platform),
+    getUpcomingLibraryReminders: async now => (state.bookings ?? []).filter(event => event.from > now),
+    markLearningTaskNotified: async (id, at) => {
+      const task = (state.tasks ?? []).find(item => item.id === id && item.remindAt === at && !item.completedAt);
+      if (task) task.notifiedAt = at;
+    },
     async init() {},
     async getTimetableById(id, strict) {
       if (state.failDb) throw new Error('Database unavailable');
@@ -143,7 +148,8 @@ function harness() {
         isNotificationEnabled: async () => state.notifications,
         SlotType: { SOCIAL_COMMUNICATION: 1, SERVICE_INFORMATION: 2, CONTENT_INFORMATION: 3 },
         ContentType: { NOTIFICATION_CONTENT_BASIC_TEXT: 0 },
-        addSlot: async () => {}, publish: async request => published.push(request)
+        addSlot: async () => {}, publish: async request => published.push(request),
+        cancel: async id => { const index = published.findIndex(r => r.id === id); if (index >= 0) published.splice(index, 1); }
       } };
       if (name === '@kit.CalendarKit') return { calendarManager: api };
       if (name === '@kit.AbilityKit') return { wantAgent: { OperationType: { START_ABILITY: 1 },

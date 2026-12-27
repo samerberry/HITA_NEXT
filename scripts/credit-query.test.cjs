@@ -16,10 +16,14 @@ function load(file) {
       .replace(/@(State|Prop|StorageProp)(\([^)]*\))?\s+/g, '')
       .replace(/(?:export\s+)?struct CreditPage/, 'export class CreditPage');
   }
+  if (file.endsWith('CreditClaimDialog.ets')) {
+    source = source.slice(0, source.indexOf('\n  build()')) + '\n}';
+    source = source.replace(/@CustomDialog\s+export struct/, 'export class').replace(/@State\s+/g, '');
+  }
   const mod = { exports: {} }; cache.set(file, mod);
   const req = name => {
     if (name.startsWith('@kit.') || name.includes('/common/components/') || name.includes('/common/theme/') ||
-      name.endsWith('/CreditGoalDialog')) return {};
+      name.endsWith('/CreditGoalDialog') || name.endsWith('/CreditClaimDialog')) return {};
     assert.ok(name.startsWith('.'), name);
     return load(path.resolve(path.dirname(file), name + '.ets'));
   };
@@ -339,6 +343,7 @@ function whApi(broken='') {
         ['A'+year,'算法'+year,year,'秋季','3','专业']
       ]));
     }
+    if(path.endsWith('queryZxfx') && broken==='requirements') return response('unavailable', 503);
     if(path.endsWith('queryZxfx')) return response('毕业要求总学分：150'+whTable([['课程类别','学分'],['专业','42']]));
     if(path.endsWith('queryZxbz')) return response(whTable([['年级','院系','专业','状态','备注'],['2025','11','计算机','已发布','见附件']]));
     if(path.endsWith('queryListXfj')) return response(whTable([['课程名称','学分绩','学分'],['英语','3.7','2']]));
@@ -380,6 +385,148 @@ test('wrong year, cancelled requests and incomplete transcripts cannot produce f
   assert.equal(plan.scoresReady,false);
   assert.equal(plan.years.length,2);
   assert.match(plan.notices.join(''),/暂不计算/);
+});
+
+test('Weihai links only passed, unrecognized scores once and undo restores the original view', async () => {
+  const plan = await whService().query(whSession(), () => true);
+  assert.deepEqual(plan.claimTargets().map(c => c.key), ['course:A2', 'group:专业']);
+  const claim = { source: 'X', target: 'course:A2' };
+  const linked = plan.withClaims([claim, claim, { source: 'X', target: 'group:专业' },
+    { source: 'A1', target: 'group:专业' }, { source: 'A2', target: 'group:专业' }]);
+  assert.equal(linked.earned, 4.5);
+  assert.equal(linked.matched, 4.5);
+  assert.equal(linked.outside.length, 0);
+  assert.equal(linked.recognized.get('A2').courseCode, 'X');
+  assert.equal(linked.passed.has('A2'), false);
+  assert.deepEqual(linked.claims, [claim]);
+  assert.deepEqual(linked.years.map(y => y.passed), [1, 1]);
+  assert.deepEqual(plan.years.map(y => y.passed), [1, 0]);
+  assert.deepEqual(linked.categories, ['专业 · 4.5 学分']);
+  const undone = linked.withClaims([]);
+  assert.deepEqual(undone.categories, plan.categories);
+  assert.equal(undone.matched, 3);
+  assert.equal(undone.outside[0].courseCode, 'X');
+  assert.deepEqual(undone.years.map(y => y.passed), [1, 0]);
+});
+
+test('Weihai group assignments affect totals only once and newly matched official grades take precedence', async () => {
+  const plan = await whService().query(whSession(), () => true);
+  plan.readDetails(whTable([['模块名称', '要求学分'], ['跨学科', '4']]), false);
+  const byGroup = plan.withClaims([{ source: 'X', target: 'group:跨学科' }]);
+  assert.deepEqual(byGroup.years.map(y => y.passed), [1, 0]);
+  assert.ok(byGroup.categories.includes('跨学科 · 1.5 学分'));
+  assert.equal(byGroup.earned, plan.earned);
+  const passed = Array.from(plan.passed.values());
+  const other = Object.assign(Object.create(Object.getPrototypeOf(passed[1])), passed[1], { courseCode: 'Y' });
+  const claims = [{ source: 'X', target: 'course:A2' }, { source: 'Y', target: 'course:A2' }];
+  plan.reconcile([...passed, other], claims);
+  assert.equal(plan.matched, 4.5);
+  assert.equal(plan.outside[0].courseCode, 'Y');
+  const newlyPassed = Object.assign(Object.create(Object.getPrototypeOf(passed[0])), passed[0], { courseCode: 'A2' });
+  plan.reconcile([...passed, newlyPassed, newlyPassed], claims);
+  assert.equal(plan.matched, 6);
+  assert.equal(plan.earned, 7.5);
+  assert.equal(plan.claims.length, 0);
+  assert.equal(plan.outside[0].courseCode, 'X');
+  assert.equal(plan.withClaims([{ source: 'X', target: 'group:已撤销' }]).matched, 6);
+});
+
+test('missing Weihai requirements cannot erase other saved group links during undo or a new match', async t => {
+  const { CreditPage } = load('pages/CreditPage.ets');
+  const { EasSessionStore } = load('feature/eas/EasSessionStore.ets');
+  const { TimetableHistoryAccount } = load('feature/timetable/data/TimetableHistoryAccount.ets');
+  const session = whSession();
+  const partial = await whService('requirements').query(session, () => true);
+  assert.match(partial.notices.join(''), /毕业学分要求暂不可用/);
+  const scores = Array.from(partial.passed.values());
+  const other = Object.assign(Object.create(Object.getPrototypeOf(scores[1])), scores[1],
+    { courseCode: 'Y', courseName: '第二外语', credits: 2 });
+  partial.reconcile([...scores, other]);
+  const group = { source: 'Y', target: 'group:跨学科' };
+  const course = { source: 'X', target: 'course:A2' };
+  let saved = [group, course];
+  const page = new CreditPage();
+  const store = EasSessionStore.getInstance();
+  t.mock.method(store, 'init', async () => {});
+  t.mock.method(store, 'loadPreferred', async () => session);
+  t.mock.method(TimetableHistoryAccount, 'key', async () => 'student');
+  t.mock.method(WeihaiPlanService.prototype, 'query', async () => partial);
+  page.getUIContext = () => ({ getHostContext: () => ({}) });
+  page.goalStore = { init: async () => {}, planTarget: async () => 0,
+    loadClaims: async () => structuredClone(saved), saveClaims: async (_key, claims) => { saved = structuredClone(claims); } };
+  await page.load();
+  assert.deepEqual(page.plan.claims, [course]);
+  assert.equal(page.plan.matched, 4.5);
+  await page.saveClaim('X', '', page.generation);
+  assert.deepEqual(saved, [group]);
+  assert.equal(page.plan.matched, 3);
+  await assert.rejects(page.saveClaim('X', 'course:gone', page.generation), /目标已变更/);
+  assert.deepEqual(saved, [group]);
+  await page.saveClaim('X', course.target, page.generation);
+  assert.deepEqual(saved, [group, course]);
+  partial.readDetails(whTable([['课组名称', '要求学分'], ['跨学科', '4']]), false);
+  await page.load();
+  assert.deepEqual(page.plan.claims, [group, course]);
+  assert.equal(page.plan.matched, 6.5);
+  saved = [group]; // Another instance has already removed the course link.
+  await assert.rejects(page.saveClaim('Y', '', page.generation), /方案已更新/);
+  assert.deepEqual(saved, [group]);
+});
+
+test('Weihai previews the matched credit change, without updating totals or writing on selection or reset', async () => {
+  const { CreditClaimDialog } = load('feature/credit/CreditClaimDialog.ets');
+  const plan = await whService().query(whSession(), () => true);
+  let closed = false;
+  const saved = [];
+  const dialog = Object.assign(new CreditClaimDialog(), {
+    matched: plan.matched, choices: plan.claimTargets(),
+    onPreview: target => plan.withClaimChange('X', target).matched,
+    onSave: async target => { saved.push(plan.withClaimChange('X', target)); },
+    controller: { close: () => { closed = true; } }
+  });
+  dialog.select('course:A2');
+  assert.match(dialog.preview, /本机已匹配 3 → 4\.5 学分/);
+  assert.match(dialog.preview, /已获总学分和毕业目标不变/);
+  assert.equal(plan.matched, 3);
+  assert.equal(plan.earned, 4.5);
+  assert.equal(plan.target, 150);
+  assert.deepEqual(plan.claims, []);
+  dialog.select('');
+  assert.equal(dialog.preview, '');
+  await dialog.save();
+  dialog.select('course:A1');
+  assert.match(dialog.error, /目标已变更/);
+  assert.equal(dialog.selected, '');
+  await dialog.save();
+  assert.deepEqual(saved, []);
+  assert.equal(closed, false);
+  dialog.select('group:专业');
+  assert.equal(dialog.error, '');
+  assert.match(dialog.preview, /3 → 4\.5/);
+  await dialog.save();
+  assert.equal(closed, true);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].matched, 4.5);
+  assert.equal(saved[0].earned, 4.5);
+  assert.equal(saved[0].target, 150);
+});
+
+test('Weihai course links persist separately by account and major without copying scores', async () => {
+  const store = new CreditGoalStore();
+  const values = new Map();
+  store.store = { put: (k, v) => values.set(k, v), get: (k, d) => values.get(k) ?? d,
+    delete: k => values.delete(k), flush: async () => {} };
+  const key = CreditGoalStore.claimKey('alpha', '2026:1:CS');
+  const claims = [{ source: 'X', target: 'course:A2' }];
+  await store.saveClaims(key, claims);
+  assert.deepEqual(await store.loadClaims(key), claims);
+  assert.deepEqual(await store.loadClaims(CreditGoalStore.claimKey('beta', '2026:1:CS')), []);
+  assert.deepEqual(await store.loadClaims(CreditGoalStore.claimKey('alpha', '2026:1:SE')), []);
+  await assert.rejects(store.saveClaims(CreditGoalStore.claimKey('', '2026:1:CS'), claims));
+  await store.saveClaims(key, []);
+  assert.equal(values.size, 0);
+  values.set(key, '[null]');
+  await assert.rejects(store.loadClaims(key));
 });
 
 test('Weihai credit-grade table stays separate from final marks',async()=>{

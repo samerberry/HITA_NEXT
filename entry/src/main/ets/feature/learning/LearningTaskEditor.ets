@@ -14,6 +14,7 @@ import { SelectionSheetList, SelectionSheetOption } from '../../common/component
 import { SheetContent } from '../../common/components/SheetContent';
 import { ClassReminderScheduler } from '../timetable/data/ClassReminderScheduler';
 import { LearningTaskReminders } from './LearningTaskReminders';
+import { TaskRecognitionPanel } from './TaskRecognitionPanel';
 
 @Component
 export struct LearningTaskEditor {
@@ -29,6 +30,9 @@ export struct LearningTaskEditor {
   @State title: string = '';
   @State note: string = '';
   @State saving: boolean = false;
+  @State recognizing: boolean = false;
+  @State recognitionBase: LearningTask = new LearningTask();
+  @State waiting: LearningTask[] = [];
   @State error: string = '';
   @State associationSheetVisible: boolean = false;
   @State associationChoices: SelectionSheetOption[] = [];
@@ -48,6 +52,26 @@ export struct LearningTaskEditor {
   private reportDraftChange(): void {
     this.onDraftChanged(this.title !== this.initialTask.title || this.note !== this.initialTask.note ||
       JSON.stringify(this.draft) !== JSON.stringify(this.initialTask));
+  }
+
+  private recognize(): void {
+    if (this.saving || !this.isNew || this.waiting.length > 0) return;
+    const draft = LearningTaskRules.copy(this.draft);
+    draft.note = this.note;
+    draft.title = this.title;
+    this.recognitionBase = draft;
+    this.recognizing = true;
+  }
+
+  private review(rows: LearningTask[]): void {
+    if (!this.active || !rows.length) return;
+    this.recognizing = false;
+    this.waiting = rows.slice(1);
+    this.draft = rows[0];
+    this.title = this.draft.title;
+    this.note = this.draft.note;
+    this.error = '';
+    this.reportDraftChange();
   }
 
   private update(task: LearningTask): void {
@@ -203,7 +227,8 @@ export struct LearningTaskEditor {
       await rdb.init(context);
       await rdb.saveLearningTask(next, this.isNew);
       if (next.remindAt !== this.initialTask.remindAt) await LearningTaskReminders.cancel(next.id);
-      if (this.active) this.onSaved();
+      if (this.active && this.waiting.length > 0) this.review(this.waiting);
+      else if (this.active) this.onSaved();
     } catch (error) {
       if (this.active) this.error = error instanceof Error && /[\u4e00-\u9fff]/.test(error.message) ? error.message : '保存失败，请重试';
     } finally { this.saving = false; this.onBusyChanged(false); }
@@ -222,14 +247,31 @@ export struct LearningTaskEditor {
   }
 
   build() {
+    if (this.recognizing) {
+      TaskRecognitionPanel({ data: this.data, base: this.recognitionBase,
+        onBack: () => { this.recognizing = false; this.reportDraftChange(); },
+        onEdited: () => this.onDraftChanged(true), onBusy: (busy: boolean) => this.onBusyChanged(busy),
+        onApply: (rows: LearningTask[]) => this.review(rows) })
+    } else {
+      this.form()
+    }
+  }
+
+  @Builder
+  private form() {
     Column() {
       ImmersiveHeader({ barHeight: 60, materialEnabled: CompatibleSheetMaterial.isEnabled() }) {
-        Row({ space: 12 }) {
+        Row({ space: HitaDesign.spaceXs }) {
           HeaderBackButton({ onBack: () => { if (!this.saving) this.onCancel(); } }).enabled(!this.saving)
           Text(this.isNew ? '添加' + (this.draft.kind === LearningTaskKind.OTHER ? '其他待办' :
             this.draft.kind === LearningTaskKind.REVIEW ? '复习任务' : '作业') : '编辑待办')
-            .fontSize(HitaDesign.title).fontWeight(FontWeight.Medium).fontColor($r('app.color.hita_text')).layoutWeight(1)
-          HeaderActionButton({ label: this.saving ? '保存中' : '保存', disabled: this.saving,
+            .maxLines(1).minFontSize(HitaDesign.caption).maxFontSize(HitaDesign.title)
+            .fontWeight(FontWeight.Medium).fontColor($r('app.color.hita_text')).layoutWeight(1)
+          if (this.isNew && !this.waiting.length) {
+            HeaderActionButton({ label: '自动识别', disabled: this.saving,
+              materialEnabled: CompatibleSheetMaterial.isEnabled(), onTap: () => this.recognize() })
+          }
+          HeaderActionButton({ label: this.saving ? '保存中' : (this.waiting.length ? '保存并继续' : '保存'), disabled: this.saving,
             materialEnabled: CompatibleSheetMaterial.isEnabled(), onTap: () => { void this.save(); } })
         }.width('100%').height(60).padding({ left: 16, right: 16 })
       }
@@ -278,7 +320,7 @@ export struct LearningTaskEditor {
             this.field('提醒', () => this.draft.remindAt > 0 ? EasTimeTools.printDate(this.draft.remindAt) + ' ' +
               EasTimeTools.printTime(this.draft.remindAt) : '不提醒', () => this.chooseReminder())
             if (this.draft.remindAt > 0) {
-              Text('应用在前台或后台运行时会通知。').fontSize(HitaDesign.caption)
+              Text('提醒由系统按时间顺序安排。').fontSize(HitaDesign.caption)
                 .fontColor($r('app.color.hita_text_secondary')).width('100%')
                 .padding({ left: HitaDesign.inset, right: HitaDesign.inset, bottom: HitaDesign.spaceXs })
             }

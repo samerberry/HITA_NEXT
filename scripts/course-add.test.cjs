@@ -261,7 +261,7 @@ async function openGridDraft(targetSlot, initialType = 'CLASS') {
   await form.aboutToAppear();
   assert.equal(form.loadFailed, false);
   assert.equal(commits.length, 0);
-  return { form, commits };
+  return { form, commits, db };
 }
 
 test('long pressing the last Sunday prefills Weihai periods 3–4 across date and time modes', async () => {
@@ -326,6 +326,91 @@ test('the plus menu keeps its normal class date and exams ignore course slot def
   const { form: exam } = await openGridDraft({ weekday: 7, start: 605, end: 650 }, 'EXAM');
   assert.equal(exam.dateText(), '2026-12-26');
   assert.deepEqual(exam.selectedTime(), [-1, -1]);
+});
+
+test('a manual agenda entry defaults to the selected teaching week and saves one OTHER with the exact date and clock times', async t => {
+  const { form, db, commits } = await openGridDraft(undefined, 'OTHER');
+  assert.equal(form.sheetTitle(), '添加日程');
+  assert.doesNotMatch(form.sheetSubtitle(), /课程|考试/);
+  assert.equal(form.dateText(), '2027-01-09');
+  assert.equal(form.dateMode, 0);
+  assert.equal(form.usesPeriods(), false);
+  assert.deepEqual(form.selectedTime(), [14 * 60, 15 * 60]);
+  assert.equal(form.canSave(), false);
+  const saved = [], notified = [];
+  db.saveEvent = async item => saved.push(item);
+  form.onSaved = (item, rows) => notified.push([item, rows]);
+  const previous = global.CalendarPickerDialog;
+  t.after(() => {
+    if (previous === undefined) delete global.CalendarPickerDialog;
+    else global.CalendarPickerDialog = previous;
+  });
+  global.CalendarPickerDialog = { show(options) {
+    assert.equal(options.selected.getTime(), new Date(2027, 0, 9).getTime());
+    options.onAccept(new Date(2027, 0, 8));
+  } };
+  form.chooseDate();
+  const context = form.getUIContext();
+  const picks = [{ hour: 16, minute: 13 }, { hour: 17, minute: 48 }];
+  form.getUIContext = () => ({ ...context, showTimePickerDialog(options) {
+    assert.equal(options.useMilitaryTime, true);
+    options.onAccept(picks.shift());
+  } });
+  form.pickStartTime();
+  form.pickEndTime();
+  form.name = '  学生社团例会  ';
+  form.place = '  B302  ';
+  assert.equal(form.canSave(), true);
+  await Promise.all([form.save(), form.save()]);
+  assert.equal(saved.length, 1);
+  const item = saved[0];
+  assert.equal(item.type, EasEventType.OTHER);
+  assert.equal(item.timetableId, 'target');
+  assert.equal(item.name, '学生社团例会');
+  assert.equal(item.place, 'B302');
+  assert.equal(item.from, new Date(2027, 0, 8, 16, 13).getTime());
+  assert.equal(item.to, new Date(2027, 0, 8, 17, 48).getTime());
+  assert.deepEqual([item.subjectId, item.fromNumber, item.lastNumber], ['', 0, 0]);
+  assert.deepEqual(notified, [[item, [item]]]);
+  assert.deepEqual(commits, []);
+});
+
+test('manual agenda entries reject invalid names, times and pre-term dates but allow recording a past date in the term', async () => {
+  const { form, db } = await openGridDraft(undefined, 'OTHER');
+  const saved = [];
+  db.saveEvent = async item => saved.push(item);
+  form.name = '   ';
+  await form.save();
+  assert.match(form.hint, /名称/);
+  form.name = '志愿活动';
+  form.acceptTime(false, 14, 0);
+  await form.save();
+  assert.match(form.hint, /结束时间/);
+  form.acceptTime(false, 15, 0);
+  form.dayOffset = -150;
+  await form.save();
+  assert.match(form.hint, /开学|学期/);
+  assert.equal(form.saved, false);
+  assert.equal(saved.length, 0);
+  form.dayOffset = -1;
+  await form.save();
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].from, new Date(2026, 11, 25, 14).getTime());
+  assert.equal(saved[0].to, new Date(2026, 11, 25, 15).getTime());
+});
+
+test('a deleted timetable cannot receive a manual agenda entry or silently redirect it to another timetable', async () => {
+  const { form, db, commits } = await openGridDraft(undefined, 'OTHER');
+  const saved = [];
+  form.name = '课外活动';
+  db.saveEvent = async item => saved.push(item);
+  db.getTimetableById = async () => undefined;
+  await form.save();
+  assert.equal(form.saved, false);
+  assert.equal(form.saving, false);
+  assert.match(form.hint, /课表/);
+  assert.deepEqual(saved, []);
+  assert.deepEqual(commits, []);
 });
 
 test('changing the default day survives save and other entry points keep their own dates', async () => {

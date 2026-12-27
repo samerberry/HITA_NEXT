@@ -3,7 +3,10 @@ import { HeaderBackButton } from '../common/components/HeaderBackButton';
 import { HeaderActionButton } from '../common/components/HeaderActionButton';
 import { HeaderFadeMask } from '../common/components/HeaderFadeMask';
 import { HitaButton, HitaButtonVariant } from '../common/components/HitaButton';
-import { HitaListRow } from '../common/components/HitaListRow';
+import { HitaListRow, HitaRowAccessory } from '../common/components/HitaListRow';
+import { common } from '@kit.AbilityKit';
+import { BookingTimes, LibraryAgenda, LibraryAgendaState } from '../feature/portal/LibraryAgenda';
+import { ClassReminderScheduler } from '../feature/timetable/data/ClassReminderScheduler';
 import { ImmersiveHeader } from '../common/components/ImmersiveHeader';
 import { HeaderFade } from '../common/theme/HeaderFade';
 import { HitaDesign } from '../common/theme/HitaDesign';
@@ -30,6 +33,10 @@ struct ShenzhenLibraryPage {
   @State day: string = libraryDate(0);
   @State pods: Pod[] = [];
   @State bookings: Booking[] = [];
+  @State agendaState: LibraryAgendaState = new LibraryAgendaState();
+  @State withReminder: boolean = false;
+  private agenda: LibraryAgenda | undefined = undefined;
+  private finishNotice: string = '';
   @State busy: boolean = false;
   @State sending: boolean = false;
   @State failed: boolean = false;
@@ -65,6 +72,8 @@ struct ShenzhenLibraryPage {
     this.guests = [];
     this.phone = '';
     this.bookings = [];
+    this.agenda = undefined;
+    this.agendaState = new LibraryAgendaState();
     this.pods = [];
   }
 
@@ -91,6 +100,8 @@ struct ShenzhenLibraryPage {
     this.failed = false;
     this.pods = [];
     this.bookings = [];
+    this.agenda = undefined;
+    this.agendaState = new LibraryAgendaState();
     this.busy = this.tab !== 0;
     try {
       if (this.tab === 1) {
@@ -98,7 +109,20 @@ struct ShenzhenLibraryPage {
         if (revision === this.revision) this.pods = pods;
       } else if (this.tab === 2) {
         const records = await ShenzhenLibrary.history();
-        if (revision === this.revision) this.bookings = records;
+        if (revision !== this.revision) return;
+        this.bookings = records;
+        try {
+          const agenda = await LibraryAgenda.open(this.getUIContext().getHostContext() as common.Context);
+          const state = await agenda.sync(records, () => this.active && revision === this.revision);
+          if (revision !== this.revision) return;
+          this.agenda = agenda;
+          this.agendaState = state;
+        } catch (_) {
+          if (revision !== this.revision) return;
+          const state = new LibraryAgendaState();
+          state.message = '本机日程暂不可用，请刷新后重试';
+          this.agendaState = state;
+        }
       }
     } catch (_) {
       if (revision === this.revision) this.failed = true;
@@ -156,9 +180,11 @@ struct ShenzhenLibraryPage {
 
   private async submit(operation: () => Promise<void>): Promise<void> {
     this.sending = true;
+    this.finishNotice = '';
     let message = '操作成功';
     try {
       await operation();
+      if (this.finishNotice) message = this.finishNotice;
     } catch (_) {
       message = '未确认操作结果，请先核对预约记录';
     } finally {
@@ -169,6 +195,65 @@ struct ShenzhenLibraryPage {
     this.tab = 2;
     void this.reload();
     void this.refreshStats();
+  }
+
+  private async finish(item: Booking): Promise<void> {
+    const agenda = this.agenda;
+    await ShenzhenLibrary.finish(item, item.isAllowEarlyEnd === true);
+    if (agenda) {
+      try {
+        await agenda.remove(item, () => true);
+      } catch (_) {
+        this.finishNotice = '馆方操作成功，本机日程未能移除';
+      }
+    }
+  }
+
+  private canAdd(item: Booking): boolean {
+    return !!this.agenda && !this.agendaState.added.includes(item.id) && BookingTimes.read(item)?.active === true;
+  }
+
+  private canRemind(item: Booking): boolean {
+    return this.canAdd(item) && (BookingTimes.read(item)?.from ?? 0) > Date.now() + 15 * 60000;
+  }
+
+  private async changeAgenda(item: Booking, remove: boolean): Promise<void> {
+    const agenda = this.agenda;
+    if (!agenda || !this.active || this.sending || this.busy) return;
+    const revision = this.revision;
+    const active = (): boolean => this.active && revision === this.revision;
+    const remind = !remove && this.withReminder && this.canRemind(item);
+    this.sending = true;
+    let message = '';
+    try {
+      if (remove) {
+        await agenda.remove(item, active);
+        message = '已移除日程，预约仍保留';
+      } else {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        if (remind && !(await ClassReminderScheduler.requestNotification(context))) {
+          message = '请允许通知或关闭提前提醒后重试';
+        } else if (active()) {
+          await agenda.add(item, remind, active);
+          message = '已加入日程';
+        }
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : '';
+      message = /^(与“|请先选择课表|预约已加入|该预约不可|预约早于|日程已修改|当前课表已变更)/.test(reason) ?
+        reason : '日程操作未完成，请刷新后重试';
+    } finally {
+      if (active()) {
+        try {
+          const state = await agenda.sync(this.bookings, active);
+          if (active()) this.agendaState = state;
+        } catch (_) {
+          message = '日程状态未更新，请刷新后核对';
+        }
+      }
+      this.sending = false;
+    }
+    if (active() && message) this.getUIContext().getPromptAction().showToast({ message });
   }
 
   @Builder
@@ -327,11 +412,26 @@ struct ShenzhenLibraryPage {
       Text(item.spaceName + ' · ' + (item.statusStr || '预约记录')).fontSize(HitaDesign.body).fontColor(HitaColors.onSurface)
       Text(item.reservationDate + '  ' + item.startTime + '–' + item.endTime)
         .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
-      if (item.isAllowCancel || item.isAllowEarlyEnd) {
-        HitaButton({ label: item.isAllowEarlyEnd ? '提前结束' : '取消预约', variant: HitaButtonVariant.DANGER,
-          onTap: () => this.confirm(item.isAllowEarlyEnd ? '提前结束' : '取消预约',
-            item.spaceName + ' · ' + item.reservationDate + ' ' + item.startTime + '–' + item.endTime,
-            () => ShenzhenLibrary.finish(item, item.isAllowEarlyEnd === true)) })
+      if (this.agendaState.added.includes(item.id)) {
+        Text(this.agendaState.notify.includes(item.id) ? '已加入日程 · 提前 15 分钟提醒' : '已加入日程')
+          .fontSize(HitaDesign.caption).fontColor(HitaColors.primary)
+      }
+      if (item.isAllowCancel || item.isAllowEarlyEnd || this.canAdd(item) || this.agendaState.added.includes(item.id)) {
+        Row({ space: HitaDesign.spaceXs }) {
+          if (this.canAdd(item)) {
+            HitaButton({ label: '加入日程', variant: HitaButtonVariant.SECONDARY,
+              onTap: () => { void this.changeAgenda(item, false); } }).layoutWeight(1)
+          } else if (this.agendaState.added.includes(item.id)) {
+            HitaButton({ label: '移除日程', variant: HitaButtonVariant.NEUTRAL,
+              onTap: () => { void this.changeAgenda(item, true); } }).layoutWeight(1)
+          }
+          if (item.isAllowCancel || item.isAllowEarlyEnd) {
+            HitaButton({ label: item.isAllowEarlyEnd ? '提前结束' : '取消预约', variant: HitaButtonVariant.DANGER,
+              onTap: () => this.confirm(item.isAllowEarlyEnd ? '提前结束' : '取消预约',
+                item.spaceName + ' · ' + item.reservationDate + ' ' + item.startTime + '–' + item.endTime,
+                () => this.finish(item)) }).layoutWeight(1)
+          }
+        }.width('100%')
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding(HitaDesign.inset)
     .backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.cardRadius)
@@ -379,9 +479,17 @@ struct ShenzhenLibraryPage {
                 if (!this.bookings.length) {
                   Text('暂无预约记录').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
                 }
+                if (this.agendaState.message) {
+                  Text(this.agendaState.message).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+                }
+                if (this.bookings.some((item: Booking) => this.canRemind(item))) {
+                  HitaListRow({ showIcon: false, title: '加入日程时提前 15 分钟提醒',
+                    accessory: HitaRowAccessory.SWITCH, checked: this.withReminder,
+                    onToggle: (enabled: boolean) => { this.withReminder = enabled; } })
+                }
                 ForEach(this.bookings, (item: Booking) => {
                   this.recordCard(item)
-                }, (item: Booking) => String(item.id))
+                }, (item: Booking) => item.id + ':' + this.agendaState.added.includes(item.id))
               }
             }
           }

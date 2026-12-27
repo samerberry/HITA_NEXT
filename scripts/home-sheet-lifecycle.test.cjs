@@ -199,11 +199,33 @@ test('closing any sheet cannot flash it on a tab change, while its exit content 
   }
 });
 
+test('the timetable plus menu opens the course, exam and personal event editors on the viewed week', () => {
+  const plus = slice("SymbolGlyph($r('sys.symbol.plus'))", 'placement: Placement.BottomRight');
+  const menu = plus.match(/\.bindMenu\((\[[\s\S]*?\]),/);
+  assert.ok(menu);
+  const { page } = harness();
+  const types = { CLASS: 'CLASS', EXAM: 'EXAM', OTHER: 'OTHER' };
+  const entries = new Function('EasEventType', 'return ' + menu[1]).call(page, types);
+  assert.deepEqual(entries.map(entry => entry.value), ['添加课程', '添加考试', '添加日程']);
+  page.currentTimetable = { id: 'selected' };
+  page.timetableWeek = 19;
+  for (const [index, type] of Object.values(types).entries()) {
+    entries[index].action();
+    assert.deepEqual(page.timetableEntry, { type, timetableId: 'selected', week: 19 });
+    page.willDisappear();
+    page.didDisappear();
+  }
+  const editor = slice('EventEditorForm({', 'onCancel: () => this.closeActiveSheet()');
+  assert.match(editor, /initialType: this\.timetableEntry\.type/);
+  assert.match(editor, /targetTimetableId: this\.timetableEntry\.timetableId/);
+  assert.match(editor, /targetWeek: this\.timetableEntry\.week/);
+});
+
 test('timetable additions retain the displayed week, editor type and detents until dismissal finishes', () => {
   const { page } = harness();
   page.currentTimetable = { id: 'viewed' };
   page.timetableWeek = 7;
-  for (const type of ['CLASS', 'EXAM']) {
+  for (const type of ['CLASS', 'EXAM', 'OTHER']) {
     page.openTimetableEntry(type);
     assert.equal(page.activeSheetVisible, true);
     assert.deepEqual(page.timetableEntry, { type, timetableId: 'viewed', week: 7 });

@@ -14,6 +14,7 @@ const compile = source => ts.transpileModule(source, {
 class Predicates {
   constructor(table) { this.table = table; this.filters = []; this.values = []; this.order = ''; this.limit = ''; }
   equalTo(key, value) { this.filters.push(`${key} = ?`); this.values.push(value); return this; }
+  greaterThan(key, value) { this.filters.push(`${key} > ?`); this.values.push(value); return this; }
   in(key, values) {
     this.filters.push(`${key} IN (${values.map(() => '?').join(',')})`);
     this.values.push(...values); return this;
@@ -913,6 +914,106 @@ test('single event saves extend the term to reach a later exam', async () => {
     assert.equal(f.snapshot()[0].find(row => row.id === 'a').endTime, start + 42 * day - 1);
     await f.db.updateEvent(event('final', EasEventType.EXAM, 'a', 50 * day));
     assert.equal(f.snapshot()[0].find(row => row.id === 'a').endTime, start + 56 * day - 1);
+  } finally { f.sql.close(); }
+});
+
+function personalEvent(id, offset = 0) {
+  return Object.assign(new EasEventItem(), { id, type: EasEventType.OTHER, name: '一起自习', place: 'A101',
+    timetableId: 'a', from: start + offset + 8 * 3600000, to: start + offset + 10 * 3600000 });
+}
+
+test('personal events require valid times and a live timetable, and cannot create classes or overwrite IDs', async t => {
+  t.mock.method(Date, 'now', () => start - day);
+  const f = database();
+  try {
+    await f.db.saveTimetable(table());
+    const item = personalEvent('study');
+    await f.db.addPersonalEvent(item);
+    const before = f.snapshot();
+    for (const change of [{ type: EasEventType.CLASS }, { type: EasEventType.EXAM }, { type: EasEventType.TAG },
+      { name: '  ' }, { timetableId: '' }, { from: NaN }, { to: item.to + 0.5 }, { from: item.to },
+      { to: item.from - 1 }, { from: start - 2 * day, to: start - day }]) {
+      await assert.rejects(f.db.addPersonalEvent({ ...item, ...change }), /有效的日程时间/);
+    }
+    await assert.rejects(f.db.addPersonalEvent({ ...item, timetableId: 'missing' }), /课表和日期/);
+    await assert.rejects(f.db.addPersonalEvent({ ...item, from: start - 1 }), /课表和日期/);
+    await assert.rejects(f.db.addPersonalEvent(personalEvent('study', day)), /UNIQUE/);
+    assert.deepEqual(f.snapshot(), before);
+  } finally { f.sql.close(); }
+});
+
+test('personal event writes recheck overlaps but allow touching endpoints, tags and independent timetables', async t => {
+  t.mock.method(Date, 'now', () => start);
+  const f = database();
+  try {
+    await f.db.saveTimetable(table());
+    await f.db.saveTimetable(table('b'));
+    const item = personalEvent('study');
+    await f.db.saveEvent(event('tag', EasEventType.TAG));
+    await f.db.saveEvent(event('other', EasEventType.CLASS, 'b'));
+    await f.db.saveEvent(event('class', EasEventType.CLASS, 'a', -2 * 3600000));
+    await f.db.saveEvent(event('exam', EasEventType.EXAM, 'a', 2 * 3600000));
+    const history = await f.db.getTimetableHistory('a');
+    await assert.rejects(f.db.addPersonalEvent({ ...item, from: item.from - 1 }), /“class”时间重叠/);
+    await assert.rejects(f.db.addPersonalEvent({ ...item, to: item.to + 1 }), /“exam”时间重叠/);
+    await f.db.addPersonalEvent(item);
+    await assert.rejects(f.db.addPersonalEvent(personalEvent('again')), /“一起自习”时间重叠/);
+    assert.equal(await f.db.getEventById('again', true), undefined);
+    assert.deepEqual({ ...await f.db.getEventById(item.id, true) }, { ...item });
+    assert.deepEqual(await f.db.getTimetableHistory('a'), history);
+  } finally { f.sql.close(); }
+});
+
+test('a personal event and any term extension commit or roll back together', async t => {
+  t.mock.method(Date, 'now', () => start);
+  const f = database();
+  try {
+    await f.db.saveTimetable(table());
+    await f.db.addPersonalEvent(personalEvent('study', 23 * day));
+    assert.equal((await f.db.getTimetableById('a', true)).endTime, start + 28 * day - 1);
+    const before = f.snapshot();
+    f.rejectCommit();
+    await assert.rejects(f.db.addPersonalEvent(personalEvent('later', 31 * day)), /commit failed/);
+    assert.deepEqual(f.snapshot(), before);
+  } finally { f.sql.close(); }
+});
+
+test('conditional event deletion rejects edited, replaced or already removed reservations', async () => {
+  const f = database();
+  try {
+    await f.db.saveTimetable(table());
+    const item = personalEvent('library-booking-notify-one');
+    await f.db.saveEvent(item);
+    const expected = await f.db.getEventById(item.id, true);
+    const before = f.snapshot();
+    for (const change of [{ id: 'other' }, { timetableId: 'b' }, { type: EasEventType.CLASS },
+      { name: 'edited' }, { place: 'A102' }, { from: item.from + 1 }, { to: item.to - 1 },
+      { teacher: 'teacher' }, { subjectId: 'math' }]) {
+      await assert.rejects(f.db.deleteEvent(item.id, { ...expected, ...change }), /日程已变更/);
+      assert.deepEqual(f.snapshot(), before);
+    }
+    await f.db.deleteEvent(item.id, expected);
+    assert.equal(await f.db.getEventById(item.id, true), undefined);
+    await assert.rejects(f.db.deleteEvent(item.id, expected), /日程已变更/);
+    assert.deepEqual((await f.db.getTimetableHistory('a')).versions, []);
+  } finally { f.sql.close(); }
+});
+
+test('library reminders include only future opted-in personal events, sorted by start, with strict reads', async () => {
+  const f = database();
+  try {
+    await f.db.saveTimetable(table());
+    const now = personalEvent('now').from;
+    const prefix = 'library-booking-notify-';
+    for (const item of [personalEvent(prefix + 'later', day), personalEvent(prefix + 'started', -1),
+      personalEvent(prefix + 'now'), personalEvent('library-booking-silent-one', 1),
+      personalEvent('other-' + prefix + 'one', 1), event(prefix + 'exam', EasEventType.EXAM, 'a', day),
+      personalEvent(prefix + 'next', 1)]) await f.db.saveEvent(item);
+    assert.deepEqual((await f.db.getUpcomingLibraryReminders(now)).map(item => item.id),
+      [prefix + 'next', prefix + 'later']);
+    assert.deepEqual(await f.db.getUpcomingLibraryReminders(now + day), []);
+    f.db.store.query = async () => { throw Error('read unavailable'); };
+    await assert.rejects(f.db.getUpcomingLibraryReminders(now), /read unavailable/);
   } finally { f.sql.close(); }
 });
 

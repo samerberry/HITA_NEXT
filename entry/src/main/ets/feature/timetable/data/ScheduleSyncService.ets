@@ -160,12 +160,15 @@ export class ScheduleSyncService {
     const context: common.UIAbilityContext | undefined = ScheduleSyncService.context;
     if (context === undefined) return;
     await RdbHelper.getInstance().init(context);
-    // Learning tasks still tick in-process. Course/exam delivery belongs to the OS; only refill its finite queue.
+    // 课程、考试、预约与待办共享有限的系统提醒名额。
     if (!periodic || Math.abs(Date.now() - ScheduleSyncService.lastAgentRefresh) >= 60000) {
       ScheduleSyncService.lastAgentRefresh = Date.now();
       await ClassReminderScheduler.sync(context);
     }
-    await LearningTaskReminders.refresh(context).catch(() => {});
+    const store = ClassReminderStore.getInstance();
+    await store.init(context);
+    const reserved = new Set<string>((await store.reservations()).map(row => row.key));
+    await LearningTaskReminders.refresh(context, reserved).catch(() => {});
   }
 
   private static status(message: string): void {

@@ -96,7 +96,7 @@ export struct HomeworkPlatforms {
     try {
       const choice = await this.getUIContext().getPromptAction().showDialog({
         title: '断开 ' + platformName(platform) + '？',
-        message: '移除该平台在本机的登录状态和作业记录。手动添加的待办会保留。',
+        message: '移除该平台在本机的登录状态、作业和提醒。手动添加的待办会保留。',
         buttons: [{ text: '取消', color: $r('app.color.hita_text_secondary') }, { text: '断开', color: HitaColors.error }]
       });
       if (choice.index !== 1 || generation !== this.generation || !this.alive) return;

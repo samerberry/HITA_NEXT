@@ -12,7 +12,7 @@ import { CompatibleLightModifier } from '../../common/theme/CompatibleLightModif
 import { CompatibleSheetMaterial } from '../../common/theme/CompatibleSheetMaterial';
 import { NAV_BAR_INSET_FALLBACK } from '../../common/theme/StatusBarInset';
 import { RdbHelper } from '../../common/db/RdbHelper';
-import { EasEventItem, EasTimetable } from '../../common/model/timetable/TimetableModels';
+import { EasEventItem, EasEventType, EasTimetable } from '../../common/model/timetable/TimetableModels';
 import { TimetableSelectionStore } from '../timetable/data/TimetableSelectionStore';
 import { TimetableResolver } from '../timetable/data/TimetableResolver';
 import { ClassroomTarget } from '../eas/classroom/ClassroomWindow';
@@ -52,7 +52,12 @@ export struct FriendTimetablePanel {
   @State private range: FriendSlot[] = [];
   @State private endIndex: number = 0;
   @State private roomTarget: ClassroomTarget | undefined = undefined;
+  @State private studyPlace: string = '';
+  private roomCheckedAt: number = 0;
+  @State private studyEvent: EasEventItem | undefined = undefined;
+  @State private studySaving: boolean = false;
   private rangeRevision: number = -1;
+  private personal: EasEventItem[] = [];
   @State private week: number = 1;
   @State private weeks: number = 1;
   @State private freeCount: number = 0;
@@ -111,12 +116,14 @@ export struct FriendTimetablePanel {
   }
 
   private handleBack(): boolean {
+    if (this.studySaving) return true;
     if (this.roomTarget) {
       this.roomTarget = undefined;
       return true;
     }
     if (this.range.length) {
-      this.clearRange();
+      if (this.studyEvent) this.changeWeek(this.week);
+      else this.clearRange();
       return true;
     }
     if (this.working && this.screen !== View.Compare) return true;
@@ -183,6 +190,7 @@ export struct FriendTimetablePanel {
     this.own = undefined;
     try {
       const events = await this.readEvents(table);
+      this.personal = events.filter(event => event.type === EasEventType.OTHER);
       this.own = FriendSchedule.share(table, events, '我', true);
       this.compareWeek = FriendSchedule.weekOf(this.own, Date.now());
     } catch (error) {
@@ -197,6 +205,9 @@ export struct FriendTimetablePanel {
 
   private clearRange(): void {
     this.roomTarget = undefined;
+    this.studyPlace = '';
+    this.roomCheckedAt = 0;
+    this.studyEvent = undefined;
     this.rangeRevision = -1;
     this.range = [];
     this.endIndex = 0;
@@ -221,6 +232,63 @@ export struct FriendTimetablePanel {
     this.roomTarget = new ClassroomTarget(from, last.to, this.selected.id);
   }
 
+  private async arrangeStudy(): Promise<void> {
+    const table = this.selected;
+    const first = this.range[0];
+    const last = this.range[this.endIndex];
+    if (this.disposed || !this.visible || this.studySaving || !first || !last || !table ||
+      this.revision !== this.rangeRevision || this.roomTarget || this.studyEvent) return;
+    if (last.to <= Date.now()) { this.toast('请选择尚未结束的时段'); return; }
+    const event = new EasEventItem();
+    event.type = EasEventType.OTHER;
+    event.timetableId = table.id;
+    event.name = '一起自习';
+    event.place = this.studyPlace.trim();
+    event.from = first.from;
+    event.to = last.to;
+    this.studySaving = true;
+    try {
+      const rows = await this.readEvents(table);
+      if (this.disposed || !this.visible) return;
+      this.personal = rows.filter(row => row.type === EasEventType.OTHER);
+      const existing = rows.find(row => row.type === EasEventType.OTHER && row.name === event.name &&
+        row.from === event.from && row.to === event.to && row.place === event.place);
+      if (existing) { this.studyEvent = existing; this.toast('这场自习已在课表中'); return; }
+      const conflict = rows.find(row => row.type !== EasEventType.TAG && row.from < event.to && row.to > event.from);
+      if (conflict) { this.toast('与“' + conflict.name + '”时间重叠'); return; }
+      const choice = await this.getUIContext().getPromptAction().showDialog({
+        title: '添加自习日程？',
+        message: table.name + '\n' + friendDate(event.from, true) + ' ' + friendTime(event.from) + ' – ' +
+          friendTime(event.to) + (event.place ? '\n' + event.place : '') + this.roomCheckText(),
+        buttons: [{ text: '取消', color: $r('app.color.hita_text_secondary') }, { text: '添加', color: HitaColors.primary }]
+      });
+      if (choice.index !== 1 || this.disposed || !this.visible) return;
+      await RdbHelper.getInstance().addPersonalEvent(event);
+      if (!this.disposed) {
+        this.personal.push(event);
+        this.studyEvent = event;
+      }
+    } catch (error) {
+      this.toast(error instanceof Error && /[\u4e00-\u9fa5]/.test(error.message) ?
+        error.message : '未能添加自习，请稍后重试');
+    } finally {
+      this.studySaving = false;
+    }
+  }
+
+  private roomCheckText(): string {
+    return this.roomCheckedAt ? '\n空教室查询于 ' + friendDate(this.roomCheckedAt) + ' ' +
+      friendTime(this.roomCheckedAt) + '，未预约' : '';
+  }
+
+  private async shareStudy(): Promise<void> {
+    const event = this.studyEvent;
+    if (!event || this.disposed || !this.visible || this.studySaving) return;
+    const text = '一起自习 ' + friendDate(event.from, true) + ' ' + friendTime(event.from) + '–' +
+      friendTime(event.to) + (event.place ? ' 地点：' + event.place : '') + this.roomCheckText();
+    if (!await FriendShare.invite(this.context(), text)) this.toast('无法打开分享面板，请稍后重试');
+  }
+
   private changeWeek(value: number): void {
     this.clearRange();
     const base = this.detail?.table || this.own;
@@ -230,7 +298,8 @@ export struct FriendTimetablePanel {
     this.weeks = base ? FriendSchedule.weekCount(base) : 1;
     this.week = Math.min(this.weeks, Math.max(1, value));
     if (!this.detail) this.compareWeek = this.week;
-    this.slots = base && (this.detail || others.length) ? FriendSchedule.week(base, others, this.week) : [];
+    this.slots = base && (this.detail || others.length) ?
+      FriendSchedule.week(base, others, this.week, this.detail ? [] : this.personal) : [];
     this.freeCount = this.slots.filter((slot: FriendSlot) => slot.free).length;
     this.revision++;
   }
@@ -613,7 +682,7 @@ export struct FriendTimetablePanel {
               .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
           }.width('100%').padding(HitaDesign.inset).alignItems(HorizontalAlign.Start)
           .backgroundColor(SURFACE).borderRadius(HitaDesign.cardRadius)
-          if (this.range.length > 1) {
+          if (this.range.length > 1 && !this.studyEvent) {
             Column({ space: HitaDesign.spaceXs }) {
               this.section('结束节次')
               ImmersiveHeader({ barHeight: HitaDesign.minTouchTarget, materialEnabled: CompatibleSheetMaterial.isEnabled() }) {
@@ -623,7 +692,10 @@ export struct FriendTimetablePanel {
                       FriendSheetButton({ label: '第 ' + slot.period + ' 节', fitContent: true,
                         buttonHeight: HitaDesign.controlHeight, variant: index === this.endIndex ?
                           HitaButtonVariant.PRIMARY : HitaButtonVariant.NEUTRAL,
-                        onTap: () => { this.endIndex = index; } })
+                        disabled: this.studySaving, onTap: () => {
+                          if (this.endIndex !== index) { this.studyPlace = ''; this.roomCheckedAt = 0; }
+                          this.endIndex = index;
+                        } })
                         .accessibilityText('至第' + slot.period + '节' + (index === this.endIndex ? '，已选' : ''))
                     }, (slot: FriendSlot) => slot.from.toString())
                   }
@@ -631,7 +703,25 @@ export struct FriendTimetablePanel {
               }
             }.width('100%')
           }
-          FriendSheetButton({ label: '查询空教室', onTap: () => this.queryRooms() })
+          if (this.studyEvent) {
+            this.note('已加入“' + (this.selected?.name ?? '课表') + '”' +
+              (this.studyEvent.place ? ' · ' + this.studyEvent.place : ''))
+            FriendSheetButton({ label: '分享自习邀请', onTap: () => { void this.shareStudy(); } })
+          } else {
+            Row({ space: HitaDesign.spaceXs }) {
+              TextInput({ text: this.studyPlace, placeholder: '自习地点（选填）' }).maxLength(80)
+                .fontSize(HitaDesign.body).fontColor(HitaColors.onSurface).backgroundColor(SURFACE)
+                .borderRadius(HitaDesign.fieldRadius).height(HitaDesign.buttonHeight).layoutWeight(1)
+                .enabled(!this.studySaving).onChange(value => {
+                  if (value !== this.studyPlace) this.roomCheckedAt = 0;
+                  this.studyPlace = value;
+                })
+              FriendSheetButton({ label: '查询空教室', variant: HitaButtonVariant.SECONDARY, fitContent: true,
+                disabled: this.studySaving, onTap: () => this.queryRooms() })
+            }.width('100%')
+            FriendSheetButton({ label: '发起自习', disabled: this.studySaving,
+              onTap: () => { void this.arrangeStudy(); } })
+          }
         }.width('100%').constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
         .padding({ left: HitaDesign.inset, right: HitaDesign.inset, top: HitaDesign.spaceXs,
           bottom: this.bottomInset + HitaDesign.spaceLg })
@@ -696,6 +786,12 @@ export struct FriendTimetablePanel {
       }
       if (this.roomTarget) {
         EmptyClassroomPage({ presentedAsSheet: true, target: this.roomTarget,
+          onChooseRoom: (place: string, checkedAt: number) => {
+            if (!this.roomTarget || this.rangeRevision !== this.revision || this.disposed) return;
+            this.studyPlace = place;
+            this.roomCheckedAt = checkedAt;
+            this.roomTarget = undefined;
+          },
           onClose: () => { this.roomTarget = undefined; } })
       }
     }.width('100%').height('100%').backgroundColor(CompatibleSheetMaterial.bodyColor(PAGE))

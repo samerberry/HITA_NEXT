@@ -1,6 +1,7 @@
 import { LearningTask, LearningTaskKind, LearningTaskRules } from '../../common/model/learning/LearningTask';
 import { EasEventItem, EasEventType } from '../../common/model/timetable/TimetableModels';
 import { NextClassModel } from './NextClassModel';
+import { platformName } from '../learning/platform/HomeworkBoard';
 
 export enum WidgetTab { COURSE, EXAM, TASK }
 
@@ -55,7 +56,8 @@ export class WidgetAgenda {
         item.title = NextClassModel.label(task.title, '未命名待办');
         const review = task.kind === LearningTaskKind.REVIEW;
         const subject = NextClassModel.label(review ? task.examName : task.courseName, '');
-        item.detail = LearningTaskRules.kindLabel(task.kind) + (subject ? ' · ' + subject : '');
+        const origin = task.platform ? platformName(task.platform) : LearningTaskRules.kindLabel(task.kind);
+        item.detail = origin + (subject ? ' · ' + subject : '');
         item.from = task.dueAt;
         item.to = LearningTaskRules.deadline(task);
         item.allDay = task.allDay;

@@ -4,7 +4,7 @@ import { GeniusTa } from './GeniusTa';
 import { Grader } from './Grader';
 import { RainClass } from './RainClass';
 import { HomeworkAuth, HomeworkFailure, HomeworkSnapshot } from './HomeworkTypes';
-import { HOMEWORK_SOURCES, HomeworkBoard } from './HomeworkBoard';
+import { HOMEWORK_REMINDER_MINUTES, HOMEWORK_SOURCES, HomeworkBoard } from './HomeworkBoard';
 import { HomeworkTransport } from './HomeworkTransport';
 import { HomeworkVault } from './HomeworkVault';
 
@@ -93,9 +93,9 @@ export class HomeworkService {
     const snapshot = await HomeworkService.read(auth, active);
     if (!active()) throw new HomeworkFailure('cancel');
     auth.accountId = snapshot.accountId;
-    // 重新登录时只有核实是同一账号，才可沿用读取失败的课程。
+    // 重新登录时只有核实是同一账号，才可沿用读取失败的课程与本地提醒。
     let same = false;
-    if (previous && snapshot.failedCourses.length) {
+    if (previous && (snapshot.failedCourses.length || previous.items.some(item => item.reminderMinutes !== undefined))) {
       try {
         const old = await HomeworkVault.read(previous.binding, previous.parts);
         same = old.platform === platform && old.accountId === auth.accountId;
@@ -142,6 +142,19 @@ export class HomeworkService {
         throw error as Error;
       }
       await RdbHelper.getInstance().storeHomeworkBoard(updated);
+    });
+  }
+
+  static async setReminder(platform: string, taskId: string, dueAt: number, minutes?: number): Promise<void> {
+    await HomeworkService.run(platform, async () => {
+      const board = await HomeworkService.current(platform);
+      if (!board) throw new HomeworkFailure('changed');
+      const item = board.items.find(row => HomeworkBoard.taskId(board, row) === taskId);
+      if (!item || item.dueAt !== dueAt) throw new HomeworkFailure('changed');
+      if (minutes !== undefined && (!HOMEWORK_REMINDER_MINUTES.includes(minutes) ||
+        item.dueAt - minutes * 60000 <= Date.now())) throw new HomeworkFailure('time');
+      item.reminderMinutes = minutes;
+      await RdbHelper.getInstance().storeHomeworkBoard(board);
     });
   }
 

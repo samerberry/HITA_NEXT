@@ -178,6 +178,10 @@ function upcoming(data: Object, courses: RainCourse[], now: number): RainEntry[]
 function uniqueEntries(source: RainEntry[]): RainEntry[] {
   const exact = new Map<string, RainEntry>();
   for (const entry of source) {
+    // 开考后同一场考试会从待考列表转入课程章节，保持本机提醒和卡片跳转使用的编号不变。
+    if (entry.kind === 'exam' && entry.business) {
+      entry.item.id = entry.item.courseId + '-exam-' + entry.business;
+    }
     const key = entry.item.courseId + ':' + entry.kind + ':' + (entry.business ? 'b' + entry.business : 'l' + entry.leaf);
     const previous = exact.get(key);
     if (!previous) {

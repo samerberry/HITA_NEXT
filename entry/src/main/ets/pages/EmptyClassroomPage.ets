@@ -41,6 +41,9 @@ export struct EmptyClassroomPage {
   // Both inputs stay fixed for the life of this query. Each selection mounts a new instance.
   presentedAsSheet: boolean = false;
   target: ClassroomTarget | undefined = undefined;
+  onChooseRoom?: (place: string, checkedAt: number) => void;
+  private checkedAt: number = 0;
+  private chosenRoom: string = '';
   onClose: () => void = () => {};
   @State private slot: ClassroomWindow | undefined = undefined;
   @State private manualWeek: boolean = false;
@@ -388,6 +391,7 @@ export struct EmptyClassroomPage {
       this.displayRooms(rooms);
       this.queried = true;
       this.cachedAt = 0;
+      this.checkedAt = Date.now();
       if (this.sheetVisible) {
         const refreshed: ClassroomRoom | undefined = this.rooms.find((room: ClassroomRoom): boolean => room.id === this.detailRoom.id);
         if (refreshed === undefined) {
@@ -564,7 +568,12 @@ export struct EmptyClassroomPage {
         $r('app.color.hita_page'))
       .bindSheet($$this.sheetVisible, this.classroomSheet(), {
         height: '80%', dragBar: true, showClose: false, preferType: SheetType.BOTTOM,
-        backgroundColor: $r('app.color.hita_surface'), maskColor: $r('app.color.hita_sheet_mask')
+        backgroundColor: $r('app.color.hita_surface'), maskColor: $r('app.color.hita_sheet_mask'),
+        onDisappear: () => {
+          const place = this.chosenRoom;
+          this.chosenRoom = '';
+          if (place) this.onChooseRoom?.(place, this.checkedAt);
+        }
       })
       .attributeModifier(new CompatibleLightModifier(24, this.presentedAsSheet &&
         CompatibleSheetMaterial.isEnabled(), true))
@@ -618,6 +627,19 @@ export struct EmptyClassroomPage {
               .onClick(() => this.selectDay(index + 1))
           })
         }.width('100%')
+        if (this.onChooseRoom && this.target && this.slot && this.detailDay === this.slot.day &&
+          this.slot.availability(this.detailRoom) === ClassroomAvailability.FREE) {
+          HitaButton({ label: '选作自习地点', buttonHeight: HitaDesign.controlHeight,
+            disabled: this.querying || this.cachedAt > 0 || !!this.error, onTap: () => {
+              if (!this.sheetVisible || !this.slot || this.detailDay !== this.slot.day ||
+                this.slot.availability(this.detailRoom) !== ClassroomAvailability.FREE || this.querying ||
+                this.cachedAt > 0 || this.error) return;
+              const name = this.detailRoom.name.trim();
+              const building = this.buildings[this.buildingIndex]?.name ?? '';
+              this.chosenRoom = (building && !name.includes(building) ? building + ' ' + name : name).slice(0, 80);
+              this.sheetVisible = false;
+            } })
+        }
         Divider().color($r('app.color.hita_control'))
         List({ space: 12, initialIndex: Math.max(0, (this.slot?.start ?? 1) - 2) }) {
           ForEach(this.detailRows, (row: ClassroomScheduleRow) => {

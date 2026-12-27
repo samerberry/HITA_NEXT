@@ -39,6 +39,9 @@ import { EasUserMessages } from '../feature/eas/EasUserMessages';
 import { EasApiClient } from '../feature/eas/EasApiClient';
 import { EasExamItem, EasTermItem } from '../feature/eas/model/EasModels';
 import { ExamSchedule } from '../feature/eas/ExamSchedule';
+import { AcademicChange, AcademicChanges } from '../feature/eas/data/AcademicChanges';
+import { AcademicChangeStore } from '../feature/eas/AcademicChangeStore';
+import { AcademicChangesCard } from '../feature/eas/AcademicChangesCard';
 import { EasTimetableImporter } from '../feature/eas/EasTimetableImporter';
 import { EventEditorForm } from './AddEventPage';
 
@@ -59,6 +62,10 @@ export struct ExamPage {
   @State upcoming: EasEventItem[] = [];
   @State past: EasEventItem[] = [];
   @State remoteExams: EasExamItem[] = [];
+  @State private examChanges: AcademicChange[] = [];
+  private queriedExams: EasExamItem[] = [];
+  private syncedSource: string = '';
+  private syncedTable: string = '';
   @State loading: boolean = true;
   @State learningTasks: LearningTask[] = [];
   @State querying: boolean = false;
@@ -149,6 +156,7 @@ export struct ExamPage {
 
   private async refreshSession(): Promise<void> {
     const generation: number = ++this.queryGeneration;
+    this.clearExamChanges();
     this.session = undefined;
     this.demoMode = false;
     this.hasSession = false;
@@ -298,6 +306,7 @@ export struct ExamPage {
     const session: EasSession = this.session;
     const generation: number = ++this.queryGeneration;
     this.querying = true;
+    this.clearExamChanges();
     this.queryWarning = false;
     this.remoteExams = [];
     this.queryMsg = '正在查询…';
@@ -323,6 +332,16 @@ export struct ExamPage {
       this.queryMsg = this.queryWarning ? result.failedTypes.join('、') + '查询失败，请重试' :
         (result.items.length === 0 ? '本学期暂无教务考试安排' : '');
       if (!this.demoMode) await this.syncQueriedExams(session, term, result, generation);
+      // 未返回的类别不能当成空结果。下次完整查询仍与上次完整查询比较。
+      if (!this.demoMode && result.failedTypes.length === 0 && generation === this.queryGeneration) {
+        const active = (): boolean => generation === this.queryGeneration && this.session === session;
+        const changes = await AcademicChangeStore.record(this.getUIContext().getHostContext() as common.Context,
+          session, term, 'EXAM', AcademicChanges.exams(result.items), active);
+        if (active()) {
+          this.queriedExams = result.items;
+          this.examChanges = changes;
+        }
+      }
     } catch (e) {
       if (generation !== this.queryGeneration) {
         return;
@@ -335,6 +354,25 @@ export struct ExamPage {
         this.querying = false;
       }
     }
+  }
+
+  private clearExamChanges(): void {
+    this.examChanges = [];
+    this.queriedExams = [];
+    this.syncedSource = '';
+    this.syncedTable = '';
+  }
+
+  private openChangedExam(index: number): void {
+    const item = this.queriedExams[index];
+    if (!item) return;
+    const range = ExamSchedule.parseRange(item.examDate, item.examTime);
+    const source = ExamSchedule.sourceKey(this.syncedSource, item);
+    // 打开同步后保留原 ID 的考试详情，继续使用其中的“复习”入口手动调整复习日期。
+    const event = range && this.syncedTable ? this.exams.find(exam => exam.timetableId === this.syncedTable &&
+      exam.examSource === source && exam.from === range[0]) : undefined;
+    if (event) this.openExamDetail(event);
+    else this.openRemoteDetail(item);
   }
 
   private async syncQueriedExams(session: EasSession, term: EasTermItem, result: EasExamQueryResult,
@@ -369,6 +407,8 @@ export struct ExamPage {
       const pendingKeys: string[] = pending.map((item: EasExamItem): string => ExamSchedule.sourceKey(source, item));
       await RdbHelper.getInstance().syncExamEvents(target, source, events, pendingKeys, complete);
       if (generation !== this.queryGeneration) return;
+      this.syncedTable = target;
+      this.syncedSource = source;
       await this.loadExams();
     } catch (_) {
       if (generation === this.queryGeneration) {
@@ -639,6 +679,11 @@ export struct ExamPage {
                   onTap: () => this.loadExams() })
               }
               .width('100%')
+            }
+          }
+          if (this.examChanges.length > 0) {
+            ListItem() {
+              AcademicChangesCard({ changes: this.examChanges, onOpen: (index: number) => this.openChangedExam(index) })
             }
           }
           if (this.upcoming.length > 0) {

@@ -19,6 +19,23 @@ export class PlanYear {
   passed: number = 0;
 }
 
+/** 本机只保存两端的键。名称、学分和是否通过均从当次教务查询取得。 */
+export interface PlanClaim {
+  source: string;
+  target: string;
+}
+
+export interface ClaimTarget {
+  key: string;
+  title: string;
+  detail: string;
+}
+
+export interface AppliedClaim {
+  row: EasCourseScoreItem;
+  target: ClaimTarget;
+}
+
 export class WeihaiStudyPlan {
   profile: string = '';
   profileKey: string = '';
@@ -43,37 +60,134 @@ export class WeihaiStudyPlan {
   passed: Map<string, EasCourseScoreItem> = new Map<string, EasCourseScoreItem>();
   categories: string[] = [];
   outside: EasCourseScoreItem[] = [];
+  groups: string[] = [];
+  // 课组要求页可能暂时缺失。保存时保留全部原始记录，claims 仅用于本次可验证的匹配。
+  storedClaims: PlanClaim[] = [];
+  claims: PlanClaim[] = [];
+  applied: AppliedClaim[] = [];
+  recognized: Map<string, EasCourseScoreItem> = new Map<string, EasCourseScoreItem>();
 
   static key(code: string, name: string): string {
     return code.trim() ? code.trim().toUpperCase() : 'name:' + Catalog.nameKey(name);
   }
 
-  reconcile(scores: EasCourseScoreItem[]): void {
+  static scoreKey(row: EasCourseScoreItem): string {
+    return WeihaiStudyPlan.key(row.courseCode, row.courseName);
+  }
+
+  /** 只允许认领本方案有明确名称的课组或还没有通过的课程。 */
+  claimTargets(): ClaimTarget[] {
+    const targets: ClaimTarget[] = [];
+    const groups = new Set<string>(this.groups);
+    const listed = new Set<string>();
+    for (const year of this.years) {
+      for (const course of year.courses) {
+        const group = course.category;
+        if (group) groups.add(group);
+        const key = WeihaiStudyPlan.key(course.code, course.name);
+        if (this.passed.has(key) || this.recognized.has(key) || listed.has(key)) continue;
+        listed.add(key);
+        const detail = [year.title, course.code, group, course.credit >= 0 ? course.credit + ' 学分' : '']
+          .filter((text: string) => !!text).join(' · ');
+        targets.push({ key: 'course:' + key, title: course.name, detail });
+      }
+    }
+    groups.forEach((group: string) => {
+      targets.push({ key: 'group:' + group, title: group, detail: '课组' });
+    });
+    return targets;
+  }
+
+  /** 始终从原始通过成绩重算，撤销、刷新、重修均不能叠加学分。 */
+  withClaims(claims: PlanClaim[]): WeihaiStudyPlan {
+    const next = new WeihaiStudyPlan();
+    next.profile = this.profile;
+    next.profileKey = this.profileKey;
+    next.target = this.target;
+    next.groups = this.groups;
+    next.requirements = this.requirements;
+    next.notes = this.notes;
+    next.notices = this.notices;
+    next.years = this.years.map((year: PlanYear) => {
+      const copy = new PlanYear();
+      copy.title = year.title;
+      copy.courses = year.courses;
+      return copy;
+    });
+    if (this.scoresReady) next.reconcile(Array.from(this.passed.values()), claims);
+    return next;
+  }
+
+  /** 预览与保存共用同一计算，空目标仅撤销这一门课。 */
+  withClaimChange(source: string, target: string): WeihaiStudyPlan {
+    const updated = this.storedClaims.filter((claim: PlanClaim) => claim.source !== source);
+    if (target) updated.push({ source, target });
+    const next = this.withClaims(updated);
+    const valid = target ? next.claims.some((claim: PlanClaim) => claim.source === source && claim.target === target) :
+      this.claims.some((claim: PlanClaim) => claim.source === source);
+    if (!valid) throw new Error('关联目标已变更');
+    return next;
+  }
+
+  reconcile(scores: EasCourseScoreItem[], claims: PlanClaim[] = []): void {
+    this.earned = 0;
+    this.matched = 0;
+    this.passed.clear();
+    this.recognized.clear();
+    this.categories = [];
+    this.outside = [];
+    this.storedClaims = claims.slice();
+    this.claims = [];
+    this.applied = [];
     const planned = new Map<string, LegacyCourseAttributes>();
     for (const year of this.years) {
       for (const course of year.courses) planned.set(WeihaiStudyPlan.key(course.code, course.name), course);
     }
     for (const row of scores) {
       if (localScoreStatistics([row]).passed !== 1) continue;
-      const key = WeihaiStudyPlan.key(row.courseCode, row.courseName);
+      const key = WeihaiStudyPlan.scoreKey(row);
       const previous = this.passed.get(key);
       if (!previous || previous.credits < row.credits) this.passed.set(key, row);
+    }
+    const targets = new Map<string, ClaimTarget>();
+    if (claims.length) {
+      for (const choice of this.claimTargets()) targets.set(choice.key, choice);
+    }
+    const manual = new Map<string, string>();
+    for (const claim of claims) {
+      const row = this.passed.get(claim.source);
+      const choice = targets.get(claim.target);
+      if (!row || !choice || planned.has(claim.source) || manual.has(claim.source)) continue;
+      if (claim.target.startsWith('course:')) {
+        const key = claim.target.slice('course:'.length);
+        const course = planned.get(key);
+        if (!course || this.recognized.has(key)) continue;
+        this.recognized.set(key, row);
+        manual.set(claim.source, course.category || course.property);
+      } else {
+        manual.set(claim.source, choice.title);
+      }
+      this.claims.push(claim);
+      this.applied.push({ row, target: choice });
     }
     const sums = new Map<string, number>();
     this.passed.forEach((row: EasCourseScoreItem, key: string) => {
       const course = planned.get(key);
-      if (course) this.matched += row.credits;
+      const credits = Number.isFinite(row.credits) ? Math.max(0, row.credits) : 0;
+      if (course || manual.has(key)) this.matched += credits;
       else this.outside.push(row);
-      const category = course?.category || row.courseCategory || course?.property || row.courseProperty || '未分类';
-      sums.set(category, (sums.get(category) ?? 0) + row.credits);
-      this.earned += row.credits;
+      const category = manual.get(key) || course?.category || row.courseCategory || course?.property || row.courseProperty || '未分类';
+      sums.set(category, (sums.get(category) ?? 0) + credits);
+      this.earned += credits;
     });
     sums.forEach((credits: number, label: string) => {
       this.categories.push(label + ' · ' + Number(credits.toFixed(2)) + ' 学分');
     });
     for (const year of this.years) {
-      year.passed = year.courses.filter((c: LegacyCourseAttributes) =>
-        this.passed.has(WeihaiStudyPlan.key(c.code, c.name))).length;
+      year.passed = year.courses.filter((c: LegacyCourseAttributes) => {
+        const key = WeihaiStudyPlan.key(c.code, c.name);
+        return this.passed.has(key) || this.recognized.has(key);
+      }).length;
     }
     this.scoresReady = true;
   }
@@ -99,7 +213,7 @@ export class WeihaiStudyPlan {
           continue;
         }
         if (notes ? labels.includes('年级') && labels.includes('专业') :
-          labels.some((v: string) => ['专业方向名称', '模块代码', '模块名称', '课程类别'].includes(v)) &&
+          labels.some((v: string) => ['专业方向名称', '模块代码', '模块名称', '课程类别', '课组名称'].includes(v)) &&
           labels.some((v: string) => v.includes('学分'))) {
           headers = labels;
           continue;
@@ -108,6 +222,8 @@ export class WeihaiStudyPlan {
         const parts: string[] = [];
         cells.forEach((value: string, i: number) => {
           const title = headers[i] ?? '';
+          if (!notes && cells.length === headers.length && /^(模块名称|课程类别|课组名称)$/.test(title) &&
+            value && !/^(-+|无|合计|总计)$/.test(value) && !this.groups.includes(value)) this.groups.push(value);
           if (value && title !== '序号' && title !== '操作') {
             parts.push((title && cells.length > 1 ? title + ' ' : '') + value);
           }

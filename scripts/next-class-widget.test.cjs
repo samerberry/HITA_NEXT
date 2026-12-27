@@ -255,7 +255,11 @@ test('reads the chosen timetable, falls back when deleted, and never requests ac
       init: async () => {},
       getTimetableById: async id => exists ? { id } : undefined,
       getUpcomingExams: async time => [course('exam', 1, { type: 'EXAM', from: time, to: time + minute })],
-      getLearningTasks: async () => [{ id: 'work', completedAt: 0, dueAt: 0, title: '复习电路' }],
+      getLearningTasks: async includePlatforms => [
+        { id: 'work', completedAt: 0, dueAt: 0, title: '复习电路' },
+        ...(includePlatforms ? [{ id: 'remote-rain-demo', platform: 'rain', completedAt: 0, dueAt: Date.now() + minute,
+          title: '单元测验', courseName: '模拟课', platformLink: 'private-url', note: 'private-note' }] : [])
+      ],
       getEventsOfTimetable: async id => {
         readIds.push(id);
         const liveNow = Date.now();
@@ -280,7 +284,10 @@ test('reads the chosen timetable, falls back when deleted, and never requests ac
   const chosenSnapshot = await service.load({}, true);
   assert.equal(chosenSnapshot.dataState, 'ready');
   assert.equal(JSON.parse(chosenSnapshot.examJson)[0].id, 'exam');
-  assert.equal(JSON.parse(chosenSnapshot.taskJson)[0].id, 'work');
+  const tasks = JSON.parse(chosenSnapshot.taskJson);
+  assert.deepEqual(tasks.map(task => task.id), ['remote-rain-demo', 'work']);
+  assert.equal(tasks[0].detail, '雨课堂 · 模拟课');
+  assert.doesNotMatch(chosenSnapshot.taskJson, /private-url|private-note/);
   const chosenView = NextClassModel.view(chosenSnapshot.scheduleJson, true, 'ready', Date.now());
   assert.equal(chosenView.place, '当前课表地点');
   assert.equal(chosenView.teacher, '当前课表教师');
