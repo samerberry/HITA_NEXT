@@ -58,7 +58,7 @@ export struct EasCredentialEditor {
     this.getUIContext().showAlertDialog({
       title: '如何获取 TOTP 密钥？',
       message: '1. 登录学校统一身份认证平台，在账号安全设置中找到动态令牌绑定入口。\n\n' +
-        '2. 绑定时，若二维码旁有「无法扫码」或「手动输入」选项，点击查看 Base32 密钥。\n\n' +
+        '2. 绑定时，若二维码旁有“无法扫码”或“手动输入”选项，点击查看 Base32 密钥。\n\n' +
         '没有密钥可以留空。请勿填写六位动态验证码，也不要向他人分享密钥或二维码。',
       confirm: { value: '知道了', action: () => {} }
     });

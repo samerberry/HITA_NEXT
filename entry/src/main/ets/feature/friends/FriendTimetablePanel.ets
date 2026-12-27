@@ -93,7 +93,7 @@ export struct FriendTimetablePanel {
   private syncKnock(): void {
     this.sender.disable();
     if (!this.visible || this.disposed || !this.foreground || this.screen !== View.Preview || !this.token) return;
-    this.sender.enable(this.context(), this.token, () => this.toast('碰一碰发送失败，请点「分享」重试'));
+    this.sender.enable(this.context(), this.token, () => this.toast('碰一碰发送失败，请点“分享”重试'));
   }
 
   private go(view: View): void {
@@ -324,7 +324,7 @@ export struct FriendTimetablePanel {
     const target = this.detail.table;
     try {
       const answer = await this.getUIContext().getPromptAction().showDialog({
-        title: '移除好友课表', message: '从本机移除「' + target.nickname + '」的课表？',
+        title: '移除好友课表', message: '从本机移除“' + target.nickname + '”的课表？',
         buttons: [{ text: '取消', color: $r('app.color.hita_text_secondary') }, { text: '移除', color: HitaColors.error }]
       });
       if (answer.index !== 1 || this.disposed || this.detail?.table.shareId !== target.shareId) return;

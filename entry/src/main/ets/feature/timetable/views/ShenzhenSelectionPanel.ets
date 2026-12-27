@@ -250,7 +250,7 @@ export struct ShenzhenSelectionPanel {
   private scheduleNotice(): string {
     const notes: string[] = [];
     if (this.preview.incomplete.length > 0) {
-      notes.push(this.preview.incomplete.length.toString() + ' 门排课不完整，见「课程」');
+      notes.push(this.preview.incomplete.length.toString() + ' 门排课不完整，见“课程”');
     }
     if (!this.preview.hasCalendar) notes.push('暂无校历');
     if (this.preview.defaultSchedule) notes.push('暂用默认作息');

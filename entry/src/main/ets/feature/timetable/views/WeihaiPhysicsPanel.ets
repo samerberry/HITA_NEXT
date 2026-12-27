@@ -309,7 +309,7 @@ export struct WeihaiPhysicsPanel {
         .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
       Text(item.lesson.place).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
       if (item.conflict) {
-        Text('与「' + item.conflict + '」时间重叠').fontSize(HitaDesign.caption).fontColor($r('app.color.hita_warning'))
+        Text('与“' + item.conflict + '”时间重叠').fontSize(HitaDesign.caption).fontColor($r('app.color.hita_warning'))
       }
     }.alignItems(HorizontalAlign.Start).width('100%').padding(HitaDesign.inset)
     .backgroundColor(CompatibleSheetMaterial.cardColor($r('app.color.hita_surface'))).borderRadius(HitaDesign.cardRadius)

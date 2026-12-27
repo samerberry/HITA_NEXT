@@ -508,7 +508,7 @@ export struct ExamPage {
     try {
       const result = await this.getUIContext().getPromptAction().showDialog({
         title: '删除考试',
-        message: '确定删除「' + event.name + '」吗？',
+        message: '确定删除“' + event.name + '”吗？',
         buttons: [
           { text: '取消', color: $r('app.color.hita_text_secondary_7b8498') },
           { text: '删除', color: $r('app.color.hita_error') }

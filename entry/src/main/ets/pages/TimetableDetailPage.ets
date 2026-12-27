@@ -383,7 +383,7 @@ struct TimetableDetailPage {
     this.detailScroller.closeAllSwipeActions();
     this.getUIContext().getPromptAction().showDialog({
       title: '删除整门课程',
-      message: '确定删除「' + row.subject.name + '」及其全部 ' + row.classCount.toString() + ' 次课吗？',
+      message: '确定删除“' + row.subject.name + '”及其全部 ' + row.classCount.toString() + ' 次课吗？',
       buttons: [
         { text: '取消', color: $r('app.color.hita_text_secondary_7b8190') },
         { text: '删除', color: HitaColors.error }
