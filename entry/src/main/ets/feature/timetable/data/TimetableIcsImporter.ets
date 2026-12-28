@@ -2,7 +2,7 @@
  * TimetableIcsImporter.ets — 从 .ics 日历文件导入为一张新的本地课表。
  *
  * 系统文件选择器选取文件 → IcsParser 展开事件 → 新建课表并按课程名建科目；
- * 名称含“考试”的条目写为考试事件。导入后设为当前课表。
+ * 优先使用 HITA 导出的类型。普通文件仍按名称识别考试。
  */
 import { common } from '@kit.AbilityKit';
 import { buffer } from '@kit.ArkTS';
@@ -86,10 +86,10 @@ export class TimetableIcsImporter {
     for (let i: number = 0; i < events.length; i++) {
       const ics: IcsEventInstance = events[i];
       const event: EasEventItem = new EasEventItem();
-      event.type = /考试/.test(ics.summary) ? EasEventType.EXAM : EasEventType.CLASS;
+      event.type = TimetableIcsImporter.eventType(ics);
       event.name = ics.summary;
       event.place = ics.location;
-      event.teacher = TimetableIcsImporter.teacherOf(ics.description);
+      event.teacher = TimetableIcsImporter.teacherOf(ics.description, event.type);
       event.timetableId = timetable.id;
       event.from = ics.from;
       event.to = ics.to;
@@ -119,7 +119,7 @@ export class TimetableIcsImporter {
     result.success = true;
     result.timetableId = timetable.id;
     result.eventCount = events.length;
-    result.message = '已导入 ' + subjects.size.toString() + ' 门课程，共 ' + events.length.toString() + ' 个课次';
+    result.message = '已导入 ' + subjects.size.toString() + ' 门课程，共 ' + events.length.toString() + ' 项安排';
     return result;
   }
 
@@ -156,16 +156,22 @@ export class TimetableIcsImporter {
     const handled: Set<string> = new Set<string>();
     let unchanged: number = 0;
     for (const ics of events) {
-      const type: EasEventType = /考试/.test(ics.summary) ? EasEventType.EXAM : EasEventType.CLASS;
+      const type: EasEventType = TimetableIcsImporter.eventType(ics);
       const key: string = TimetableIcsImporter.keyOf(type, ics.summary, ics.from, ics.to);
       if (handled.has(key)) {
         continue;
       }
       handled.add(key);
       const numbers: number[] = TimetableIcsImporter.periodNumbers(timetable.scheduleStructure, ics);
-      const teacher: string = TimetableIcsImporter.teacherOf(ics.description);
       const before: EasEventItem | undefined = local.get(key);
+      // 不带联系人的共享文件合回本机时，不能清掉原日程的联系人。
+      const teacher = TimetableIcsImporter.teacherOf(ics.description, type) ||
+        (type === EasEventType.OTHER && before ? before.teacher : '');
       if (before !== undefined) {
+        if (type === EasEventType.OTHER && before.id.startsWith('library-booking-')) {
+          unchanged++;
+          continue;
+        }
         if (before.place === ics.location && before.teacher === teacher &&
           before.fromNumber === numbers[0] && before.lastNumber === numbers[1]) {
           unchanged++;
@@ -181,6 +187,8 @@ export class TimetableIcsImporter {
         updated.to = before.to;
         updated.createdAt = before.createdAt;
         updated.color = before.color;
+        updated.examSource = before.examSource;
+        updated.personalReminderMinutes = before.personalReminderMinutes;
         updated.place = ics.location;
         updated.teacher = teacher;
         updated.fromNumber = numbers[0];
@@ -252,8 +260,18 @@ export class TimetableIcsImporter {
     return name.replace(/\.ics$/i, '').trim();
   }
 
-  /** 与导出端“教师：xxx”对称，同时兼容常见的“老师/授课教师/Teacher”写法。 */
-  private static teacherOf(description: string): string {
+  private static eventType(item: IcsEventInstance): EasEventType {
+    if (item.hitaType === 'OTHER') return EasEventType.OTHER;
+    if (item.hitaType === 'CLASS') return EasEventType.CLASS;
+    if (item.hitaType === 'EXAM') return EasEventType.EXAM;
+    return /考试/.test(item.summary) ? EasEventType.EXAM : EasEventType.CLASS;
+  }
+
+  private static teacherOf(description: string, type: EasEventType): string {
+    if (type === EasEventType.OTHER) {
+      const contact = /^联系人\s*[：:]\s*([^\n]+)/.exec(description);
+      return contact ? contact[1].trim() : '';
+    }
     const m: RegExpExecArray | null = /(?:授课教师|教师|老师|Teacher)\s*[：:]\s*([^\n]+)/i.exec(description);
     return m === null ? '' : m[1].trim();
   }

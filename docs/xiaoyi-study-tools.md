@@ -47,7 +47,8 @@
   返回 course（eventId/subjectId/timetableId/name/type/date/startTime/endTime/place/teacher），不返回作业task。
   同样安排已存在返回 already_exists；确认前关联科目被修改/删除、学期开始日期变化或被手动添加时拒绝旧草稿。
 - `StudyQuery`：courses 按名称/课程代码查找，精确匹配优先；同名不同subjectId均返回。
-  tasks 仅查询当前课表的 HOMEWORK，默认 status=pending；也支持 completed/all。
+  tasks 查询当前课表的 HOMEWORK 和本机可见的平台作业，默认 status=pending，也支持 completed/all。
+  平台作业标记 readOnly=true 和 platform，只读本地摘要。按 subjectId 筛选时只匹配当前课表中唯一同名的课程。
   keyword 匹配作业标题或课程名称，subjectId 精确关联，dueDate 查询该日截止的作业。
   默认 limit=10，范围1～50；offset为非负整数。结果包含 records、total、returned、hasMore、nextOffset。
   records 中课程有 subjectId/timetableId/name/courseCode，作业有 taskId/title/note/courseName/dueDate/dueTime/allDay/remindAt/completed等。
@@ -58,7 +59,7 @@
 - 日期支持 YYYY-MM-DD、MM-DD、M月D日、今天/明天/后天/下周一等明确某天的相对日期。
   日期由设备本地时区计算，星期一到星期日为日历周。未指定年份取下一次到来的该月该日（今天也可），
   非法日期、只有“下周”等不确定具体日期会报错，不能由模型猜。2月29日需明确有效年份。
-- `PrepareTaskCompletion`：必须使用刚查询到的 taskId；仅完成当前课表课程作业。
+- `PrepareTaskCompletion` 仅完成当前课表的本地课程作业。使用刚查询到的 taskId，平台作业需前往原平台完成。
   完成后取消该作业已发布的通知，后续提醒循环不会再次提醒它。
 - `requestKey`：8～80位字母、数字、`-`、`_`。相同请求重试复用；同一key改变内容会拒绝。
   在平台设为必填且对模型可见，**不要填写固定缺省值**。每次新操作生成新的随机UUID，参数完全相同的重试复用；
@@ -108,7 +109,7 @@ PrepareHomework 当时“是否涉及端侧 App 操控”为“是”；当前�
 
 数据库事务测试使用真实内存 SQLite，覆盖原子提交、失败回滚、重试、取消、过期、课程变化和任务修订冲突。
 后台/前台执行器与确认页控制逻辑另有回归测试。数据库与确认回执存于本机，不上传账号、Cookie或密码。
-学习待办内容通过用户配置的小艺端插件返回给智能体处理，查询默认限定当前选中课表。
+学习待办内容通过用户配置的小艺端插件返回给智能体处理。手动作业限定当前选中课表，平台作业只返回本机可见的任务摘要，不包含平台链接和登录凭据。
 
 现有 Agent Framework Kit 入口依赖真机的小艺组件，本地 API23 模拟器缺少该组件、API26镜像尚未安装。
 本次本地编译及逻辑回归不能替代平台联调和浅/深色真机界面验收。

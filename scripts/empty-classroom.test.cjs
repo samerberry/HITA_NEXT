@@ -522,6 +522,88 @@ for (const campus of [C.SHENZHEN, C.BENBU, C.WEIHAI]) {
 function linkedRoom(id, occupied = [], unknown = []) {
   return Object.assign(new ClassroomRoom(), { id, name:id, occupied, unknown });
 }
+
+test('standalone classroom day, duration and start filters sort locally while leaving weekly data intact', () => {
+  const { EasTimetable } = load('common/model/timetable/TimetableModels.ets', {}, modules);
+  const page = pageWithService(class {});
+  page.schedule = EasTimetable.getWeihaiTimeStructure();
+  page.browseDay = 1;
+  const rooms = [linkedRoom('busy', [{day: 1, period: 1}]), linkedRoom('short', [{day: 1, period: 2}]),
+    linkedRoom('unknown', [], [{day: 1, period: 1}]), linkedRoom('two', [], [{day: 1, period: 3}]),
+    linkedRoom('long', [{day: 2, period: 2}])];
+  page.displayRooms(rooms);
+  const ids = () => page.rooms.map(r => r.id);
+  assert.deepEqual(ids(), ['long', 'two', 'short', 'busy', 'unknown']);
+  assert.deepEqual(rooms.map(r => r.id), ['busy', 'short', 'unknown', 'two', 'long']);
+  assert.equal(page.roomState(rooms[2]), '未知');
+  assert.equal(page.roomState(rooms[0]), '占用');
+  assert.equal(page.filterLabel(4), '08:00 起');
+  const select = (kind, title) => {
+    page.getUIContext = () => ({showTextPickerDialog: opts => {
+      const index = opts.range.findIndex(label => label.startsWith(title));
+      assert.ok(index >= 0, title);
+      opts.onAccept({index});
+    }});
+    page.chooseFilter(kind);
+  };
+  select(5, '至少90分钟');
+  assert.deepEqual(ids(), ['long', 'two']);
+  select(5, '连续3整节');
+  assert.deepEqual(ids(), ['long']);
+  select(4, '第 3 节');
+  assert.deepEqual(ids(), []);
+  assert.match(page.emptyMessage, /没有符合条件/);
+  select(5, '仅看空闲');
+  assert.deepEqual(ids(), ['busy', 'short', 'unknown', 'long']);
+  assert.equal(page.filterLabel(4), '10:05 起');
+  page.openDetail(page.rooms[0]);
+  assert.deepEqual(page.detailRows.filter(row => page.inSelection(row)).map(row => row.number), [3, 4]);
+  page.selectDay(2);
+  assert.ok(page.detailRows.every(row => !page.inSelection(row)));
+  select(3, '周二');
+  assert.deepEqual(ids(), ['busy', 'short', 'unknown', 'two', 'long']);
+  page.openDetail(page.rooms[0]);
+  assert.equal(page.detailDay, 2);
+  assert.equal(page.studyDraft(Date.now()), undefined, 'no matching table');
+});
+
+test('study draft uses the matched campus timetable, remaining minutes, and fresh free room only', async () => {
+  const { EasTimetable, DAY_MILLIS } = load('common/model/timetable/TimetableModels.ets', {}, modules);
+  const page = pageWithService(class {});
+  const monday = new Date(2026, 7, 31).getTime();
+  const when = (hour, minute) => new Date(2026, 8, 9, hour, minute).getTime(); // week 2, Wednesday
+  const now = when(8, 39) + 1234;
+  page.weekTable = Object.assign(new EasTimetable(), {
+    id: 'mine', code: C.SHENZHEN + ':' + term().getCode(), startTime: monday, endTime: monday + 126 * DAY_MILLIS
+  });
+  page.schedule = EasTimetable.getDefaultTimeStructure();
+  page.browseDay = 3;
+  page.selectedWeek = 2;
+  assert.equal(page.liveStart(now), (8 * 60 + 39) * 60000);
+  assert.equal(page.liveStart(when(9, 20)), (9 * 60 + 25) * 60000);
+  assert.equal(page.liveStart(when(22, 30)), -1);
+  page.displayRooms([linkedRoom('A101', [], [{day: 3, period: 3}])]);
+  page.openDetail(page.rooms[0]);
+  const draft = page.studyDraft(now);
+  assert.deepEqual({...draft}, { type: 'OTHER', timetableId: 'mine', studyCode: page.weekTable.code,
+    studyPlace: '教学楼 A101', studyFrom: when(8, 40), studyTo: when(10, 15) });
+  let route;
+  page.getUIContext = () => ({getRouter: () => ({pushUrl: async params => { route = params; }})});
+  await page.openStudy(draft);
+  assert.equal(route.url, 'pages/AddEventPage');
+  assert.equal(route.params, draft);
+  assert.equal(page.studyDraft(when(9, 21)).studyFrom, when(9, 25));
+  assert.equal(page.studyDraft(when(10, 15)), undefined);
+  for (const [field, value] of [['cachedAt', now], ['querying', true], ['error', '未刷新'], ['detailDay', 4]]) {
+    const previous = page[field];
+    page[field] = value;
+    assert.equal(page.studyDraft(now), undefined, field);
+    page[field] = previous;
+  }
+  page.weekTable.code = C.WEIHAI + ':' + term().getCode();
+  assert.equal(page.studyDraft(now), undefined, 'different campus');
+});
+
 function linkedQuery(campus = C.SHENZHEN, overrides = {}) {
   const account = session(campus);
   const chosen = Object.assign(term(),{yearCode:'2024-2025'});

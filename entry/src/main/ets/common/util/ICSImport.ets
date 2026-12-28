@@ -14,6 +14,7 @@ const MAX_HORIZON_MS: number = 366 * DAY_MS;
 const BYDAY_CODES: string[] = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'];
 
 export class IcsEventInstance {
+  hitaType: string = '';
   uid: string = '';
   summary: string = '';
   location: string = '';
@@ -41,6 +42,7 @@ class IcsDate {
 }
 
 class IcsRawEvent {
+  hitaType: string = '';
   uid: string = '';
   summary: string = '';
   location: string = '';
@@ -131,6 +133,7 @@ export class IcsParser {
         }
         const item: IcsEventInstance = new IcsEventInstance();
         item.uid = raw.uid;
+        item.hitaType = raw.hitaType;
         item.summary = raw.summary;
         item.location = raw.location;
         item.description = raw.description;
@@ -146,6 +149,8 @@ export class IcsParser {
   private static applyProperty(ev: IcsRawEvent, prop: IcsProperty): void {
     if (prop.name === 'UID') {
       ev.uid = prop.value.trim();
+    } else if (prop.name === 'X-HITA-EVENT-TYPE') {
+      ev.hitaType = prop.value.trim().toUpperCase();
     } else if (prop.name === 'SUMMARY') {
       ev.summary = IcsParser.unescapeText(prop.value).trim();
     } else if (prop.name === 'LOCATION') {

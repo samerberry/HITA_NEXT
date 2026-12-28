@@ -95,18 +95,22 @@ export class ClassReminderScheduler {
     return plans;
   }
 
-  // 学习待办和主动开启提醒的图书馆预约跨课表生效，不依赖课程/考试提醒开关。
+  // 待办、预约和私人日程跨课表生效，不依赖课程/考试提醒开关。
   private static async personalPlans(context: common.UIAbilityContext, plans: PlannedReminder[]): Promise<void> {
     const rdb = RdbHelper.getInstance();
     await rdb.init(context);
     const now = Date.now();
-    for (const event of await rdb.getUpcomingLibraryReminders(now)) {
-      if (event.type !== EasEventType.OTHER || !event.id.startsWith('library-booking-notify-') ||
-        !Number.isFinite(event.from) || event.from <= now) continue;
-      const dueAt = event.from - 15 * 60000;
-      const title = event.name || '图书馆预约';
-      plans.push({ event, key: 'BOOKING:' + event.id + ':' + event.from.toString(), dueAt, expiresAt: event.from,
-        title, revision: JSON.stringify([title, event.place, event.timetableId, EasTimeTools.printTime(event.from)]) });
+    for (const event of await rdb.getUpcomingPersonalReminders(now)) {
+      if (event.type !== EasEventType.OTHER || !Number.isFinite(event.from) || event.from <= now) continue;
+      const booking = event.id.startsWith('library-booking-');
+      const minutes = booking ? (event.id.startsWith('library-booking-notify-') ? 15 : -1) :
+        (event.personalReminderMinutes ?? -1);
+      if (!Number.isInteger(minutes) || minutes <= 0 || minutes > 1440) continue;
+      const dueAt = event.from - minutes * 60000;
+      const title = event.name || (booking ? '图书馆预约' : '日程提醒');
+      const key = (booking ? 'BOOKING:' : 'PERSONAL:') + event.id + ':' + event.from.toString();
+      plans.push({ event, key, dueAt, expiresAt: event.from, title,
+        revision: JSON.stringify([title, event.place, event.timetableId, EasTimeTools.printTime(event.from), minutes]) });
     }
     for (const task of await rdb.getLearningTasks(true)) {
       if (task.completedAt > 0 || !(task.remindAt > 0) || (task.notifiedAt === task.remindAt && task.remindAt > now) ||
@@ -144,7 +148,8 @@ export class ClassReminderScheduler {
           try { await notificationManager.cancel(row.alertId); } catch (_) {}
         }
       }
-      if ((row.key.startsWith('TASK:') || row.key.startsWith('BOOKING:')) && !enabledKeys.has(row.key)) continue;
+      if ((row.key.startsWith('TASK:') || row.key.startsWith('BOOKING:') ||
+        row.key.startsWith('PERSONAL:')) && !enabledKeys.has(row.key)) continue;
       if (row.fireAt <= now && Number(row.key.substring(row.key.lastIndexOf(':') + 1)) > now) history.set(row.key, row.fireAt);
     }
     let displayed = 0;
@@ -228,7 +233,8 @@ export class ClassReminderScheduler {
     const event = plan.event;
     if (!event) return plan.title;
     const minutes = Math.max(1, Math.ceil((event.from - at) / 60000));
-    const action = event.type === EasEventType.OTHER ? '分钟后预约开始 · ' :
+    const action = event.type === EasEventType.OTHER ?
+      (event.id.startsWith('library-booking-') ? '分钟后预约开始 · ' : '分钟后日程开始 · ') :
       event.type === EasEventType.EXAM ? '分钟后考试 · ' : '分钟后上课 · ';
     return minutes.toString() + action +
       EasTimeTools.printTime(event.from) + ' · ' + (event.place || '地点待定');

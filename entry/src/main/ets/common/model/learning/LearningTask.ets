@@ -19,6 +19,9 @@ export class LearningTask {
   platform: string = '';
   platformKind: string = '';
   platformLink: string = '';
+  platformCourseId: string = '';
+  platformCheckedAt: number = 0;
+  platformCheckPending: boolean = false;
   courseCode: string = '';
   examId: string = '';
   examName: string = '';
@@ -60,6 +63,20 @@ export class LearningTaskRules {
     if (!task.allDay || task.dueAt === 0) return task.dueAt;
     const date: Date = new Date(task.dueAt);
     return new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime() - 1;
+  }
+
+  // 雨课堂试卷截止即下架，其他作业仍可标记为逾期。
+  static assessmentExpiry(platform: string, kind: string, dueAt: number): number {
+    return platform === 'rain' && (kind === '考试' || kind === '测验') ? dueAt : 0;
+  }
+
+  static platformExpiresAt(task: LearningTask): number {
+    return LearningTaskRules.assessmentExpiry(task.platform, task.platformKind, task.dueAt);
+  }
+
+  static platformExpired(task: LearningTask, now: number): boolean {
+    const end = LearningTaskRules.platformExpiresAt(task);
+    return end > 0 && end <= now;
   }
 
   static compareDeadlines(a: LearningTask, b: LearningTask): number {

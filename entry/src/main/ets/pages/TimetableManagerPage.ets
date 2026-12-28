@@ -1,6 +1,7 @@
 import { HitaDesign } from '../common/theme/HitaDesign';
 /** Android HITA-style timetable library. */
 import { common } from '@kit.AbilityKit';
+import { promptAction } from '@kit.ArkUI';
 import { DeleteParticleCard } from '../common/components/DeleteParticleCard';
 import { DeleteEffectController } from '../common/util/DeleteEffectController';
 import { HeaderBackButton } from '../common/components/HeaderBackButton';
@@ -13,10 +14,10 @@ import { STATUS_BAR_INSET_FALLBACK } from '../common/theme/StatusBarInset';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { RdbHelper } from '../common/db/RdbHelper';
-import { EasTimetable } from '../common/model/timetable/TimetableModels';
+import { EasEventItem, EasEventType, EasTimetable } from '../common/model/timetable/TimetableModels';
 import { HitaColors } from '../common/theme/HitaColors';
 import { HitaTag, HitaTagTone } from '../common/components/HitaTag';
-import { IcsExporter } from '../common/util/ICSExport';
+import { IcsExporter, IcsExportScope } from '../common/util/ICSExport';
 import { TimetableSelectionStore } from '../feature/timetable/data/TimetableSelectionStore';
 import { IcsImportResult, TimetableIcsImporter } from '../feature/timetable/data/TimetableIcsImporter';
 
@@ -186,6 +187,30 @@ struct TimetableManagerPage {
     }
   }
 
+  private async exportScope(events: EasEventItem[]): Promise<IcsExportScope | undefined> {
+    const classes = events.filter(e => e.type === EasEventType.CLASS).length;
+    const exams = events.filter(e => e.type === EasEventType.EXAM).length;
+    const personal = events.filter(e => e.type === EasEventType.OTHER);
+    if (personal.length === 0) return IcsExportScope.ACADEMIC;
+    const academic = classes + exams > 0;
+    const prefix = academic ? '全部安排' : '个人日程';
+    const safe: promptAction.Button = { text: prefix + '（不含联系人）', color: HitaColors.primary };
+    const buttons: [promptAction.Button, promptAction.Button?, promptAction.Button?] = [safe];
+    if (academic) buttons.unshift({ text: '仅课程和考试', color: HitaColors.primary });
+    if (personal.some(event => !!event.teacher)) {
+      buttons.push({ text: prefix + '（含联系人）', color: HitaColors.primary });
+    }
+    try {
+      const answer = await this.getUIContext().getPromptAction().showActionMenu({
+        title: '课程 ' + classes.toString() + ' · 考试 ' + exams.toString() + ' · 个人日程 ' + personal.length.toString(),
+        buttons: buttons
+      });
+      if (answer.index < 0 || answer.index >= buttons.length) return undefined;
+      if (academic && answer.index === 0) return IcsExportScope.ACADEMIC;
+      return answer.index === (academic ? 1 : 0) ? IcsExportScope.WITH_SCHEDULES : IcsExportScope.WITH_CONTACTS;
+    } catch (_) { return undefined; }
+  }
+
   /** Export the selected/current timetable as an ICS file saved where the user picks. */
   private async exportTimetable(timetable: EasTimetable): Promise<void> {
     if (this.exporting) {
@@ -193,12 +218,15 @@ struct TimetableManagerPage {
     }
     this.exporting = true;
     try {
-      const events = await RdbHelper.getInstance().getEventsOfTimetable(timetable.id);
+      const events = (await RdbHelper.getInstance().getEventsOfTimetable(timetable.id, true))
+        .filter(e => e.type !== EasEventType.TAG && e.from > 0 && e.to > e.from);
       if (events.length === 0) {
-        this.getUIContext().getPromptAction().showToast({ message: '当前课表没有可导出的课程' });
+        this.getUIContext().getPromptAction().showToast({ message: '当前课表没有可导出的安排' });
         return;
       }
-      const ics: string = IcsExporter.fromEvents(events, timetable.name);
+      const scope = await this.exportScope(events);
+      if (scope === undefined) return;
+      const ics: string = IcsExporter.fromEvents(events, timetable.name, scope);
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const options: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
       options.newFileNames = [TimetableManagerPage.exportFileName(timetable.name)];

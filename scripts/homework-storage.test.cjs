@@ -377,6 +377,91 @@ test('homework reminders follow deadline changes only for the same assignment, c
   assert.deepEqual(await HomeworkService.boards(), []);
 });
 
+test('local hiding suspends reminders, survives a verified reconnect, and resets on a new deadline or identity', async () => {
+  const { state, HomeworkService, HomeworkBoard, HomeworkSnapshot, HomeworkItem } = harness();
+  const minute = 60000;
+  let due = state.now + 90 * minute, course = 'c1';
+  const connect = account => HomeworkService.connectGenius(account, 'fixture', () => true);
+  const current = async (hidden = false) => HomeworkBoard.tasks(await HomeworkService.boards(), state.now, hidden)[0];
+  state.remote = auth => new HomeworkSnapshot(auth.accountId,
+    [Object.assign(new HomeworkItem('a1', '单元作业', '模拟课', due, course), { hidden: true, checkedAt: 999 })]);
+  await connect('first');
+  const first = await current();
+  assert.equal(first.platformCheckedAt, state.now, 'the server cannot set user choices or the local check time');
+  await HomeworkService.setReminder('genius', first.id, due, 60);
+  const reads = state.reads;
+  await HomeworkService.setHidden(first, true);
+  assert.equal(state.reads, reads);
+  assert.equal(await current(), undefined);
+  assert.equal((await current(true)).remindAt, 0);
+  assert.equal((await current(true)).completedAt, 0);
+  await assert.rejects(HomeworkService.setReminder('genius', first.id, due, 0), { reason: 'changed' });
+  await HomeworkService.refresh('genius');
+  await connect('first');
+  assert.equal(await current(), undefined);
+  await HomeworkService.setHidden(await current(true), false);
+  assert.equal((await current()).remindAt, due - 60 * minute);
+  await HomeworkService.setHidden(first, true);
+  due += minute;
+  await HomeworkService.refresh('genius');
+  assert.equal(await current(true), undefined);
+  assert.equal((await current()).remindAt, due - 60 * minute);
+  await assert.rejects(HomeworkService.setHidden(first, true), { reason: 'changed' });
+  const moved = await current();
+  await HomeworkService.setHidden(moved, true);
+  state.now = due - 5 * minute;
+  await HomeworkService.setHidden(moved, false);
+  assert.equal((await current()).remindAt, 0, 'no late notification on restore');
+  await HomeworkService.setHidden(moved, true);
+  course = 'c2';
+  await HomeworkService.refresh('genius');
+  assert.equal((await current()).platformCourseId, course);
+  await assert.rejects(HomeworkService.setHidden(moved, true), { reason: 'changed' });
+  const previous = await current();
+  await HomeworkService.setHidden(previous, true);
+  await connect('first');
+  assert.equal(await current(), undefined, 'hidden without a reminder also survives a reconnect');
+  await connect('second');
+  assert.notEqual((await current()).id, previous.id);
+  assert.equal(await current(true), undefined);
+  await assert.rejects(HomeworkService.setHidden(previous, true), { reason: 'changed' });
+  await HomeworkService.setHidden(await current(), true);
+  state.remote = auth => new HomeworkSnapshot(auth.accountId, []);
+  await HomeworkService.refresh('genius');
+  assert.equal(await current(true), undefined, 'submitted assignments disappear from both lists');
+});
+
+test('partial updates keep each course’s own check time; cached Rain papers expire offline without touching homework', () => {
+  const { state, HomeworkBoard, HomeworkSnapshot, HomeworkItem } = harness();
+  const due = new Date(2026, 11, 31, 23, 59).getTime();
+  state.now = due - 60000;
+  const item = (id, kind, end = due) => Object.assign(new HomeworkItem(id, id, '离散数学', end, id), { assessment: kind });
+  const merge = (items, failed, old) => HomeworkBoard.merge('rain', 'local', new HomeworkSnapshot('account', items, failed), old);
+  const original = merge([item('exam', '考试'), item('quiz', '测验'), item('work', undefined)], []);
+  const originalAt = state.now;
+  state.now += 1000;
+  const current = merge([Object.assign(item('quiz', '测验'), { checkPending: true }), item('work', undefined),
+    item('no-end', '考试', 0)], ['exam'], original);
+  const tasks = HomeworkBoard.tasks([current]);
+  assert.equal(tasks.length, 4);
+  for (const key of ['exam', 'quiz']) {
+    const task = tasks.find(t => t.title === key);
+    assert.equal(task.platformCheckPending, true);
+    assert.equal(task.platformCheckedAt, originalAt);
+  }
+  assert.equal(tasks.find(t => t.title === 'work').platformCheckPending, false);
+  assert.equal(tasks.find(t => t.title === 'work').platformCheckedAt, state.now);
+  assert.equal(original.items[0].checkPending, undefined);
+  current.items.find(t => t.id === 'quiz').hidden = true;
+  assert.equal(HomeworkBoard.tasks([current], due - 1, true).length, 1);
+  assert.equal(HomeworkBoard.tasks([current], due, true).length, 0);
+  for (const now of [due, due + 120000]) {
+    assert.deepEqual(HomeworkBoard.tasks([current], now).map(t => t.title), ['work', 'no-end']);
+  }
+  current.warning = 'network';
+  assert.equal(HomeworkBoard.tasks([current], due)[0].platformCheckPending, true);
+});
+
 test('a failed board commit or cancelled bind rolls back the new secret without losing the previous board', async () => {
   const { state, HomeworkService, HomeworkAuth, HomeworkSnapshot } = harness();
   const connect = () => HomeworkService.connectWeb(

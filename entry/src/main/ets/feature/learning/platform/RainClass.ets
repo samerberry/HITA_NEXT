@@ -58,6 +58,11 @@ function hasSubmitted(row: RainRow): boolean {
   return false;
 }
 
+// 有些详情只返回试卷配置。没有交卷字段时不能把列表刷新当成一次成功核对。
+function explicitlyUnsubmitted(row: RainRow): boolean {
+  return ['is_submitted', 'submitted', 'is_submit'].some(field => /^(false|no|0|未提交|未交卷)$/i.test(String(row[field])));
+}
+
 // 普通作业可以逐题提交。只答了部分题目时，作业还要留在待办里。
 function answered(problem: RainRow): boolean {
   if (!problem['user']) return false;
@@ -114,6 +119,8 @@ class RainEntry {
     this.business = business;
     this.startAt = startAt;
     this.completed = completed;
+    // 章节或待考列表中出现，并不表示已成功核对交卷状态。
+    item.checkPending = true;
     if (kind !== 'work') item.assessment = kind === 'exam' ? '考试' : '测验';
   }
 
@@ -188,6 +195,7 @@ function uniqueEntries(source: RainEntry[]): RainEntry[] {
       exact.set(key, entry);
     } else {
       previous.completed = previous.completed || entry.completed;
+      if (!entry.item.checkPending) previous.item.checkPending = false;
       previous.item.dueAt = previous.item.dueAt || entry.item.dueAt;
       previous.startAt = previous.startAt || entry.startAt;
     }
@@ -201,6 +209,7 @@ function uniqueEntries(source: RainEntry[]): RainEntry[] {
     if (matches.length === 1) {
       const previous = matches[0];
       previous.completed = previous.completed || entry.completed;
+      if (!entry.item.checkPending) previous.item.checkPending = false;
       previous.item.dueAt = previous.item.dueAt || entry.item.dueAt;
       previous.startAt = previous.startAt || entry.startAt;
       continue;
@@ -340,8 +349,8 @@ export class RainClass {
   }
 
   /** 网页「未完成」按章节编号读取学习进度。测验基本信息可能只包含试卷配置。 */
-  private async submittedQuizzes(course: RainCourse): Promise<Set<string>> {
-    const submitted = new Set<string>();
+  private async quizStates(course: RainCourse): Promise<Map<string, boolean>> {
+    const states = new Map<string, boolean>();
     const classroom = course.classroom;
     const referer = RainClass.ORIGIN + '/v2/web/studentLog/' + classroom;
     try {
@@ -363,16 +372,18 @@ export class RainClass {
         const status = state['status'];
         if (typeof status === 'number' || typeof status === 'string') {
           const code = Number(status);
-          if (Number.isSafeInteger(code) && code > 2) submitted.add(leaf);
+          if (Number.isSafeInteger(code) && code >= 1) states.set(leaf, code > 2);
         } else if (hasSubmitted(state)) {
-          submitted.add(leaf);
+          states.set(leaf, true);
+        } else if (explicitlyUnsubmitted(state)) {
+          states.set(leaf, false);
         }
       }
     } catch (error) {
       // 没有学习进度的课堂仍可通过测验详情确认交卷。限流、取消和失效会话由调用方处理。
       if (error instanceof HomeworkFailure && ['auth', 'cancel', 'limit'].includes(error.reason)) throw error;
     }
-    return submitted;
+    return states;
   }
 
   private async checkPending(entries: RainEntry[], courses: RainCourse[], now: number): Promise<void> {
@@ -384,19 +395,23 @@ export class RainClass {
       return (a.item.dueAt || Number.MAX_SAFE_INTEGER) - (b.item.dueAt || Number.MAX_SAFE_INTEGER);
     });
     const checked = new Map<string, RainEntry>();
-    const submittedByClass = new Map<string, Set<string>>();
+    const statesByClass = new Map<string, Map<string, boolean>>();
     let work = 0;
     let networkErrors = 0;
     for (const entry of active) {
       try {
         if (entry.kind === 'quiz') {
           const classroom = entry.item.courseId;
-          if (!submittedByClass.has(classroom)) {
+          if (!statesByClass.has(classroom)) {
             const course = courses.find(item => item.classroom === classroom);
-            const submitted = course?.university ? await this.submittedQuizzes(course) : new Set<string>();
-            submittedByClass.set(classroom, submitted);
+            const states = course?.university ? await this.quizStates(course) : new Map<string, boolean>();
+            statesByClass.set(classroom, states);
           }
-          entry.completed = submittedByClass.get(classroom)?.has(entry.leaf) ?? false;
+          const submitted = statesByClass.get(classroom)?.get(entry.leaf);
+          if (submitted !== undefined) {
+            entry.completed = submitted;
+            entry.item.checkPending = false;
+          }
         }
         if (entry.kind === 'work') {
           if (work++ >= MAX_WORK_CHECKS) break;
@@ -433,6 +448,7 @@ export class RainClass {
     const previous = checked.get(key);
     if (previous) {
       entry.completed = previous.completed;
+      if (!previous.item.checkPending) entry.item.checkPending = false;
       entry.item.dueAt = previous.item.dueAt || entry.item.dueAt;
       entry.startAt = previous.startAt || entry.startAt;
       return;
@@ -442,11 +458,14 @@ export class RainClass {
         RainClass.ORIGIN + '/v2/web/exam/' + classroom + '/' + entry.business));
       const result = cover['result'] ? object(cover['result']) : undefined;
       entry.completed = hasSubmitted(cover) || (!!result && (Number(result['status']) >= 3 || hasSubmitted(result)));
+      if (explicitlyUnsubmitted(cover) || (result && (/^[012]$/.test(String(result['status'])) ||
+        explicitlyUnsubmitted(result)))) entry.item.checkPending = false;
       entry.item.dueAt = deadline(cover['deadline']) || entry.item.dueAt;
       entry.startAt = deadline(cover['start_time']) || entry.startAt;
     } else {
       const quiz = object(await this.get('/v2/api/web/quiz/quiz_info?classroom_id=' + classroom + '&quiz_id=' + entry.business));
       entry.completed = hasSubmitted(quiz);
+      if (explicitlyUnsubmitted(quiz)) entry.item.checkPending = false;
       entry.item.dueAt = deadline(quiz['deadline']) || entry.item.dueAt;
     }
     checked.set(key, entry);
@@ -460,6 +479,7 @@ export class RainClass {
     const result = object(await this.get('/mooc-api/v1/lms/exercise/get_exercise_list/' + exercise + '/' + sku + '/'));
     if (hasSubmitted(result)) return true;
     const problems = rows(result['problems']);
+    if (problems.length > 0) entry.item.checkPending = false;
     return problems.length > 0 && problems.every(answered);
   }
 }

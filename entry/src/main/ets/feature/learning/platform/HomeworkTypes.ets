@@ -23,6 +23,10 @@ export class HomeworkItem {
   courseId: string;
   link: string;
   assessment?: string;
+  // 单条状态与整个连接的刷新时间可能不同。旧缓存没有明细核对时间。
+  checkedAt?: number;
+  checkPending?: boolean;
+  hidden?: boolean;
   // 仅由本机用户设置。0 表示截止时提醒，缺省表示关闭。
   reminderMinutes?: number;
 

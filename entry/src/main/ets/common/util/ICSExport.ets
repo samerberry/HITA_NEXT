@@ -26,18 +26,18 @@ function esc(s: string): string {
   out = out.replace(/\\/g, '\\\\');
   out = out.replace(/;/g, '\\;');
   out = out.replace(/,/g, '\\,');
-  out = out.replace(/\n/g, '\\n');
+  out = out.replace(/\r\n?|\n/g, '\\n');
   return out;
 }
 
-/** 截断超长行（RFC5545 建议 ≤75 八位字节；文本行直接截断，不影响导入）。 */
-function fold(line: string): string {
-  return line.length <= 200 ? line : line.substring(0, 200);
+export enum IcsExportScope {
+  ACADEMIC, WITH_SCHEDULES, WITH_CONTACTS
 }
 
 export class IcsExporter {
   /** 由事件列表生成 .ics 文本。 */
-  static fromEvents(events: EasEventItem[], calendarName: string): string {
+  static fromEvents(events: EasEventItem[], calendarName: string,
+    scope: IcsExportScope = IcsExportScope.ACADEMIC): string {
     const lines: string[] = [];
     lines.push('BEGIN:VCALENDAR');
     lines.push('VERSION:2.0');
@@ -49,19 +49,20 @@ export class IcsExporter {
       if (ev.from <= 0 || ev.to <= ev.from) {
         continue;
       }
-      if (ev.type === EasEventType.TAG && ev.name.length === 0) {
-        continue;
-      }
+      const personal = ev.type === EasEventType.OTHER;
+      if (personal ? (scope !== IcsExportScope.WITH_SCHEDULES && scope !== IcsExportScope.WITH_CONTACTS) :
+        (ev.type !== EasEventType.CLASS && ev.type !== EasEventType.EXAM)) continue;
       lines.push('BEGIN:VEVENT');
-      lines.push('UID:' + (ev.id.length > 0 ? ev.id : 'ev-' + i.toString()) + '@hitanext');
+      lines.push('UID:' + esc(ev.id.length > 0 ? ev.id : 'ev-' + i.toString()) + '@hitanext');
+      lines.push('X-HITA-EVENT-TYPE:' + ev.type);
       lines.push('DTSTART:' + fmt(ev.from));
       lines.push('DTEND:' + fmt(ev.to));
       lines.push('SUMMARY:' + esc(ev.name.length > 0 ? ev.name : '事件'));
       if (ev.place.length > 0) {
         lines.push('LOCATION:' + esc(ev.place));
       }
-      if (ev.teacher.length > 0) {
-        lines.push('DESCRIPTION:' + esc('教师：' + ev.teacher));
+      if (ev.teacher.length > 0 && (!personal || scope === IcsExportScope.WITH_CONTACTS)) {
+        lines.push('DESCRIPTION:' + esc((personal ? '联系人：' : '教师：') + ev.teacher));
       }
       lines.push('END:VEVENT');
     }

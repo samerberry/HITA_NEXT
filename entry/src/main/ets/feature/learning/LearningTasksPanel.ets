@@ -9,6 +9,7 @@ import { HitaDesign } from '../../common/theme/HitaDesign';
 import { CompatibleSheetMaterial } from '../../common/theme/CompatibleSheetMaterial';
 import { CompatiblePickerMaterial } from '../../common/theme/CompatiblePickerMaterial';
 import { ClassReminderScheduler } from '../timetable/data/ClassReminderScheduler';
+import { ClassReminderStore } from '../timetable/data/ClassReminderStore';
 import { ImmersiveHeader } from '../../common/components/ImmersiveHeader';
 import { HeaderBackButton } from '../../common/components/HeaderBackButton';
 import { HeaderActionButton } from '../../common/components/HeaderActionButton';
@@ -16,7 +17,7 @@ import { HitaButton, HitaButtonVariant } from '../../common/components/HitaButto
 import { CourseModeSegment } from '../timetable/views/CourseModeSegment';
 import { LearningTaskEditor } from './LearningTaskEditor';
 import { LearningTaskReminders } from './LearningTaskReminders';
-import { HitaListRow } from '../../common/components/HitaListRow';
+import { HitaListRow, HitaRowAccessory } from '../../common/components/HitaListRow';
 import { HOMEWORK_REMINDER_MINUTES, HomeworkBoard, platformName } from './platform/HomeworkBoard';
 import { HomeworkPlatforms } from './platform/HomeworkPlatforms';
 import { HomeworkService } from './platform/HomeworkService';
@@ -48,6 +49,8 @@ export struct LearningTasksPanel {
   @State private previewTaskId: string = '';
   @State private previewDone: boolean = false;
   @State showCompleted: boolean = false;
+  @State private showHidden: boolean = false;
+  @State private hiddenTasks: LearningTask[] = [];
   @State now: number = Date.now();
   @State private managingPlatforms: boolean = false;
   @State private boards: HomeworkBoard[] = [];
@@ -70,7 +73,7 @@ export struct LearningTasksPanel {
       if (!this.editing && !this.busy) void this.load();
       if (!this.examId) void this.readBoards();
     });
-    this.timer = setInterval(() => { this.now = Date.now(); }, 30000);
+    this.scheduleClock();
     this.receiveTaskRequest();
     this.load().then(() => {
       if (this.active && !this.examId && !this.error) void this.refreshPlatforms(true);
@@ -79,15 +82,35 @@ export struct LearningTasksPanel {
 
   aboutToDisappear(): void {
     this.active = false; this.generation++;
-    clearInterval(this.timer);
+    clearTimeout(this.timer);
     ScheduleChangeSignal.unsubscribe(this.signalKey);
+  }
+
+  private scheduleClock(): void {
+    clearTimeout(this.timer);
+    if (!this.active) return;
+    const now = Date.now();
+    let next = now + 30000;
+    for (const board of this.boards) {
+      for (const item of board.items) {
+        const expiry = LearningTaskRules.assessmentExpiry(board.platform, item.assessment ?? '', item.dueAt);
+        if (expiry > now && expiry < next) next = expiry;
+      }
+    }
+    this.now = now;
+    this.timer = setTimeout(() => this.scheduleClock(), next - now);
   }
 
   private async readBoards(): Promise<void> {
     const generation = ++this.boardGeneration;
     try {
       const boards = await HomeworkService.boards();
-      if (this.active && generation === this.boardGeneration) this.boards = boards;
+      if (this.active && generation === this.boardGeneration) {
+        this.boards = boards;
+        this.scheduleClock();
+        this.hiddenTasks = HomeworkBoard.tasks(boards, Date.now(), true).sort(LearningTaskRules.compareDeadlines);
+        if (!this.hiddenTasks.length) this.showHidden = false;
+      }
     } catch (_) {
       if (this.active && generation === this.boardGeneration) this.refreshError = '平台记录读取失败';
     }
@@ -176,9 +199,14 @@ export struct LearningTasksPanel {
       if (!discard) { this.requestedTaskId = ''; return; }
     }
     // A second desktop tap can arrive while the decision is on screen.
-    const task = this.tasks.find(item => item.id === this.requestedTaskId);
+    const remote = this.requestedTaskId.startsWith('remote-');
+    const task = this.tasks.find(item => item.id === this.requestedTaskId && !LearningTaskRules.platformExpired(item, Date.now()));
     this.requestedTaskId = '';
     if (task === undefined) {
+      if (remote) {
+        this.getUIContext().getPromptAction().showToast({ message: '这条作业已不在待办列表中' });
+        return;
+      }
       this.error = '这条待办已被删除';
       if (this.editing) this.getUIContext().getPromptAction().showToast({ message: this.error });
       return;
@@ -188,8 +216,9 @@ export struct LearningTasksPanel {
     this.edit(task, false);
   }
 
-  private scoped(kind: string = this.selectedKind): LearningTask[] {
-    return this.tasks.filter(task => {
+  private scoped(kind: string = this.selectedKind, source: LearningTask[] = this.tasks): LearningTask[] {
+    return source.filter(task => {
+      if (LearningTaskRules.platformExpired(task, this.now)) return false;
       if (this.subjectId.length > 0 &&
         !LearningTaskRules.belongsToSubject(task, this.data, this.timetableId, this.subjectId)) return false;
       if (this.examId.length > 0 && (task.examId !== this.examId || task.timetableId !== this.timetableId)) return false;
@@ -308,23 +337,45 @@ export struct LearningTasksPanel {
     finally { this.setBusy(false); }
   }
 
+  private async platformReminderStatus(task: LearningTask): Promise<string> {
+    try {
+      const store = ClassReminderStore.getInstance();
+      await store.init(this.getUIContext().getHostContext() as common.UIAbilityContext);
+      const key = LearningTaskReminders.key(task);
+      return (await store.reservations()).some(record => record.key === key) ? '提醒已安排' : '提醒待补排';
+    } catch (_) {
+      return '提醒排期暂不可用';
+    }
+  }
+
   private async openPlatformTask(task: LearningTask): Promise<void> {
     try {
+      const reminder = task.remindAt > Date.now() ? await this.platformReminderStatus(task) : '';
+      if (!this.active || LearningTaskRules.platformExpired(task, Date.now())) return;
       const name = platformName(task.platform);
       const canOpen = HomeworkService.canOpen(task.platform, task.platformLink);
       const canRemind = task.dueAt > Date.now();
-      const buttons: promptAction.Button[] = [{ text: '关闭', color: $r('app.color.hita_text_secondary') }];
-      if (canRemind) buttons.push({ text: task.remindAt ? '更改提醒' : '设置提醒', color: $r('app.color.hita_primary') });
+      const buttons: promptAction.Button[] = [];
       if (canOpen) buttons.push({ text: '打开' + name, color: $r('app.color.hita_primary') });
+      if (canRemind) buttons.push({ text: task.remindAt ? '更改提醒' : '设置提醒', color: $r('app.color.hita_primary') });
+      const hideIndex = buttons.length;
+      buttons.push({ text: '在本机收起', color: $r('app.color.hita_text_secondary') });
+      if (buttons.length < 3) buttons.push({ text: '关闭', color: $r('app.color.hita_text_secondary') });
+      const checked = task.platformCheckedAt;
       const answer = await this.getUIContext().getPromptAction().showDialog({
         title: task.title,
         message: this.courseLabel(task) + '\n' + this.deadlineText(task) +
-          (task.remindAt && canRemind ? '\n提醒 · ' + EasTimeTools.printDate(task.remindAt) + ' ' +
+          (checked ? '\n上次核对 · ' + EasTimeTools.printDate(checked) + ' ' + EasTimeTools.printTime(checked) : '') +
+          (reminder && canRemind ? '\n' + reminder + ' · ' + EasTimeTools.printDate(task.remindAt) + ' ' +
             EasTimeTools.printTime(task.remindAt) : ''),
         buttons: buttons
       });
-      if (!this.active || answer.index <= 0) return;
-      if (canRemind && answer.index === 1) {
+      if (!this.active || answer.index < 0 || answer.index > hideIndex) return;
+      if (answer.index === hideIndex) {
+        await this.setPlatformHidden(task, true);
+        return;
+      }
+      if (canRemind && answer.index === (canOpen ? 1 : 0)) {
         this.pickPlatformReminder(task);
         return;
       }
@@ -333,6 +384,30 @@ export struct LearningTasksPanel {
         url: 'pages/WebBrowserPage', params: { title: name, url: task.platformLink }
       });
     } catch (_) {}
+  }
+
+  private async setPlatformHidden(task: LearningTask, hidden: boolean): Promise<void> {
+    if (!this.active || this.busy) return;
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.setBusy(true);
+    let message: string;
+    try {
+      await HomeworkService.setHidden(task, hidden);
+      const result = await ClassReminderScheduler.sync(context);
+      message = result.error || (hidden ? '已在本机收起' : '已恢复到待办');
+    } catch (error) {
+      const reason = HomeworkService.reason(error as Error);
+      message = reason === 'busy' ? '正在同步，请稍后重试' : reason === 'changed' ? '作业已更新，请重新打开' :
+        '保存失败，请重试';
+    } finally {
+      this.setBusy(false);
+    }
+    if (this.active) {
+      await this.load();
+      if (this.active) {
+        try { this.getUIContext().getPromptAction().showToast({ message: message }); } catch (_) {}
+      }
+    }
   }
 
   private pickPlatformReminder(task: LearningTask): void {
@@ -362,9 +437,15 @@ export struct LearningTasksPanel {
       if (minutes !== undefined && !await ClassReminderScheduler.requestNotification(context)) {
         message = '请开启通知权限后重试';
       } else if (this.active) {
-        await HomeworkService.setReminder(task.platform, task.id, task.dueAt, minutes);
+        await HomeworkService.setReminder(task.platform, task.id, task.dueAt, minutes, task.platformCourseId);
         const result = await ClassReminderScheduler.sync(context);
-        message = result.error || (minutes === undefined ? '提醒已关闭' : '提醒已保存');
+        if (result.error || minutes === undefined) {
+          message = result.error || '提醒已关闭';
+        } else if (this.active) {
+          const updated = LearningTaskRules.copy(task);
+          updated.remindAt = task.dueAt - minutes * 60000;
+          message = await this.platformReminderStatus(updated);
+        }
       }
     } catch (error) {
       const reason = HomeworkService.reason(error as Error);
@@ -382,7 +463,8 @@ export struct LearningTasksPanel {
   }
 
   private courseLabel(task: LearningTask): string {
-    if (task.platform) return [platformName(task.platform), task.platformKind, task.courseName].filter(label => !!label).join(' · ');
+    if (task.platform) return [platformName(task.platform), task.platformKind, task.courseName,
+      task.platformCheckPending ? '提交状态待核对' : ''].filter(label => !!label).join(' · ');
     if (task.kind === LearningTaskKind.REVIEW) {
       const exam: EasEventItem | undefined = LearningTaskRules.exam(task, this.data);
       return ((exam?.name ?? task.examName) || '未关联考试') + (exam === undefined ? ' · 考试已移除' :
@@ -519,7 +601,7 @@ export struct LearningTasksPanel {
             buttonHeight: HitaDesign.controlHeight, disabled: this.busy, onTap: () => this.confirmShift() })
         }
       }
-      if (this.scoped(kind).length === 0 && this.error.length === 0) {
+      if (this.scoped(kind).length === 0 && this.scoped(kind, this.hiddenTasks).length === 0 && this.error.length === 0) {
         ListItem() {
           Column({ space: HitaDesign.spaceXs }) {
             SymbolGlyph($r('sys.symbol.doc_text')).fontSize(HitaDesign.iconXl)
@@ -536,7 +618,8 @@ export struct LearningTasksPanel {
           ForEach(this.grouped(group, kind), (task: LearningTask) => {
             ListItem() { this.taskRow(task) }
               .transition(TransitionEffect.translate({ y: HitaDesign.spaceXs }).combine(TransitionEffect.OPACITY))
-          }, (task: LearningTask) => task.id + ':' + task.updatedAt.toString())
+          }, (task: LearningTask) => task.id + ':' + task.updatedAt.toString() + ':' + task.remindAt.toString() +
+            ':' + task.platformCheckPending.toString())
         }
       }, (group: number) => group.toString())
       if (this.grouped(4, kind).length > 0) {
@@ -554,6 +637,30 @@ export struct LearningTasksPanel {
             ListItem() { this.taskRow(task) }
               .transition(TransitionEffect.translate({ y: HitaDesign.spaceXs }).combine(TransitionEffect.OPACITY))
           }, (task: LearningTask) => task.id + ':' + task.updatedAt.toString())
+        }
+      }
+      if (kind === LearningTaskKind.HOMEWORK && this.scoped(kind, this.hiddenTasks).length > 0) {
+        ListItem() {
+          HitaListRow({ showIcon: false, title: '本机已收起', value: this.scoped(kind, this.hiddenTasks).length + ' 项',
+            accessory: HitaRowAccessory.DISCLOSURE, expanded: this.showHidden,
+            onTap: () => this.animatePage(() => { this.showHidden = !this.showHidden; }) })
+        }.backgroundColor(CompatibleSheetMaterial.cardColor($r('app.color.hita_surface'))).borderRadius(HitaDesign.cardRadius)
+        if (this.showHidden) {
+          ForEach(this.scoped(kind, this.hiddenTasks), (task: LearningTask) => {
+            ListItem() {
+              Row({ space: HitaDesign.spaceSm }) {
+                Column({ space: HitaDesign.space2xs }) {
+                  Text(task.title).fontSize(HitaDesign.body).fontColor($r('app.color.hita_text'))
+                  Text(this.courseLabel(task)).fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary'))
+                  Text(this.deadlineText(task)).fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary'))
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                HitaButton({ label: '恢复', variant: HitaButtonVariant.SECONDARY, fitContent: true,
+                  buttonHeight: HitaDesign.compactControlHeight, disabled: this.busy,
+                  onTap: () => { void this.setPlatformHidden(task, false); } })
+              }.width('100%').padding(HitaDesign.inset).borderRadius(HitaDesign.cardRadius)
+                .backgroundColor(CompatibleSheetMaterial.cardColor($r('app.color.hita_surface')))
+            }
+          }, (task: LearningTask) => task.id + ':' + task.updatedAt.toString() + ':' + task.platformCheckPending.toString())
         }
       }
     }.width('100%').height('100%').scrollBar(BarState.Off)
@@ -610,7 +717,7 @@ export struct LearningTasksPanel {
     Stack() {
       this.overview()
       if (this.managingPlatforms) {
-        HomeworkPlatforms({ boards: this.boards, refreshing: this.refreshing,
+        HomeworkPlatforms({ boards: this.boards, refreshing: this.refreshing, now: this.now,
           onRefresh: () => { void this.refreshPlatforms(false); },
           onClose: () => this.animatePage(() => { this.managingPlatforms = false; }) })
           .width('100%').height('100%')

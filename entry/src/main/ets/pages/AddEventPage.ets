@@ -10,6 +10,7 @@ import { common } from '@kit.AbilityKit';
 import { LengthMetrics } from '@kit.ArkUI';
 import { CourseDateSelection } from '../feature/timetable/CourseDateSelection';
 import { CourseWeekPicker } from '../feature/timetable/views/CourseWeekPicker';
+import { PersonalReminderPicker } from '../feature/timetable/ui/PersonalReminderPicker';
 import { CourseModeSegment } from '../feature/timetable/views/CourseModeSegment';
 import { CourseControlHost } from '../feature/timetable/views/CourseControlHost';
 import { CourseTimePickerDialog } from '../feature/timetable/views/CourseTimePickerDialog';
@@ -76,6 +77,8 @@ export struct EventEditorForm {
   @State name: string = '';
   @State place: string = '';
   @State teacher: string = '';
+  @State reminderMinutes: number = -1;
+  private studyCode: string = '';
   @State dayOffset: number = 0;
   @State dateMode: number = 0;
   @State selectedWeeks: number[] = [];
@@ -165,6 +168,26 @@ export struct EventEditorForm {
       }
       offsetRaw = record['offset'] === undefined ? '' : record['offset'] as string;
       this.initialWeek = Number(record['week'] || '0');
+      if (!id && routeType === 'OTHER' && record['studyFrom'] !== undefined) {
+        const from = Number(record['studyFrom']);
+        const to = Number(record['studyTo']);
+        const start = new Date(from);
+        const end = new Date(to);
+        const offset = Math.floor((from - this.todayBase) / DAY_MS);
+        if (!record['studyCode'] || !this.timetableId || !Number.isSafeInteger(from) ||
+          !Number.isSafeInteger(to) || from >= to || to <= Date.now() || Math.abs(offset) > MAX_DAY_OFFSET ||
+          start.toDateString() !== end.toDateString()) {
+          this.loadFailed = true;
+          this.hint = '请重新选择自习时间';
+          return;
+        }
+        this.studyCode = record['studyCode'];
+        this.name = '自习';
+        this.place = record['studyPlace'] ?? '';
+        this.dayOffset = offset;
+        this.acceptTime(true, start.getHours(), start.getMinutes());
+        this.acceptTime(false, end.getHours(), end.getMinutes());
+      }
     }
     this.courseEntry = routeType === 'CLASS';
     if (id.length === 0 && routeType.length > 0) {
@@ -233,6 +256,7 @@ export struct EventEditorForm {
     this.name = ev.name;
     this.place = ev.place;
     this.teacher = ev.teacher;
+    this.reminderMinutes = ev.personalReminderMinutes ?? -1;
     this.timetableId = ev.timetableId.length > 0 ? ev.timetableId : this.timetableId;
     this.subjectId = ev.subjectId;
     this.typeIdx = EventEditorForm.idxOf(ev.type);
@@ -652,8 +676,12 @@ export struct EventEditorForm {
         await this.persistEvent();
       }
     } catch (error) {
-      this.hint = error instanceof Error && error.message === 'Course predates timetable' ?
-        BEFORE_TERM_HINT : '保存失败，请重试';
+      if (this.studyCode && error instanceof Error && /^(与“|请检查所选课表|请选择有效的日程时间)/.test(error.message)) {
+        this.hint = error.message;
+      } else {
+        this.hint = error instanceof Error && error.message === 'Course predates timetable' ?
+          BEFORE_TERM_HINT : '保存失败，请重试';
+      }
     } finally {
       this.saving = false;
     }
@@ -737,11 +765,15 @@ export struct EventEditorForm {
     const rdb: RdbHelper = RdbHelper.getInstance();
     await rdb.init(ctx);
     const base: number = this.todayBase + this.dayOffset * DAY_MS;
-    if (this.isNewSchedule()) {
+    if (this.isNewSchedule() || this.studyCode.length > 0) {
       const table = await rdb.getTimetableById(this.timetableId, true);
       if (!table) {
         this.loadFailed = true;
         this.hint = '所选课表已删除，请重新打开时间表';
+        return;
+      }
+      if (this.studyCode && (table.code !== this.studyCode || base < table.startTime || base > table.endTime)) {
+        this.hint = '请检查课表和自习日期';
         return;
       }
       if (base < EasTimetable.mondayMsOf(table.startTime)) {
@@ -843,11 +875,22 @@ export struct EventEditorForm {
         ev.fromNumber = 0;
         ev.lastNumber = 0;
       }
-      ev.from = base + this.hour * 60 * 60 * 1000 + this.minute * 60 * 1000;
-      ev.to = base + this.endHour * 60 * 60 * 1000 + this.endMinute * 60 * 1000;
+      const startAt = base + (this.hour * 60 + this.minute) * 60000;
+      if (ev.type === EasEventType.OTHER) {
+        const changed = !this.editId || startAt !== ev.from || this.reminderMinutes !== ev.personalReminderMinutes;
+        if (changed && this.reminderMinutes > 0 && startAt - this.reminderMinutes * 60000 <= Date.now()) {
+          this.hint = '请选择未来的提醒时间或关闭提醒';
+          return;
+        }
+        ev.personalReminderMinutes = this.reminderMinutes;
+      }
+      ev.from = startAt;
+      ev.to = base + (this.endHour * 60 + this.endMinute) * 60000;
       if (this.editId.length === 0 || ev.color === 0) ev.color = EventEditorForm.typeColor(ev.type);
       if (this.editId.length > 0) {
         await rdb.updateEvent(ev);
+      } else if (this.studyCode) {
+        await rdb.addPersonalEvent(ev, this.studyCode);
       } else {
         await rdb.saveEvent(ev);
       }
@@ -1006,7 +1049,7 @@ export struct EventEditorForm {
       }
 
       List({ space: 12 }) {
-        if (!this.sheetMode && !this.courseEntry) {
+        if (!this.sheetMode && !this.courseEntry && !this.studyCode) {
           ListItem() {
             this.typeRow()
           }
@@ -1035,6 +1078,14 @@ export struct EventEditorForm {
         .zIndex(this.activeCourseControl || this.choosingWeeks ? 3 : 1)
         if (this.typeIdx !== 1) {
           ListItem() { this.timeRow() }
+        }
+        if (this.typeIdx === 0 && !this.editId.startsWith('library-booking-')) {
+          ListItem() {
+            PersonalReminderPicker({ minutes: this.reminderMinutes,
+              onChange: (value: number) => { this.reminderMinutes = value; this.hint = ''; } })
+          }
+          .backgroundColor(this.courseCardColor())
+          .borderRadius(HitaDesign.cardRadius)
         }
         }
       }

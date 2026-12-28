@@ -65,7 +65,8 @@ const CREATE_EVENTS: string =
   'id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT NOT NULL, place TEXT, teacher TEXT, ' +
   'subjectId TEXT NOT NULL, timetableId TEXT NOT NULL, fromTime INTEGER NOT NULL, toTime INTEGER NOT NULL, ' +
   'fromNumber INTEGER NOT NULL, lastNumber INTEGER NOT NULL, createdAt INTEGER NOT NULL, ' +
-  "color INTEGER NOT NULL DEFAULT 0, examSource TEXT NOT NULL DEFAULT '')";
+  "color INTEGER NOT NULL DEFAULT 0, examSource TEXT NOT NULL DEFAULT '', " +
+  'personalReminderMinutes INTEGER NOT NULL DEFAULT -1)';
 
 /**
  * 每张教务课表上次导入或更新时的教务版本，用来区分教务端变化与用户自己的修改。
@@ -199,6 +200,9 @@ export class RdbHelper {
     }
     await this.ensureEventColorColumn();
     await this.ensureExamSourceColumn();
+    if (!await this.hasColumn('events', 'personalReminderMinutes')) {
+      await this.execSql('ALTER TABLE events ADD COLUMN personalReminderMinutes INTEGER NOT NULL DEFAULT -1');
+    }
     await this.ensureLearningTaskTodayColumn();
     await this.repairLegacyWeihaiTimetables();
     await this.repairLegacyBenbuTimetables();
@@ -1250,6 +1254,39 @@ export class RdbHelper {
     });
   }
 
+  /** 同一课表、同一开考时间、同门课。地点或结束时间变动不应生成第二场考试。 */
+  static sameExamSitting(a: EasEventItem, b: EasEventItem): boolean {
+    if (a.type !== EasEventType.EXAM || b.type !== EasEventType.EXAM || a.timetableId !== b.timetableId ||
+      Math.abs(a.from - b.from) >= 60000) return false;
+    if (a.subjectId && b.subjectId) return a.subjectId === b.subjectId;
+    return normalizedCourseName(a.name.normalize('NFKC')) === normalizedCourseName(b.name.normalize('NFKC'));
+  }
+
+  /** OCR 预览和用户确认之间可能已同步教务，必须在同一事务内重新核对。 */
+  async addRecognizedExam(exam: EasEventItem): Promise<void> {
+    if (exam.type !== EasEventType.EXAM || exam.examSource || !exam.timetableId || !exam.name.trim() ||
+      exam.name.length > 120 || exam.place.length > 120 || !Number.isSafeInteger(exam.from) ||
+      !Number.isSafeInteger(exam.to) || exam.from >= exam.to || exam.to <= Date.now() ||
+      LearningTaskRules.dayStart(exam.from) !== LearningTaskRules.dayStart(exam.to)) {
+      throw new Error('请核对考试名称、日期和时间');
+    }
+    await this.writeTransaction(async (tx: relationalStore.Transaction): Promise<void> => {
+      const table = RdbHelper.firstRow(await tx.query(new relationalStore.RdbPredicates('timetable')
+        .equalTo('id', exam.timetableId)), RdbHelper.timetableMapper, true);
+      if (!table || exam.from < table.startTime) throw new Error('请检查所选课表和日期');
+      if (exam.subjectId) {
+        const subject = RdbHelper.firstRow(await tx.query(new relationalStore.RdbPredicates('subject')
+          .equalTo('timetableId', exam.timetableId).equalTo('id', exam.subjectId)), RdbHelper.subjectMapper, true);
+        if (!subject || subject.name.trim() !== exam.name.trim()) throw new Error('课程已变化，请重新选择');
+      }
+      const existing = RdbHelper.readRows(await tx.query(new relationalStore.RdbPredicates('events')
+        .equalTo('timetableId', exam.timetableId).equalTo('type', EasEventType.EXAM)), RdbHelper.eventMapper, true);
+      if (existing.some(event => RdbHelper.sameExamSitting(event, exam))) throw new Error('这场考试已在考试列表中');
+      if (await tx.insert('events', RdbHelper.eventValues(exam)) < 0) throw new Error('考试保存失败');
+      await RdbHelper.coverEvent(tx, exam);
+    });
+  }
+
   /** Publish a school exam query as one change, preserving identities on unambiguous reschedules. */
   async syncExamEvents(timetableId: string, source: string, exams: EasEventItem[], pendingKeys: string[],
     complete: boolean): Promise<void> {
@@ -1310,7 +1347,7 @@ export class RdbHelper {
           }
         }
         if (previous === undefined && local.some((event: EasEventItem): boolean =>
-          !legacyKeys.has(event.id) && event.name.trim() === exam.name && Math.abs(event.from - exam.from) < 60000)) {
+          !legacyKeys.has(event.id) && RdbHelper.sameExamSitting(event, exam))) {
           continue;
         }
         if (previous === undefined) {
@@ -1506,7 +1543,8 @@ export class RdbHelper {
       'lastNumber': e.lastNumber,
       'createdAt': e.createdAt,
       'color': e.type === EasEventType.EXAM ? e.color : 0,
-      'examSource': e.type === EasEventType.EXAM ? (e.examSource ?? '') : ''
+      'examSource': e.type === EasEventType.EXAM ? (e.examSource ?? '') : '',
+      'personalReminderMinutes': e.type === EasEventType.OTHER ? (e.personalReminderMinutes ?? -1) : -1
     };
   }
 
@@ -1534,22 +1572,25 @@ export class RdbHelper {
     return RdbHelper.readRows(await this.s().query(predicate), RdbHelper.eventMapper, true);
   }
 
-  async getUpcomingLibraryReminders(now: number): Promise<EasEventItem[]> {
+  async getUpcomingPersonalReminders(now: number): Promise<EasEventItem[]> {
     const predicate = new relationalStore.RdbPredicates('events').equalTo('type', EasEventType.OTHER)
       .greaterThan('fromTime', now).orderByAsc('fromTime');
     return RdbHelper.readRows(await this.s().query(predicate), RdbHelper.eventMapper, true)
-      .filter(event => event.id.startsWith('library-booking-notify-'));
+      .filter(event => event.id.startsWith('library-booking-notify-') || (event.personalReminderMinutes ?? -1) > 0);
   }
 
   /** 自习邀请和识别草稿只能新增私人日程。在写入时复查课表与时段，避免重复点击或并发改课。 */
-  async addPersonalEvent(event: EasEventItem): Promise<void> {
+  async addPersonalEvent(event: EasEventItem, studyCode: string = ''): Promise<void> {
     if (event.type !== EasEventType.OTHER || !event.timetableId || !event.name.trim() ||
       !Number.isSafeInteger(event.from) || !Number.isSafeInteger(event.to) || event.from >= event.to ||
       event.to <= Date.now()) throw new Error('请选择有效的日程时间');
     await this.writeTransaction(async (tx: relationalStore.Transaction): Promise<void> => {
       const table = RdbHelper.firstRow(await tx.query(new relationalStore.RdbPredicates('timetable')
         .equalTo('id', event.timetableId)), RdbHelper.timetableMapper, true);
-      if (!table || event.from < table.startTime) throw new Error('请检查所选课表和日期');
+      if (!table || event.from < table.startTime ||
+        (studyCode && (studyCode !== table.code || event.from > table.endTime))) {
+        throw new Error('请检查所选课表和日期');
+      }
       const events = RdbHelper.readRows(await tx.query(new relationalStore.RdbPredicates('events')
         .equalTo('timetableId', event.timetableId).greaterThan('toTime', event.from)), RdbHelper.eventMapper, true);
       const conflict = events.find(row => row.type !== EasEventType.TAG && row.from < event.to);
@@ -1608,6 +1649,7 @@ export class RdbHelper {
       if (expected && (!event || expected.id !== id || expected.timetableId !== event.timetableId ||
         expected.type !== event.type || expected.name !== event.name || expected.place !== event.place ||
         expected.teacher !== event.teacher || expected.subjectId !== event.subjectId ||
+        (expected.personalReminderMinutes ?? -1) !== (event.personalReminderMinutes ?? -1) ||
         expected.from !== event.from || expected.to !== event.to)) throw new Error('日程已变更，请刷新后重试');
       if (event?.type === EasEventType.CLASS) await this.recordHistory(tx, event.timetableId, '删除课次前');
       await tx.delete(pred);
@@ -2084,6 +2126,10 @@ export class RdbHelper {
     e.createdAt = col('createdAt').num();
     e.color = col('color').num();
     e.examSource = col('examSource').str();
+    if (e.type === EasEventType.OTHER) {
+      const lead = col('personalReminderMinutes').num();
+      if (lead > 0) e.personalReminderMinutes = lead;
+    }
     return e;
   }
 

@@ -61,7 +61,8 @@ export class StudyAssistantService {
       'dueDate': task.dueAt > 0 ? StudyAssistantService.date(task.dueAt) : '',
       'dueTime': task.dueAt > 0 && !task.allDay ? StudyAssistantService.time(task.dueAt) : '',
       'allDay': task.allDay, 'dueAt': task.dueAt, 'remindAt': task.remindAt,
-      'completed': task.completedAt > 0, 'updatedAt': task.updatedAt };
+      'completed': task.completedAt > 0, 'updatedAt': task.updatedAt,
+      'platform': task.platform ?? '', 'readOnly': !!task.platform };
   }
 
   static date(value: number): string {
@@ -129,9 +130,12 @@ export class StudyAssistantService {
       const date: string = StudyAssistantService.text(parameters, 'dueDate');
       const day: number = date.length > 0 ? StudyAssistantService.day(date) : 0;
       const key: string = StudyAssistantService.normalized(keyword);
-      const tasks: LearningTask[] = (await RdbHelper.getInstance().getLearningTasks()).filter(item =>
-        item.kind === LearningTaskKind.HOMEWORK && item.timetableId === scope.table.id &&
-        (subjectId.length === 0 || item.subjectId === subjectId) &&
+      const courses = new LearningContext();
+      courses.subjects = scope.subjects;
+      // 只读平台摘要，按科目查询时与待办面板使用同一条唯一同名匹配规则。
+      const tasks: LearningTask[] = (await RdbHelper.getInstance().getLearningTasks(true)).filter(item =>
+        item.kind === LearningTaskKind.HOMEWORK && (!!item.platform || item.timetableId === scope.table.id) &&
+        (subjectId.length === 0 || LearningTaskRules.belongsToSubject(item, courses, scope.table.id, subjectId)) &&
         (status === 'all' || (status === 'completed' ? item.completedAt > 0 : item.completedAt === 0)) &&
         (key.length === 0 || StudyAssistantService.normalized(item.title + item.courseName).includes(key)) &&
         (day === 0 || (item.dueAt > 0 && LearningTaskRules.dayStart(item.dueAt) === day)));
@@ -287,6 +291,7 @@ export class StudyAssistantService {
       if (duplicate !== undefined) return { 'status': 'already_exists', 'message': '相同作业已存在，没有重复添加', 'task': StudyAssistantService.taskView(duplicate) };
     } else {
       if (taskId.length === 0) throw new StudyInputError('请先查询作业并提供准确 taskId');
+      if (taskId.startsWith('remote-')) throw new StudyInputError('平台作业请前往对应平台完成');
       const task: LearningTask | undefined = (await db.getLearningTasks()).find(item => item.id === taskId &&
         item.kind === LearningTaskKind.HOMEWORK && item.timetableId === scope.table.id);
       if (task === undefined) throw new StudyInputError('当前课表找不到这条作业，请重新查询');

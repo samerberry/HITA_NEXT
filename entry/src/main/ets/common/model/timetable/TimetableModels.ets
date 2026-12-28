@@ -410,6 +410,8 @@ export class EasEventItem {
   displayParts?: EasEventItem[];
   /** 教务考试的校区、学期、课程和考试类型，用于同步改期。 */
   examSource: string = '';
+  /** 本机私人日程的提醒提前量。未设置或 -1 表示关闭，预约仍沿用馆方日程的单独规则。 */
+  personalReminderMinutes?: number;
 
   static getTagInstance(name: string): EasEventItem {
     const result: EasEventItem = new EasEventItem();

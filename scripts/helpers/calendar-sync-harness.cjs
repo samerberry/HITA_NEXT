@@ -59,7 +59,7 @@ function harness() {
   };
   const rdb = {
     getLearningTasks: async includePlatforms => (state.tasks ?? []).filter(task => includePlatforms || !task.platform),
-    getUpcomingLibraryReminders: async now => (state.bookings ?? []).filter(event => event.from > now),
+    getUpcomingPersonalReminders: async now => (state.bookings ?? []).filter(event => event.from > now),
     markLearningTaskNotified: async (id, at) => {
       const task = (state.tasks ?? []).find(item => item.id === id && item.remindAt === at && !item.completedAt);
       if (task) task.notifiedAt = at;

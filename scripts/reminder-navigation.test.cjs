@@ -84,6 +84,20 @@ test('booking reminders show the time and place without switching timetables, op
   }
 });
 
+test('personal reminders open the individual event without changing timetable or opening a course sheet', async () => {
+  const { page, state } = harness();
+  state.event = { id: 'self-study', type: 'OTHER', name: '自习', timetableId: 'other-term' };
+  page.pendingReminderEvent = state.event.id;
+  const opened = [];
+  page.showPersonalEvent = async event => opened.push(event);
+  await page.openPendingReminder();
+  assert.deepEqual(opened, [state.event]);
+  assert.equal(state.selected, '');
+  assert.deepEqual(state.tabs, []);
+  assert.equal(page.activeSheetVisible, false);
+  assert.equal(page.pendingReminderEvent, '');
+});
+
 test('deleted notifications show a message without changing timetable or opening a blank sheet', async () => {
   const { page, state } = harness(); state.event = undefined;
   await page.openPendingReminder();

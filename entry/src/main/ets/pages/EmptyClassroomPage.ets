@@ -10,7 +10,7 @@ import { CompatibleLightModifier } from '../common/theme/CompatibleLightModifier
 import { CompatibleSheetMaterial } from '../common/theme/CompatibleSheetMaterial';
 import { STATUS_BAR_INSET_FALLBACK, NAV_BAR_INSET_FALLBACK } from '../common/theme/StatusBarInset';
 import { RdbHelper } from '../common/db/RdbHelper';
-import { EasTimePeriodInDay, EasTimetable } from '../common/model/timetable/TimetableModels';
+import { DAY_MILLIS, WEEK_MILLIS, EasTimePeriodInDay, EasTimetable } from '../common/model/timetable/TimetableModels';
 import { EasTimeTools } from '../common/util/EasTimeTools';
 import { EasApiClient } from '../feature/eas/EasApiClient';
 import { EasCampus, EasSession } from '../feature/eas/EasSession';
@@ -21,7 +21,7 @@ import { EasTermItem } from '../feature/eas/model/EasModels';
 import { EasUserMessages } from '../feature/eas/EasUserMessages';
 import { DemoAccount } from '../feature/eas/demo/DemoAccount';
 import { ClassroomAvailability, ClassroomBuilding, ClassroomQueryError, ClassroomRoom } from '../feature/eas/classroom/EmptyClassroomData';
-import { ClassroomTarget, ClassroomWindow } from '../feature/eas/classroom/ClassroomWindow';
+import { ClassroomOpening, ClassroomTarget, ClassroomWindow } from '../feature/eas/classroom/ClassroomWindow';
 import { ClassroomBuildingPreference } from '../feature/eas/classroom/ClassroomBuildingPreference';
 import { EmptyClassroomService } from '../feature/eas/classroom/EmptyClassroomService';
 import { isBenbuGraduate } from '../feature/eas/data/BenbuGraduateData';
@@ -34,6 +34,36 @@ const DAYS: string[] = ['周一', '周二', '周三', '周四', '周五', '周�
 const TEXT: ResourceColor = $r('app.color.hita_text');
 const SECONDARY: ResourceColor = $r('app.color.hita_text_secondary');
 const PRIMARY: ResourceColor = $r('app.color.hita_primary');
+const MINUTE: number = 60000;
+
+class DurationOption {
+  title: string;
+  minutes: number;
+  periods: number;
+
+  constructor(title: string, minutes: number = 0, periods: number = 0) {
+    this.title = title;
+    this.minutes = minutes;
+    this.periods = periods;
+  }
+}
+
+const DURATIONS: DurationOption[] = [
+  new DurationOption('全部教室'), new DurationOption('仅看空闲'),
+  new DurationOption('至少30分钟', 30), new DurationOption('至少1小时', 60),
+  new DurationOption('至少90分钟', 90), new DurationOption('至少2小时', 120),
+  new DurationOption('连续2整节', 0, 2), new DurationOption('连续3整节', 0, 3),
+  new DurationOption('连续4整节', 0, 4)
+];
+
+class ClassroomStudy {
+  type: string = 'OTHER';
+  timetableId: string = '';
+  studyCode: string = '';
+  studyPlace: string = '';
+  studyFrom: number = 0;
+  studyTo: number = 0;
+}
 
 @Entry
 @Component
@@ -44,6 +74,16 @@ export struct EmptyClassroomPage {
   onChooseRoom?: (place: string, checkedAt: number) => void;
   private checkedAt: number = 0;
   private chosenRoom: string = '';
+  private pendingStudy: ClassroomStudy | undefined = undefined;
+  private weekTable: EasTimetable | undefined = undefined;
+  private weeklyRooms: ClassroomRoom[] = [];
+  private openings: Map<string, ClassroomOpening> = new Map<string, ClassroomOpening>();
+  private clockTimer: number = -1;
+  @State private browseDay: number = EasTimeTools.currentDOW();
+  @State private browsePeriod: number = 1;
+  @State private durationIndex: number = 0;
+  @State private browseFrom: number = 0;
+  @State private detailOpening: ClassroomOpening = new ClassroomOpening();
   onClose: () => void = () => {};
   @State private slot: ClassroomWindow | undefined = undefined;
   @State private manualWeek: boolean = false;
@@ -92,6 +132,8 @@ export struct EmptyClassroomPage {
 
   onPageHide(): void {
     this.generation++;
+    this.stopClock();
+    this.pendingStudy = undefined;
     this.sheetLoadStarted = false;
     this.sheetVisible = false;
   }
@@ -102,6 +144,9 @@ export struct EmptyClassroomPage {
 
   private clearResults(): void {
     this.generation++;
+    this.weeklyRooms = [];
+    this.openings.clear();
+    this.pendingStudy = undefined;
     this.rooms = [];
     this.emptyMessage = '';
     this.queried = false;
@@ -127,6 +172,8 @@ export struct EmptyClassroomPage {
     const previousTerm: string = this.terms[this.termIndex]?.getCode() || '';
     const previousBuilding: string = this.buildings[this.buildingIndex]?.key() || '';
     const previousWeek: number = this.selectedWeek;
+    const previousDay = this.browseDay;
+    const previousPeriod = this.browsePeriod;
     this.clearResults();
     const generation: number = this.generation;
     this.loading = true;
@@ -134,6 +181,7 @@ export struct EmptyClassroomPage {
     this.terms = [];
     this.buildings = [];
     this.schedule = [];
+    this.weekTable = undefined;
     this.session = undefined;
     this.slot = undefined;
     this.manualWeek = false;
@@ -187,7 +235,12 @@ export struct EmptyClassroomPage {
       this.buildingIndex = retainedBuilding >= 0 ? retainedBuilding : savedBuilding;
       await this.loadTermContext(generation);
       if (generation !== this.generation) { return; }
-      if (!this.target && keep && previousIndex >= 0) { this.selectedWeek = previousWeek; }
+      if (!this.target && keep && previousIndex >= 0) {
+        this.selectedWeek = previousWeek;
+        this.browseDay = previousDay;
+        this.browsePeriod = previousPeriod <= this.schedule.length ? previousPeriod : 1;
+        this.updateStart();
+      }
       this.loading = false;
       await this.query();
     } catch (e) {
@@ -222,6 +275,7 @@ export struct EmptyClassroomPage {
     if (session === undefined || term === undefined) { return; }
     this.slot = undefined;
     this.manualWeek = false;
+    this.weekTable = undefined;
     const target = this.target;
     if (target) {
       this.selectedWeek = 0;
@@ -245,8 +299,10 @@ export struct EmptyClassroomPage {
           hasCalendar = true;
         }
       } else {
-        const saved: EasTimetable | undefined = await rdb.getTimetableByEasCode(
-          EasTimetableImporter.timetableCode(session, term));
+        const code = EasTimetableImporter.timetableCode(session, term);
+        const saved: EasTimetable | undefined = await rdb.getTimetableByEasCode(code);
+        if (generation !== this.generation) return;
+        if (saved && saved.id && saved.code === code) this.weekTable = saved;
         week = saved === undefined ? 1 : Math.max(1, saved.getWeekNumber(Date.now()));
       }
     } catch (e) {
@@ -269,7 +325,7 @@ export struct EmptyClassroomPage {
       try {
         const remote: EasTimePeriodInDay[] = isWeihaiGraduate(session) ?
           await provider.getWeihaiGraduateSchedule(session, term) :
-          await provider.getShenzhenScheduleStructure(session, term, !!target);
+          await provider.getShenzhenScheduleStructure(session, term, true);
         if (remote.length > 0) { schedule = remote; }
       } catch (e) {
         if (generation !== this.generation) return;
@@ -281,15 +337,18 @@ export struct EmptyClassroomPage {
     }
     if (generation === this.generation) {
       this.selectedWeek = Math.min(EmptyClassroomDisplay.PICKER_WEEKS, week);
-      this.schedule = schedule;
+      this.schedule = ClassroomWindow.validSchedule(schedule) ? schedule : [];
       if (target) {
-        this.slot = ClassroomWindow.match(target, schedule);
+        this.slot = ClassroomWindow.match(target, this.schedule);
         this.manualWeek = !!this.slot && !hasCalendar;
         if (!this.slot) {
           this.error = schedule.length ? '所选时间与该校区节次不匹配，请重新选择时段' : '未获取到校区作息，请刷新重试';
         } else if (this.manualWeek) {
           this.error = '未获取到校历，请确认学期并选择教学周';
         }
+      } else {
+        this.browseDay = EasTimeTools.currentDOW();
+        this.resetPeriod();
       }
     }
   }
@@ -351,6 +410,7 @@ export struct EmptyClassroomPage {
     if (!Number.isInteger(week) || week < 1 || week > EmptyClassroomDisplay.PICKER_WEEKS ||
       this.loading || week === this.selectedWeek) { return; }
     this.selectedWeek = week;
+    if (!this.target) this.resetPeriod();
     await this.query();
   }
 
@@ -362,6 +422,83 @@ export struct EmptyClassroomPage {
       range: weeks, selected: Math.max(0, this.selectedWeek - 1), canLoop: false,
       onAccept: async (result: TextPickerResult) => {
         if (typeof result.index === 'number') { await this.changeWeek(result.index + 1); }
+      }
+    });
+  }
+
+  // 仅在课表能确认当天周次时跟随时钟。浏览其他日期从选定节次开始。
+  private isToday(now: number): boolean {
+    return this.browseDay === EasTimetable.dowOfMs(now) && this.weekTable?.getWeekNumber(now) === this.selectedWeek;
+  }
+
+  private liveStart(now: number): number {
+    if (!this.isToday(now)) return -1;
+    const date = new Date(now);
+    const time = (date.getHours() * 60 + date.getMinutes()) * MINUTE;
+    const next = this.schedule.find((period: EasTimePeriodInDay) => period.to.toMills() > time);
+    return next ? Math.max(time, next.from.toMills()) : -1;
+  }
+
+  private resetPeriod(): void {
+    this.browsePeriod = this.isToday(Date.now()) ? 0 : 1;
+    this.updateStart();
+  }
+
+  private updateStart(): void {
+    if (this.browsePeriod === 0) {
+      this.browseFrom = this.liveStart(Date.now());
+      return;
+    }
+    this.browseFrom = this.schedule[this.browsePeriod - 1]?.from.toMills() ?? -1;
+  }
+
+  private stopClock(): void {
+    if (this.clockTimer >= 0) clearTimeout(this.clockTimer);
+    this.clockTimer = -1;
+  }
+
+  private followClock(): void {
+    this.stopClock();
+    if (this.target || !this.schedule.length) return;
+    this.clockTimer = setTimeout(() => {
+      const previous = this.browseFrom;
+      this.updateStart();
+      if (previous !== this.browseFrom && this.weeklyRooms.length) {
+        this.filterRooms();
+        if (this.sheetVisible) this.selectDay(this.detailDay);
+      }
+      this.followClock();
+    }, MINUTE - Date.now() % MINUTE);
+  }
+
+  private chooseFilter(kind: number): void {
+    if (this.target || this.loading || !this.schedule.length) return;
+    const live = this.liveStart(Date.now()) >= 0;
+    let range = DAYS;
+    let selected = this.browseDay - 1;
+    if (kind === 4) {
+      range = this.schedule.map((period: EasTimePeriodInDay, i: number) =>
+        '第 ' + (i + 1) + ' 节 · ' + period.from.toString());
+      if (live) range.unshift('当前或下一节');
+      selected = this.browsePeriod - (live ? 0 : 1);
+    } else if (kind === 5) {
+      range = DURATIONS.map((option: DurationOption) => option.title);
+      selected = this.durationIndex;
+    }
+    this.getUIContext().showTextPickerDialog({
+      range: range, selected: Math.max(0, selected), canLoop: false,
+      onAccept: (result: TextPickerResult) => {
+        if (typeof result.index !== 'number' || !range[result.index]) return;
+        if (kind === 3) {
+          this.browseDay = result.index + 1;
+          this.resetPeriod();
+        } else if (kind === 4) {
+          this.browsePeriod = result.index + (live ? 0 : 1);
+        } else {
+          this.durationIndex = result.index;
+        }
+        this.updateStart();
+        this.filterRooms();
       }
     });
   }
@@ -412,11 +549,13 @@ export struct EmptyClassroomPage {
 
   private displayRooms(rooms: ClassroomRoom[]): void {
     this.resultVersion++;
-    this.emptyMessage = '该教学楼本周暂无教室数据';
     if (!this.target) {
-      this.rooms = rooms;
+      this.weeklyRooms = rooms;
+      this.updateStart();
+      this.filterRooms();
       return;
     }
+    this.emptyMessage = '该教学楼本周暂无教室数据';
     const slot = this.slot;
     const free: ClassroomRoom[] = [];
     let unknown = false;
@@ -431,6 +570,35 @@ export struct EmptyClassroomPage {
     }
   }
 
+  private filterRooms(): void {
+    const option = DURATIONS[this.durationIndex];
+    const filtered: ClassroomRoom[] = [];
+    this.openings.clear();
+    if (this.browsePeriod === 0 && this.browseFrom < 0 && this.schedule.length) {
+      this.emptyMessage = '当天课程已结束，可选择其他节次';
+      this.rooms = [];
+      return;
+    }
+    for (const room of this.weeklyRooms) {
+      const opening = ClassroomWindow.opening(room, this.browseDay, this.schedule, this.browseFrom);
+      this.openings.set(room.id, opening);
+      if (!this.durationIndex || !this.schedule.length || (opening.status === ClassroomAvailability.FREE &&
+        opening.duration() >= option.minutes * MINUTE && opening.fullPeriods >= option.periods)) {
+        filtered.push(room);
+      }
+    }
+    // 不修改缓存里的顺序，时长相同的教室保持校方原排序。
+    filtered.sort((a: ClassroomRoom, b: ClassroomRoom): number =>
+      (this.openings.get(b.id)?.duration() ?? 0) - (this.openings.get(a.id)?.duration() ?? 0));
+    this.emptyMessage = this.weeklyRooms.length ? '没有符合条件的空教室' : '该教学楼本周暂无教室数据';
+    this.rooms = filtered;
+  }
+
+  private roomKey(room: ClassroomRoom): string {
+    const opening = this.openings.get(room.id);
+    return this.resultVersion + ':' + room.id + ':' + (opening?.status ?? '') + ':' + (opening?.to ?? 0);
+  }
+
   private openLogin(): void {
     this.returningFromLogin = true;
     try {
@@ -441,8 +609,8 @@ export struct EmptyClassroomPage {
 
   private roomState(room: ClassroomRoom): string {
     if (this.target) return this.slot?.availability(room) === ClassroomAvailability.FREE ? '空闲' : '未知';
-    return EmptyClassroomDisplay.state(room, EasTimeTools.currentDOW(),
-      EasTimeTools.getCurrentScheduleNumber(this.schedule), this.schedule.length > 0);
+    const state = this.openings.get(room.id)?.status;
+    return state === ClassroomAvailability.FREE ? '空闲' : state === ClassroomAvailability.OCCUPIED ? '占用' : '未知';
   }
 
   private openDetail(room: ClassroomRoom): void {
@@ -451,13 +619,55 @@ export struct EmptyClassroomPage {
       return;
     }
     this.detailRoom = room;
-    this.selectDay(this.slot?.day ?? EasTimeTools.currentDOW());
+    this.selectDay(this.slot?.day ?? this.browseDay);
     this.sheetVisible = true;
   }
 
   private selectDay(day: number): void {
     this.detailDay = day;
     this.detailRows = EmptyClassroomDisplay.rows(this.detailRoom, day, this.schedule);
+    this.detailOpening = day === this.browseDay && !this.target ?
+      this.openings.get(this.detailRoom.id) ?? new ClassroomOpening() : new ClassroomOpening();
+  }
+
+  private selectedPlace(): string {
+    const name = this.detailRoom.name.trim();
+    const building = this.buildings[this.buildingIndex]?.name ?? '';
+    return (building && !name.includes(building) ? building + ' ' + name : name).slice(0, 80);
+  }
+
+  private studyDraft(now: number): ClassroomStudy | undefined {
+    const table = this.weekTable;
+    const term = this.terms[this.termIndex];
+    if (this.target || !this.session || !term || !table?.id ||
+      table.code !== EasTimetableImporter.timetableCode(this.session, term) ||
+      !Number.isSafeInteger(table.startTime) || !Number.isSafeInteger(table.endTime) ||
+      EasTimetable.mondayMsOf(table.startTime) !== table.startTime ||
+      this.querying || this.cachedAt || this.error || this.detailDay !== this.browseDay ||
+      this.detailOpening.status !== ClassroomAvailability.FREE || !this.detailRoom.name.trim()) return undefined;
+    const base = table.startTime + (this.selectedWeek - 1) * WEEK_MILLIS + (this.browseDay - 1) * DAY_MILLIS;
+    const today = new Date(now).setHours(0, 0, 0, 0);
+    if (base < today || base > today + 370 * DAY_MILLIS || base > table.endTime) return undefined;
+    // 详情打开期间时间可能已推进。仅保留原空闲段里尚未过去的部分，不跳到下一段。
+    const from = Math.max(this.detailOpening.from, Math.ceil(now / MINUTE) * MINUTE - base);
+    if (from >= this.detailOpening.to || this.detailOpening.to >= DAY_MILLIS) return undefined;
+    const opening = ClassroomWindow.opening(this.detailRoom, this.browseDay, this.schedule, from);
+    if (opening.status !== ClassroomAvailability.FREE || opening.to !== this.detailOpening.to) return undefined;
+    const draft = new ClassroomStudy();
+    draft.timetableId = table.id;
+    draft.studyCode = table.code;
+    draft.studyPlace = this.selectedPlace();
+    draft.studyFrom = base + opening.from;
+    draft.studyTo = base + opening.to;
+    return draft;
+  }
+
+  private async openStudy(draft: ClassroomStudy): Promise<void> {
+    try {
+      await this.getUIContext().getRouter().pushUrl({ url: 'pages/AddEventPage', params: draft });
+    } catch (_) {
+      this.error = '无法打开日程，请重试';
+    }
   }
 
   private termLabel(): string {
@@ -473,6 +683,14 @@ export struct EmptyClassroomPage {
   private filterLabel(kind: number): string {
     if (kind === 0) { return this.buildings[this.buildingIndex]?.name || (this.loading ? '加载中' : '加载失败'); }
     if (kind === 1) { return this.terms.length === 0 && this.loading ? '加载中' : this.termLabel(); }
+    if (kind === 3) return DAYS[this.browseDay - 1];
+    if (kind === 4) {
+      if (this.browseFrom < 0) return '已下课';
+      const minute = this.browseFrom / MINUTE;
+      return Math.floor(minute / 60).toString().padStart(2, '0') + ':' +
+        (minute % 60).toString().padStart(2, '0') + ' 起';
+    }
+    if (kind === 5) return DURATIONS[this.durationIndex].title;
     return this.selectedWeek > 0 ? '第 ' + this.selectedWeek.toString() + ' 周' : this.manualWeek ? '选择周次' : '—';
   }
 
@@ -482,6 +700,7 @@ export struct EmptyClassroomPage {
   }
 
   private inSelection(row: ClassroomScheduleRow): boolean {
+    if (!this.target) return row.number >= this.detailOpening.start && row.number <= this.detailOpening.end;
     return !!this.slot && this.detailDay === this.slot.day && row.number >= this.slot.start && row.number <= this.slot.end;
   }
 
@@ -509,7 +728,7 @@ export struct EmptyClassroomPage {
           .attributeModifier(new CompatibleMaterialModifier(Color.Transparent, false,
             !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled()))
           .accessibilityText('刷新空教室').enabled(!this.loading && !this.querying)
-          .onClick(async () => { await this.loadOptions(!!this.target); })
+          .onClick(async () => { await this.loadOptions(true); })
         }.width('100%').height(60).padding({ left: 4, right: 4 })
       }
       if (this.target) {
@@ -538,6 +757,17 @@ export struct EmptyClassroomPage {
           }
         }.width('100%').padding({ left: 12, right: 12 })
           .backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.cardRadius)
+        if (!this.target && this.schedule.length) {
+          Row({ space: HitaDesign.space2xs }) {
+            this.selector(3, '选择星期', FlexAlign.Start, () => this.chooseFilter(3))
+            this.selector(4, '选择起始节次', FlexAlign.Center, () => this.chooseFilter(4))
+            this.selector(5, '筛选连续空闲时长', FlexAlign.End, () => this.chooseFilter(5))
+          }.width('100%').padding({ left: HitaDesign.gap, right: HitaDesign.gap })
+            .backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.cardRadius)
+            .onAppear(() => this.followClock()).onDisAppear(() => this.stopClock())
+        } else if (!this.target && this.queried && !this.error) {
+          Text('未获取到校区作息，请刷新重试').fontSize(HitaDesign.caption).fontColor(SECONDARY)
+        }
       }
       if (this.cachedAt > 0) {
         Text(this.cacheLabel()).fontSize(HitaDesign.caption).fontColor(SECONDARY).padding({ left: 8, right: 8 }).width('100%')
@@ -553,7 +783,7 @@ export struct EmptyClassroomPage {
         Grid() {
           ForEach(this.rooms, (room: ClassroomRoom) => {
             GridItem() { this.roomCard(room) }
-          }, (room: ClassroomRoom): string => this.resultVersion.toString() + ':' + room.id)
+          }, (room: ClassroomRoom): string => this.roomKey(room))
         }.columnsTemplate('1fr 1fr').columnsGap(12).rowsGap(12).width('100%').height('100%')
           .padding({ top: 8, left: 4, right: 4, bottom: this.navBarInset + 12 })
         if ((this.loading || this.querying) && this.rooms.length === 0) {
@@ -572,7 +802,10 @@ export struct EmptyClassroomPage {
         onDisappear: () => {
           const place = this.chosenRoom;
           this.chosenRoom = '';
+          const study = this.pendingStudy;
+          this.pendingStudy = undefined;
           if (place) this.onChooseRoom?.(place, this.checkedAt);
+          else if (study) void this.openStudy(study);
         }
       })
       .attributeModifier(new CompatibleLightModifier(24, this.presentedAsSheet &&
@@ -595,17 +828,28 @@ export struct EmptyClassroomPage {
     Row({ space: 4 }) {
       Text(this.filterLabel(kind)).fontSize(HitaDesign.caption).fontColor(TEXT).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
       SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(HitaDesign.iconSm).fontColor([SECONDARY])
-    }.height(52).layoutWeight(1).justifyContent(alignment).enabled(!this.loading)
+    }.height(52).layoutWeight(kind === 3 ? 0.75 : kind === 5 ? 1.25 : 1).justifyContent(alignment).enabled(!this.loading)
       .accessibilityText(description + '，' + this.filterLabel(kind)).onClick(action)
   }
 
   @Builder
   private roomCard(room: ClassroomRoom) {
-    Row({ space: 8 }) {
-      Text(room.name).fontSize(HitaDesign.body).fontColor(TEXT).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-      HitaTag({ text: this.roomState(room), tone: this.roomState(room) === '空闲' ? HitaTagTone.BRAND : HitaTagTone.NEUTRAL })
-    }.width('100%').height(76).padding(HitaDesign.inset).backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.cardRadius)
-      .accessibilityText(room.name + '，' + this.roomState(room)).onClick(() => this.openDetail(room))
+    Column({ space: HitaDesign.space2xs }) {
+      Row({ space: HitaDesign.spaceXs }) {
+        Text(room.name).fontSize(HitaDesign.body).fontColor(TEXT).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        HitaTag({ text: this.roomState(room), tone: this.roomState(room) === '空闲' ? HitaTagTone.BRAND : HitaTagTone.NEUTRAL })
+      }.width('100%')
+      if (!this.target && this.openings.get(room.id)?.until()) {
+        Text('按课表可用至 ' + this.openings.get(room.id)?.until())
+          .fontSize(HitaDesign.caption).fontColor(SECONDARY).width('100%')
+          .maxLines(1).minFontSize(HitaDesign.label).maxFontSize(HitaDesign.caption)
+      }
+    }.width('100%').height(76).justifyContent(FlexAlign.Center)
+      .padding({ left: HitaDesign.gap, right: HitaDesign.gap })
+      .backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.cardRadius)
+      .accessibilityText(room.name + '，' + this.roomState(room) +
+        (this.openings.get(room.id)?.until() ? '，按课表可用至 ' + this.openings.get(room.id)?.until() : ''))
+      .onClick(() => this.openDetail(room))
   }
 
   @Builder
@@ -634,14 +878,18 @@ export struct EmptyClassroomPage {
               if (!this.sheetVisible || !this.slot || this.detailDay !== this.slot.day ||
                 this.slot.availability(this.detailRoom) !== ClassroomAvailability.FREE || this.querying ||
                 this.cachedAt > 0 || this.error) return;
-              const name = this.detailRoom.name.trim();
-              const building = this.buildings[this.buildingIndex]?.name ?? '';
-              this.chosenRoom = (building && !name.includes(building) ? building + ' ' + name : name).slice(0, 80);
+              this.chosenRoom = this.selectedPlace();
               this.sheetVisible = false;
             } })
+        } else if (!this.target && this.studyDraft(Date.now())) {
+          HitaButton({ label: '添加自习日程', buttonHeight: HitaDesign.controlHeight, onTap: () => {
+            if (!this.sheetVisible) return;
+            this.pendingStudy = this.studyDraft(Date.now());
+            if (this.pendingStudy) this.sheetVisible = false;
+          } })
         }
         Divider().color($r('app.color.hita_control'))
-        List({ space: 12, initialIndex: Math.max(0, (this.slot?.start ?? 1) - 2) }) {
+        List({ space: 12, initialIndex: Math.max(0, (this.slot?.start ?? this.detailOpening.start) - 2) }) {
           ForEach(this.detailRows, (row: ClassroomScheduleRow) => {
             ListItem() {
               Row({ space: 8 }) {

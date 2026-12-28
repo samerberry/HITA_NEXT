@@ -138,3 +138,48 @@ test('entire target range must be free and room status is for the requested week
   assert.equal(window.availability(room), A.UNKNOWN);
   assert.equal(window.availability({}), A.UNKNOWN);
 });
+
+test('continuous room openings use each campus bell schedule and stop for lunch and dinner', () => {
+  const room = new ClassroomRoom();
+  for (const [bells, morning, afternoon] of [
+    [EasTimetable.getBenbuTimeStructure(), '11:45', '17:30'],
+    [EasTimetable.getWeihaiTimeStructure(), '11:50', '17:50'],
+    [EasTimetable.getDefaultTimeStructure(), '12:15', '17:45']
+  ]) {
+    const early = Window.opening(room, 2, bells, 7 * 60 * minute);
+    assert.equal(early.from, bells[0].from.toMills(), 'pre-class time should not be counted');
+    assert.deepEqual([early.start, early.end, early.fullPeriods, early.until()], [1, 4, 4, morning]);
+    const noon = Window.opening(room, 2, bells, 13 * 60 * minute);
+    assert.deepEqual([noon.start, noon.end, noon.until()], [5, 8, afternoon]);
+    const after = Window.opening(room, 2, bells, bells.at(-1).to.toMills());
+    assert.equal(after.duration(), 0);
+    assert.equal(after.status, A.UNKNOWN);
+    assert.equal(after.until(), '');
+  }
+});
+
+test('never cross unknown or occupied periods and exclude a partial period from full-period counts', () => {
+  const bells = EasTimetable.getWeihaiTimeStructure();
+  const room = new ClassroomRoom();
+  room.unknown = [{day: 1, period: 3}, {day: 2, period: 1}];
+  room.occupied = [{day: 1, period: 4}, {day: 3, period: 2}];
+  const opening = (day, time) => Window.opening(room, day, bells, time * minute);
+  const partial = opening(1, 510);
+  assert.equal(partial.until(), '09:45');
+  assert.equal(partial.duration(), 75 * minute);
+  assert.equal(partial.fullPeriods, 1);
+  assert.equal(opening(1, 525).from, 540 * minute, 'exact end skips forward to the next bell');
+  assert.equal(opening(1, 605).status, A.UNKNOWN);
+  assert.equal(opening(1, 665).status, A.OCCUPIED);
+  assert.equal(opening(2, 480).duration(), 0);
+  assert.equal(opening(3, 480).until(), '08:45');
+  room.periodCount = 1;
+  assert.equal(opening(4, 480).until(), '08:45');
+  assert.equal(opening(4, 540).status, A.UNKNOWN);
+  const invalidClock = { from: { hour: 8, minute: 0 }, to: { hour: 9, minute: 65 } };
+  for (const bad of [[], [undefined], [bells[0], bells[0]], [invalidClock]]) {
+    assert.equal(Window.opening(room, 1, bad, 480 * minute).status, A.UNKNOWN);
+  }
+  assert.equal(opening(8, 480).status, A.UNKNOWN);
+  assert.equal(opening(1, NaN).status, A.UNKNOWN);
+});

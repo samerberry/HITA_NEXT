@@ -104,6 +104,7 @@ import { TimetableDisplayStore } from '../feature/timetable/data/TimetableDispla
 import { TimetableDisplaySettings } from '../feature/timetable/views/TimetableDisplaySettings';
 import { usesPhoneTimetable, observeTimetableFoldMode } from '../feature/timetable/views/TimetableScreenLayout';
 import { ClassReminderStore } from '../feature/timetable/data/ClassReminderStore';
+import { personalReminderLabel } from '../feature/timetable/ui/PersonalReminderPicker';
 import { ReminderLiveScheduler } from '../feature/timetable/data/ReminderLiveScheduler';
 import { ClassReminderScheduler, ClassReminderSyncResult } from '../feature/timetable/data/ClassReminderScheduler';
 import { CalendarExportResult } from '../feature/timetable/data/TimetableCalendarExporter';
@@ -318,6 +319,7 @@ struct Home {
   private widgetBackgroundSpringBack: (() => void) | undefined = undefined;
   @State todayItems: EasEventItem[] = [];
   @State todayLearningTaskCount: number = 0;
+  private nextPlatformExpiry: number = 0;
   @State todayTaskDeck: LearningTask[] = [];
   @State todayTaskIndex: number = 0;
   @State private todayDeckDrag: number = 0;
@@ -765,6 +767,10 @@ struct Home {
         const now: number = Date.now();
         this.nowTick = now;
         this.updateTodayHighlights();
+        if (this.nextPlatformExpiry > 0 && now >= this.nextPlatformExpiry) {
+          this.nextPlatformExpiry = 0;
+          void this.refreshTodayLearningTasks();
+        }
         const nextDayKey: string = EasTimeTools.printDate(this.nowTick);
         if (nextDayKey !== this.dayKey) {
           this.dayKey = nextDayKey;
@@ -954,6 +960,10 @@ struct Home {
         await new Promise<void>((resolve: () => void) => { setTimeout(resolve, 650); });
       }
       if (!this.pageVisible) return;
+      if (event.type === EasEventType.OTHER) {
+        await this.showPersonalEvent(event);
+        return;
+      }
       await TimetableSelectionStore.getInstance().save(event.timetableId);
       await this.refreshSummaries(true);
       if (this.currentTab !== TAB_TIMETABLE || this.selectedNav !== TAB_TIMETABLE) {
@@ -1321,7 +1331,9 @@ struct Home {
     const ui = this.getUIContext().getPromptAction();
     const booking = event.id.startsWith('library-booking-');
     const details = EasTimeTools.printDate(event.from) + ' ' + EasTimeTools.printTime(event.from) + ' – ' +
-      EasTimeTools.printTime(event.to) + (event.place ? '\n' + event.place : '');
+      EasTimeTools.printTime(event.to) + (event.place ? '\n' + event.place : '') +
+      (!booking && (event.personalReminderMinutes ?? -1) > 0 ?
+        '\n' + personalReminderLabel(event.personalReminderMinutes ?? -1) + '提醒' : '');
     try {
       const answer = await ui.showDialog({
         title: event.name, message: details,
@@ -2415,6 +2427,10 @@ struct Home {
       const tasks: LearningTask[] = await RdbHelper.getInstance().getPendingLearningTasks();
       if (generation === this.todayLearningGeneration && this.pageVisible) {
         this.todayLearningTaskCount = tasks.length;
+        this.nextPlatformExpiry = tasks.reduce((next: number, task: LearningTask): number => {
+          const expiry = LearningTaskRules.platformExpiresAt(task);
+          return expiry > 0 && (!next || expiry < next) ? expiry : next;
+        }, 0);
         const ordered: LearningTask[] = tasks.filter((task: LearningTask): boolean => task.showInToday)
           .sort(LearningTaskRules.compareDeadlines);
         if (ordered.length !== this.todayTaskDeck.length ||

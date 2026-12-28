@@ -328,6 +328,46 @@ test('the plus menu keeps its normal class date and exams ignore course slot def
   assert.deepEqual(exam.selectedTime(), [-1, -1]);
 });
 
+test('classroom study draft preserves room and exact time, rejects stale term or reminder and reports conflicts', async () => {
+  const { db, tt } = formSetup();
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const start = tomorrow.setHours(14, 5, 0, 0);
+  const end = tomorrow.setHours(15, 45, 0, 0);
+  const params = { type: 'OTHER', timetableId: tt.id, studyFrom: start, studyTo: end,
+    studyCode: 'campus-term', studyPlace: '教学楼 A101' };
+  Object.assign(tt, { startTime: start - 86400000, endTime: end + 86400000, code: 'changed' });
+  const { EventEditorForm } = load('pages/AddEventPage.ets', { db });
+  const form = new EventEditorForm();
+  let left = 0;
+  form.getUIContext = () => ({ getHostContext: () => ({}), getPromptAction: () => ({ showToast() {} }),
+    getRouter: () => ({ getParams: () => params, back: () => left++ }) });
+  await form.aboutToAppear();
+  assert.equal(form.name, '自习');
+  assert.equal(form.place, '教学楼 A101');
+  assert.deepEqual(form.selectedTime(), [845, 945]);
+  assert.equal(form.reminderMinutes, -1);
+  await form.save();
+  assert.match(form.hint, /课表和自习日期/);
+  tt.code = params.studyCode;
+  form.reminderMinutes = 2880;
+  await form.save();
+  assert.match(form.hint, /未来的提醒时间/);
+  form.reminderMinutes = 15;
+  db.addPersonalEvent = async () => { throw Error('与“课内实验”时间重叠'); };
+  await form.save();
+  assert.match(form.hint, /与“课内实验”时间重叠/);
+  assert.equal(left, 0);
+  const saved = [];
+  db.addPersonalEvent = async (item, code) => saved.push({ item, code });
+  await form.save();
+  assert.equal(left, 1);
+  assert.equal(saved[0].code, tt.code);
+  const item = saved[0].item;
+  assert.deepEqual([item.type, item.place, item.from, item.to, item.personalReminderMinutes],
+    ['OTHER', params.studyPlace, start, end, 15]);
+});
+
 test('a manual agenda entry defaults to the selected teaching week and saves one OTHER with the exact date and clock times', async t => {
   const { form, db, commits } = await openGridDraft(undefined, 'OTHER');
   assert.equal(form.sheetTitle(), '添加日程');

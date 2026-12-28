@@ -17,6 +17,7 @@ import { HomeworkWebLogin } from './HomeworkWebLogin';
 @Component
 export struct HomeworkPlatforms {
   @Prop boards: HomeworkBoard[] = [];
+  @Prop now: number = Date.now();
   @Prop refreshing: boolean = false;
   onClose: () => void = () => {};
   onRefresh: () => void = () => {};
@@ -52,7 +53,7 @@ export struct HomeworkPlatforms {
       if (platform === 'genius') return '深圳校区 · 平台账号登录';
       return '长江雨课堂 · 网页登录';
     }
-    return board.items.length.toString() + ' 项待办 · ' + EasTimeTools.printDate(board.updatedAt) + ' ' +
+    return HomeworkBoard.activeItems(board, this.now).length.toString() + ' 项待办 · ' + EasTimeTools.printDate(board.updatedAt) + ' ' +
       EasTimeTools.printTime(board.updatedAt) + ' 更新';
   }
 

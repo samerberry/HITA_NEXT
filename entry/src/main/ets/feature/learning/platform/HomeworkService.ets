@@ -1,4 +1,5 @@
 import { RdbHelper } from '../../../common/db/RdbHelper';
+import { LearningTask, LearningTaskRules } from '../../../common/model/learning/LearningTask';
 import { newId } from '../../../common/model/timetable/TimetableModels';
 import { GeniusTa } from './GeniusTa';
 import { Grader } from './Grader';
@@ -93,9 +94,9 @@ export class HomeworkService {
     const snapshot = await HomeworkService.read(auth, active);
     if (!active()) throw new HomeworkFailure('cancel');
     auth.accountId = snapshot.accountId;
-    // 重新登录时只有核实是同一账号，才可沿用读取失败的课程与本地提醒。
+    // 仅核实为同一账号时才沿用本机收起、提醒及上次核对记录。
     let same = false;
-    if (previous && (snapshot.failedCourses.length || previous.items.some(item => item.reminderMinutes !== undefined))) {
+    if (previous) {
       try {
         const old = await HomeworkVault.read(previous.binding, previous.parts);
         same = old.platform === platform && old.accountId === auth.accountId;
@@ -145,15 +146,35 @@ export class HomeworkService {
     });
   }
 
-  static async setReminder(platform: string, taskId: string, dueAt: number, minutes?: number): Promise<void> {
+  static async setReminder(platform: string, taskId: string, dueAt: number, minutes?: number, courseId?: string): Promise<void> {
     await HomeworkService.run(platform, async () => {
       const board = await HomeworkService.current(platform);
       if (!board) throw new HomeworkFailure('changed');
       const item = board.items.find(row => HomeworkBoard.taskId(board, row) === taskId);
-      if (!item || item.dueAt !== dueAt) throw new HomeworkFailure('changed');
+      if (!item || item.hidden || item.dueAt !== dueAt || (courseId !== undefined && item.courseId !== courseId)) {
+        throw new HomeworkFailure('changed');
+      }
       if (minutes !== undefined && (!HOMEWORK_REMINDER_MINUTES.includes(minutes) ||
         item.dueAt - minutes * 60000 <= Date.now())) throw new HomeworkFailure('time');
       item.reminderMinutes = minutes;
+      await RdbHelper.getInstance().storeHomeworkBoard(board);
+    });
+  }
+
+  static async setHidden(task: LearningTask, hidden: boolean): Promise<void> {
+    await HomeworkService.run(task.platform, async () => {
+      const board = await HomeworkService.current(task.platform);
+      if (!board) throw new HomeworkFailure('changed');
+      const item = board.items.find(row => HomeworkBoard.taskId(board, row) === task.id);
+      const now = Date.now();
+      if (!item || item.courseId !== task.platformCourseId || (item.assessment ?? '') !== task.platformKind ||
+        item.dueAt !== task.dueAt || LearningTaskRules.platformExpired(task, now)) throw new HomeworkFailure('changed');
+      if ((item.hidden === true) === hidden) return;
+      item.hidden = hidden;
+      // 恢复时仅重排未来的提醒，避免补发收起期间错过或已响过的提醒。
+      if (!hidden && item.reminderMinutes !== undefined && item.dueAt - item.reminderMinutes * 60000 <= now) {
+        item.reminderMinutes = undefined;
+      }
       await RdbHelper.getInstance().storeHomeworkBoard(board);
     });
   }

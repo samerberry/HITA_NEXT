@@ -999,7 +999,7 @@ test('conditional event deletion rejects edited, replaced or already removed res
   } finally { f.sql.close(); }
 });
 
-test('library reminders include only future opted-in personal events, sorted by start, with strict reads', async () => {
+test('personal reminders include only future opted-in events, sorted by start, with strict reads', async () => {
   const f = database();
   try {
     await f.db.saveTimetable(table());
@@ -1009,11 +1009,52 @@ test('library reminders include only future opted-in personal events, sorted by 
       personalEvent(prefix + 'now'), personalEvent('library-booking-silent-one', 1),
       personalEvent('other-' + prefix + 'one', 1), event(prefix + 'exam', EasEventType.EXAM, 'a', day),
       personalEvent(prefix + 'next', 1)]) await f.db.saveEvent(item);
-    assert.deepEqual((await f.db.getUpcomingLibraryReminders(now)).map(item => item.id),
+    const study = personalEvent('study-with-reminder', 2000);
+    study.personalReminderMinutes = 30;
+    await f.db.saveEvent(study);
+    assert.equal((await f.db.getEventById(study.id)).personalReminderMinutes, 30);
+    assert.deepEqual((await f.db.getUpcomingPersonalReminders(now)).map(item => item.id),
+      [prefix + 'next', study.id, prefix + 'later']);
+    study.personalReminderMinutes = -1;
+    await f.db.updateEvent(study);
+    assert.deepEqual((await f.db.getUpcomingPersonalReminders(now)).map(item => item.id),
       [prefix + 'next', prefix + 'later']);
-    assert.deepEqual(await f.db.getUpcomingLibraryReminders(now + day), []);
+    assert.deepEqual(await f.db.getUpcomingPersonalReminders(now + day), []);
     f.db.store.query = async () => { throw Error('read unavailable'); };
-    await assert.rejects(f.db.getUpcomingLibraryReminders(now), /read unavailable/);
+    await assert.rejects(f.db.getUpcomingPersonalReminders(now), /read unavailable/);
+  } finally { f.sql.close(); }
+});
+
+test('recognized exams check the course again, support review links and deduplicate official results in both directions', async t => {
+  t.mock.method(Date, 'now', () => start - day);
+  const f = database();
+  try {
+    await f.db.saveTimetable(table());
+    await f.db.saveSubject(subject());
+    const item = Object.assign(event('scan', EasEventType.EXAM, 'a', 4 * day), { name: 'Math' });
+    for (const change of [{ type: EasEventType.OTHER }, { from: NaN }, { to: item.from }, { name: '' },
+      { examSource: 'official' }, { to: item.to + day }]) {
+      await assert.rejects(f.db.addRecognizedExam({ ...item, ...change }), /请核对考试/);
+    }
+    await assert.rejects(f.db.addRecognizedExam({ ...item, timetableId: 'removed' }), /课表和日期/);
+    await assert.rejects(f.db.addRecognizedExam({ ...item, subjectId: 'removed' }), /课程已变化/);
+    await f.db.addRecognizedExam(item);
+    await assert.rejects(f.db.addRecognizedExam({ ...item, id: 'again', place: 'B302' }), /考试已在/);
+    const review = Object.assign(new LearningTask(), { kind: 'REVIEW', title: '考前复习', examId: item.id, timetableId: 'a' });
+    await f.db.saveLearningTask(review, true);
+    const source = 'BENBU:2026-20271/';
+    const official = { ...item, id: 'official', subjectId: '', name: 'Ｍａｔｈ ', examSource: source + 'math' };
+    const later = { ...official, id: 'later', from: item.from + day, to: item.to + day };
+    await f.db.syncExamEvents('a', source, [official, later], [], true);
+    assert.deepEqual((await f.db.getUpcomingExams(start)).map(row => row.id).sort(), ['later', 'scan']);
+    const linked = (await f.db.getLearningTasks(false)).find(task => task.id === review.id);
+    assert.deepEqual([linked.examId, linked.examName, linked.examAt], [item.id, 'Math', item.from]);
+    await assert.rejects(f.db.addRecognizedExam({ ...item, id: 'another', from: later.from, to: later.to }), /考试已在/);
+    const before = f.snapshot();
+    f.rejectCommit();
+    await assert.rejects(f.db.addRecognizedExam({ ...item, id: 'failed', from: item.from + 30 * day,
+      to: item.to + 30 * day }), /commit failed/);
+    assert.deepEqual(f.snapshot(), before);
   } finally { f.sql.close(); }
 });
 
@@ -1254,6 +1295,53 @@ test('invalid academic courses leave existing data intact and duplicate teaching
     assert.equal(lessons.length, 2);
     assert.ok(lessons.every(row => row.teacher === 'Teacher A/Teacher B' && row.place === 'A101/A102'));
     assert.equal(f.sql.prepare("SELECT count(*) AS n FROM events WHERE id='exam'").get().n, 1);
+  } finally { f.sql.close(); }
+});
+
+test('ICS defaults to academic events, and opt-in personal schedules round-trip without leaking contacts', async () => {
+  const f = database();
+  try {
+    const { IcsExporter, IcsExportScope } = load('common/util/ICSExport.ets');
+    const { TimetableIcsImporter } = load('feature/timetable/data/TimetableIcsImporter.ets', {
+      '../../../common/db/RdbHelper': { RdbHelper: { getInstance: () => f.db } },
+      './TimetableSelectionStore': { TimetableSelectionStore: {
+        getInstance: () => ({ init: async () => {}, save: async () => {} })
+      } }
+    });
+    const study = Object.assign(personalEvent('day', 2 * day), {
+      name: '小组自习', teacher: '联系人甲', place: '私人地点', personalReminderMinutes: 30
+    });
+    const items = [Object.assign(event('考试分析课'), { teacher: '李老师' }),
+      event('高数期中', EasEventType.EXAM, 'a', day), study, event('私人备忘', EasEventType.TAG)];
+    const limited = IcsExporter.fromEvents(items, '日历');
+    assert.equal(limited.match(/BEGIN:VEVENT/g).length, 2);
+    assert.match(limited, /教师：李老师/);
+    assert.doesNotMatch(limited, /小组自习|私人地点|联系人甲|私人备忘/);
+    const shared = IcsExporter.fromEvents(items, '日历', IcsExportScope.WITH_SCHEDULES);
+    assert.match(shared, /小组自习/);
+    assert.doesNotMatch(shared, /联系人甲|私人备忘/);
+    const full = IcsExporter.fromEvents(items, '日历', IcsExportScope.WITH_CONTACTS);
+    assert.match(full, /联系人：联系人甲/);
+    assert.doesNotMatch(full, /教师：联系人甲/);
+    const result = await TimetableIcsImporter.importText({}, full, '导入');
+    const saved = await f.db.getEventsOfTimetable(result.timetableId);
+    assert.deepEqual(saved.map(x => x.type), ['CLASS', 'EXAM', 'OTHER']);
+    assert.equal(saved[2].teacher, '联系人甲');
+    assert.equal(saved[2].personalReminderMinutes, undefined);
+    assert.equal((await f.db.getSubjectsOfTimetable(result.timetableId)).length, 1);
+    saved[2].personalReminderMinutes = 15;
+    await f.db.updateEvent(saved[2]);
+    await TimetableIcsImporter.importText({}, shared.replace('私人地点','新地点'), '新地点', result.timetableId);
+    const merged = await f.db.getEventsOfTimetable(result.timetableId);
+    assert.equal(merged.length, 3);
+    assert.equal(merged[2].place, '新地点');
+    assert.equal(merged[2].teacher, '联系人甲');
+    assert.equal(merged[2].personalReminderMinutes, 15);
+    await f.db.saveTimetable(table('empty'));
+    await TimetableIcsImporter.importText({}, shared, '新增', 'empty');
+    const added = await f.db.getEventsOfTimetable('empty');
+    assert.deepEqual(added.map(x => x.type), ['CLASS', 'EXAM', 'OTHER']);
+    assert.equal(added[2].teacher, '');
   } finally { f.sql.close(); }
 });
 
@@ -1835,6 +1923,29 @@ test('homework confirm rechecks a deleted/renamed course, deadline and duplicate
       assert.equal((await f.db.getLearningTasks()).length, mode === 'duplicate' ? 1 : 0);
     } finally { f.sql.close(); }
   }
+});
+
+test('assistant queries visible platform summaries without links or permission to mark them complete', async () => {
+  const f = database();
+  try {
+    await seed(f.db);
+    const h = studyTools(f);
+    const item = { id: 'unit', course: 'Math', courseId: 'c', title: '数理逻辑', dueAt: Date.now() + day,
+      assessment: '考试', link: 'https://example.invalid/private' };
+    f.db.getHomeworkBoards = async () => [{ platform: 'rain', binding: 'demo', updatedAt: Date.now(),
+      items: [item, { ...item, id: 'expired', dueAt: Date.now() - 1 }, { ...item, id: 'hidden', hidden: true }] }];
+    const list = await h.service.query({}, { action: 'tasks', subjectId: 'math' });
+    assert.equal(list.total, 1);
+    const row = list.records[0];
+    assert.equal(row.readOnly, true);
+    assert.equal(row.platform, 'rain');
+    assert.equal(row.title, '数理逻辑');
+    assert.ok(!JSON.stringify(list).includes(item.link));
+    await assert.rejects(h.service.prepare({}, 'complete', { requestKey: 'complete_platform_01', taskId: row.taskId }), /平台作业/);
+    await f.db.saveSubject(subject('math-also'));
+    assert.equal((await h.service.query({}, { action: 'tasks', subjectId: 'math' })).total, 0);
+    assert.equal((await h.service.query({}, { action: 'tasks' })).total, 1);
+  } finally { f.sql.close(); }
 });
 
 test('task query distinguishes completion, deadline and active term and paginates actual tasks', async () => {

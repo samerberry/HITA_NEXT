@@ -102,6 +102,42 @@ test('recognition preserves the source, existing associations and reminder offse
   assert.equal(TaskRecognition.fill(row, { ...base, kind: 'OTHER' }, data, sheet).subjectId, '');
 });
 
+test('a missing, ambiguous or invalid date never inherits a deadline or notification from the editor', () => {
+  const base = Object.assign(new LearningTask(), { dueAt: localTime(29), allDay: true, remindAt: localTime(29, 8),
+    notifiedAt: localTime(29, 8), note: 'memo', subjectId: 'math' });
+  for (const text of ['补交作业', '高数 明天或后天交报告', '高数 2027年2月29日 15:00-17:00', '明天 26:00 提交']) {
+    const row = scan(text)[0];
+    const draft = TaskRecognition.fill(row, base, new LearningContext());
+    assert.deepEqual([draft.dueAt, draft.allDay, draft.remindAt, draft.notifiedAt, draft.subjectId],
+      [0, false, 0, 0, 'math'], text);
+    assert.equal(draft.note, 'memo\n' + row.source);
+  }
+  assert.equal(base.remindAt, localTime(29, 8));
+  assert.equal(base.allDay, true);
+  const dateOnly = scan('考试日期：2027年1月7日 离散数学')[0];
+  assert.equal(dateOnly.asExam('autumn', []).from, 0, 'an all-day notice has no confirmed start time');
+});
+
+test('exam screenshots separate sittings, recognize split date / time / room lines and use only a unique local course', () => {
+  const rows = scan('10:56\n考试安排\n课程名称：高等数学（1）\n考试日期：2027-01-07\n' +
+    '考试时间：14:00:00-16:00:00\n考试地点：致知楼301\n座位号：19\n' +
+    '课程名称：数据结构\n考试日期：2027年1月8日（星期五）\n考试时间：08:00--10:00\n考场：主楼201');
+  assert.equal(rows.length, 2);
+  const subjects = [{ id: 'math', timetableId: 'autumn', name: '高等数学（1）' },
+    { id: 'other-term', timetableId: 'spring', name: '高等数学（1）' }];
+  const exam = rows[0].asExam('autumn', subjects);
+  assert.deepEqual([exam.type, exam.name, exam.timetableId, exam.from, exam.to, exam.place, exam.subjectId, exam.examSource],
+    ['EXAM', '高等数学（1）', 'autumn', localTime(38, 14), localTime(38, 16), '致知楼301', 'math', '']);
+  assert.equal(rows[0].asEvent('autumn').type, 'OTHER');
+  assert.equal(rows[0].asExam('autumn', [...subjects, { ...subjects[0], id: 'ambiguous' }]).subjectId, '');
+  const next = rows[1].asExam('autumn', subjects);
+  assert.deepEqual([next.name, next.subjectId, next.from, next.to, next.place],
+    ['数据结构', '', localTime(39, 8), localTime(39, 10), '主楼201']);
+  for (const text of ['《线性代数》期末考试 明天 8:00-10:00 地点：A302', '课程名称：线性代数 2027-01-06 14:00-16:00 地点：A302']) {
+    assert.equal(scan(text)[0].asExam('autumn', []).name, '线性代数');
+  }
+});
+
 test('the local photo reader processes one URI and closes every resource on OCR failure, success and cancellation', async () => {
   const calls = [];
   let cancel = false;

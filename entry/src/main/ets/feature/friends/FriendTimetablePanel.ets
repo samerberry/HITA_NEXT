@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { PersonalReminderPicker } from '../timetable/ui/PersonalReminderPicker';
 import { HitaButtonVariant } from '../../common/components/HitaButton';
 import { HeaderActionButton } from '../../common/components/HeaderActionButton';
 import { HeaderBackButton } from '../../common/components/HeaderBackButton';
@@ -53,6 +54,7 @@ export struct FriendTimetablePanel {
   @State private endIndex: number = 0;
   @State private roomTarget: ClassroomTarget | undefined = undefined;
   @State private studyPlace: string = '';
+  @State private studyReminderMinutes: number = -1;
   private roomCheckedAt: number = 0;
   @State private studyEvent: EasEventItem | undefined = undefined;
   @State private studySaving: boolean = false;
@@ -206,6 +208,7 @@ export struct FriendTimetablePanel {
   private clearRange(): void {
     this.roomTarget = undefined;
     this.studyPlace = '';
+    this.studyReminderMinutes = -1;
     this.roomCheckedAt = 0;
     this.studyEvent = undefined;
     this.rangeRevision = -1;
@@ -239,11 +242,15 @@ export struct FriendTimetablePanel {
     if (this.disposed || !this.visible || this.studySaving || !first || !last || !table ||
       this.revision !== this.rangeRevision || this.roomTarget || this.studyEvent) return;
     if (last.to <= Date.now()) { this.toast('请选择尚未结束的时段'); return; }
+    if (this.studyReminderMinutes > 0 && first.from - this.studyReminderMinutes * 60000 <= Date.now()) {
+      this.toast('请选择未来的提醒时间或关闭提醒'); return;
+    }
     const event = new EasEventItem();
     event.type = EasEventType.OTHER;
     event.timetableId = table.id;
     event.name = '一起自习';
     event.place = this.studyPlace.trim();
+    event.personalReminderMinutes = this.studyReminderMinutes;
     event.from = first.from;
     event.to = last.to;
     this.studySaving = true;
@@ -719,6 +726,8 @@ export struct FriendTimetablePanel {
               FriendSheetButton({ label: '查询空教室', variant: HitaButtonVariant.SECONDARY, fitContent: true,
                 disabled: this.studySaving, onTap: () => this.queryRooms() })
             }.width('100%')
+            PersonalReminderPicker({ minutes: this.studyReminderMinutes,
+              onChange: (value: number) => { this.studyReminderMinutes = value; } })
             FriendSheetButton({ label: '发起自习', disabled: this.studySaving,
               onTap: () => { void this.arrangeStudy(); } })
           }

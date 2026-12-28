@@ -336,6 +336,20 @@ test('task tab orders actual deadlines, excludes completed work and projects onl
   assert.equal(WidgetAgenda.view(WidgetTab.TASK, '', false, now).message, '待办暂不可用');
 });
 
+test('a cached offline task card rolls expired Rain papers off at their deadline, including across midnight', () => {
+  const due = new Date(2026, 11, 31, 23, 59).getTime();
+  const task = (title, platform, platformKind, dueAt = due) => ({ id: title, title, platform, platformKind, dueAt,
+    completedAt: 0, createdAt: 1, platformCourseId: 'private-id', platformLink: 'private-link' });
+  const json = WidgetAgenda.tasks([task('quiz', 'rain', '测验'), task('paper', 'rain', '考试'),
+    task('work', 'rain', ''), task('other', 'grader', '考试'), task('open', 'rain', '考试', 0)]);
+  assert.doesNotMatch(json, /private/);
+  const read = at => WidgetAgenda.view(WidgetTab.TASK, json, false, at);
+  assert.equal(read(due - 1).nextChange, due);
+  assert.equal(read(due - 1).rows.length, 5);
+  assert.deepEqual(read(due).rows.map(row => row.id), ['work', 'other', 'open']);
+  assert.deepEqual(read(due + 2 * minute).rows.map(row => row.status), ['已逾期', '已逾期', '待安排']);
+});
+
 test('scrollable task list includes every open item and breaks deadline ties by creation time', () => {
   const items = Array.from({ length: 18 }, (_, i) => ({ id: String(99-i), title: '任务 ' + i,
     dueAt: i % 3 === 0 ? 0 : now + (i % 2) * minute, createdAt: now + i, completedAt: 0 }));

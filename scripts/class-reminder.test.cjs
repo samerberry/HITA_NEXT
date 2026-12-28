@@ -87,6 +87,27 @@ test('task and booking agents work independently of timetable options and track 
   assert.equal(h.agentRows.size, 0);
 });
 
+test('personal plans reschedule on lead and time edits without exposing contacts or requiring class alerts', async t => {
+  const h = await setup(t);
+  const study = h.event('study', 90, { type: 'OTHER', name: '自习', place: 'A302', teacher: '联系人甲',
+    personalReminderMinutes: 30 });
+  h.state.bookings = [study, h.event('silent', 45, { type: 'OTHER', personalReminderMinutes: -1 })];
+  assert.equal((await h.sync()).scheduled, 1);
+  assert.equal(h.reqs()[0].wantAgent.parameters.hitaReminderFireAt, study.from - 30 * minute);
+  assert.match(h.reqs()[0].content, /30分钟后日程开始.*A302/);
+  assert.doesNotMatch(h.reqs()[0].content, /联系人甲/);
+  study.personalReminderMinutes = 10;
+  await h.sync();
+  assert.equal(h.reqs()[0].wantAgent.parameters.hitaReminderFireAt, study.from - 10 * minute);
+  study.from += minute * 5;
+  await h.sync();
+  assert.equal(h.reqs().length, 1);
+  assert.equal(h.reqs()[0].wantAgent.parameters.hitaReminderFireAt, study.from - 10 * minute);
+  study.personalReminderMinutes = -1;
+  await h.sync();
+  assert.equal(h.reqs().length, 0);
+});
+
 test('course, exam, booking and task agents share the same chronological queue and refill vacated slots', async t => {
   const h = await setup(t);
   await h.store.saveEnabled(true); await h.store.saveExamEnabled(true);

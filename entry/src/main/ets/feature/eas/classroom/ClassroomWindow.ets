@@ -46,6 +46,24 @@ function validTarget(target: ClassroomTarget): boolean {
     target.from < target.to && target.to <= dayStart(target.from) + DAY_MILLIS;
 }
 
+// 起止时间均为当日零点起的毫秒数。课间可计入连续时长，已上了一部分的课不算完整一节。
+export class ClassroomOpening {
+  status: ClassroomAvailability = ClassroomAvailability.UNKNOWN;
+  start: number = 0;
+  end: number = 0;
+  from: number = 0;
+  to: number = 0;
+  fullPeriods: number = 0;
+
+  duration(): number {
+    return this.to - this.from;
+  }
+
+  until(): string {
+    return this.duration() > 0 ? clockLabel(this.to) : '';
+  }
+}
+
 export class ClassroomWindow {
   day: number;
   start: number;
@@ -62,9 +80,48 @@ export class ClassroomWindow {
       target.from >= dayStart(start) && target.to <= dayStart(end) + DAY_MILLIS;
   }
 
+  static validSchedule(schedule: EasTimePeriodInDay[]): boolean {
+    if (!Array.isArray(schedule) || !schedule.length) return false;
+    let previous = 0;
+    for (const period of schedule) {
+      if (!period) return false;
+      const left = clock(period.from);
+      const right = clock(period.to);
+      if (left < previous || left >= right || right > DAY_MILLIS) return false;
+      previous = right;
+    }
+    return true;
+  }
+
+  // 从指定时刻所在节或下一节起算，不将尚未上课前的空档、午休或未知节次推定为空闲。
+  static opening(room: ClassroomRoom, day: number, schedule: EasTimePeriodInDay[], from: number): ClassroomOpening {
+    const result = new ClassroomOpening();
+    if (!Number.isInteger(from) || from < 0 || from >= DAY_MILLIS || !ClassroomWindow.validSchedule(schedule) ||
+      !room || !Number.isInteger(room.periodCount) || !Array.isArray(room.occupied) || !Array.isArray(room.unknown)) {
+      return result;
+    }
+    for (let i = 0; i < schedule.length; i++) {
+      const right = clock(schedule[i].to);
+      if (right <= from) continue;
+      const left = clock(schedule[i].from);
+      if (result.end && left - result.to > MAX_BREAK) break;
+      const state = EmptyClassroomData.availability(room, day, i + 1, i + 1);
+      if (!result.start) result.status = state;
+      if (state !== ClassroomAvailability.FREE) break;
+      if (!result.start) {
+        result.start = i + 1;
+        result.from = Math.max(left, from);
+      }
+      result.end = i + 1;
+      result.to = right;
+      if (left >= from) result.fullPeriods++;
+    }
+    return result;
+  }
+
   // 本人课表和当前教务校区可能采用不同作息。只要与 [from, to) 有交集就需要核对该节。
   static match(target: ClassroomTarget, schedule: EasTimePeriodInDay[]): ClassroomWindow | undefined {
-    if (!validTarget(target) || !Array.isArray(schedule) || !schedule.length) return undefined;
+    if (!validTarget(target) || !ClassroomWindow.validSchedule(schedule)) return undefined;
     const midnight = dayStart(target.from);
     const from = target.from - midnight;
     const to = target.to - midnight;
@@ -72,11 +129,8 @@ export class ClassroomWindow {
     let end = 0;
     let previous = 0;
     for (let i = 0; i < schedule.length; i++) {
-      const period = schedule[i];
-      if (!period) return undefined;
-      const left = clock(period.from);
-      const right = clock(period.to);
-      if (left < previous || left >= right || right > DAY_MILLIS) return undefined;
+      const left = clock(schedule[i].from);
+      const right = clock(schedule[i].to);
       if (left < to && right > from) {
         if (start && left - previous > MAX_BREAK) return undefined;
         if (!start) start = i + 1;

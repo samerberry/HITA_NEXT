@@ -13,6 +13,7 @@ class AgendaItem {
   from: number = 0;
   to: number = 0;
   allDay: boolean = false;
+  expiresAt?: number;
 }
 
 export class AgendaRow {
@@ -61,6 +62,8 @@ export class WidgetAgenda {
         item.from = task.dueAt;
         item.to = LearningTaskRules.deadline(task);
         item.allDay = task.allDay;
+        const expiresAt = LearningTaskRules.platformExpiresAt(task);
+        if (expiresAt > 0) item.expiresAt = expiresAt;
         return item;
       });
     return JSON.stringify(items);
@@ -81,7 +84,7 @@ export class WidgetAgenda {
       const items = JSON.parse(json) as AgendaItem[];
       if (!Array.isArray(items)) throw new Error('Invalid agenda');
       for (const item of items) {
-        if (exam && item.to <= now) continue;
+        if ((exam && item.to <= now) || (item.expiresAt && item.expiresAt <= now)) continue;
         const row = new AgendaRow();
         row.id = item.id;
         row.title = item.title;
@@ -96,7 +99,7 @@ export class WidgetAgenda {
             (date === '今天' ? '今天截止' : '待完成'));
           row.when = item.from === 0 ? '未设截止时间' :
             (item.allDay ? date + ' 全天' : NextClassModel.startLabel(item.from, now)) + ' 截止';
-          if (item.to >= now) view.nextChange = Math.min(view.nextChange, item.to + 1);
+          if (item.to >= now) view.nextChange = Math.min(view.nextChange, item.expiresAt ?? (item.to + 1));
         }
         view.rows.push(row);
         if (exam && view.rows.length === 2) break;

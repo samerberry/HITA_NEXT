@@ -325,6 +325,7 @@ test('Rain Classroom can still show a verified upcoming exam when its chapter li
   assert.equal(snapshot.items.length, 1);
   assert.equal(snapshot.items[0].dueAt, end * 1000);
   assert.equal(snapshot.items[0].assessment, '考试');
+  assert.equal(snapshot.items[0].checkPending, false);
 });
 
 test('Rain Classroom keeps pending chapter entries when optional assessment data is unavailable', async () => {
@@ -341,6 +342,7 @@ test('Rain Classroom keeps pending chapter entries when optional assessment data
     });
     const { items } = await rain.read(bind(), http);
     assert.equal(items.length, 3);
+    assert.ok(items.every(item => item.checkPending), 'unavailable details cannot be marked as verified');
     for (const title of ['课堂作业', '第一单元', '第一阶段']) {
       assert.ok(items.some(item => item.title.includes(title)), title);
     }
@@ -515,6 +517,18 @@ test('Rain Classroom checks web progress once and reads quiz details only for th
     assert.equal(call.headers.has('uv-id'), false);
     assert.equal(call.headers.has('university-id'), false);
   }
+});
+
+test('Rain Classroom marks configuration-only quiz responses as unverified unless web progress confirms the leaf', async () => {
+  const http = mock({
+    [list]: success([schoolCourse(11)]),
+    ...scheduleRoutes(11, [1, 2, 3], { 1: { status: 2 }, 2: { done: 3, total: 3 } }),
+    [infoPath(1)]: biz(201), [quizPath(201)]: { status: 403 },
+    [infoPath(2)]: biz(202), [quizPath(202)]: quiz({ score: 10 }),
+    [infoPath(3)]: biz(203), [quizPath(203)]: quiz({ is_submitted: false })
+  });
+  const { items } = await rain.read(bind(), http);
+  assert.deepEqual(items.map(item => item.checkPending), [false, true, false]);
 });
 
 test('Rain Classroom distinguishes submission status from question counts and falls back for unknown progress', async () => {

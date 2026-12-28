@@ -91,6 +91,7 @@ export class BackupModel {
           if (e.timetableId !== t.id || !['CLASS', 'EXAM', 'OTHER', 'TAG'].includes(e.type)) throw new Error();
           BackupModel.strings(e, ['name', 'place', 'teacher', 'subjectId']);
           if (e.examSource !== undefined) BackupModel.strings(e, ['examSource']);
+          if (e.personalReminderMinutes !== undefined) BackupModel.integer(e.personalReminderMinutes, -1, 1440);
           if (e.subjectId.length > 0 && !localSubjects.has(e.subjectId)) throw new Error();
           BackupModel.integer(e.from, 0, 8640000000000000);
           BackupModel.integer(e.to, e.from, 8640000000000000);
@@ -209,6 +210,8 @@ export class BackupModel {
       for (const event of item.events) {
         const oldEvent = event.id;
         event.id = newId();
+        // 恢复会另外创建副本，不能给原有私人安排重复排提醒。
+        event.personalReminderMinutes = undefined;
         allEventIds.set(oldEvent, event.id);
         event.timetableId = item.timetable.id;
         event.subjectId = subjectIds.get(event.subjectId) ?? '';
