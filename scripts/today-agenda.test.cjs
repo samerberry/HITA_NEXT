@@ -61,7 +61,7 @@ function harness(todayItems = [], tasks = []) {
   const scope = {
     CurrentClassSelection, LearningTaskRules, LearningTaskKind, EasTimetable, EasEventType: E, EasTimeTools,
     platformName, DAY_MS: DAY_MILLIS, TAB_TODAY: 0,
-    HitaTagTone: { ON_PRIMARY: 'normal', EXAM_ON_PRIMARY: 'exam' },
+    HitaTagTone: { ON_PRIMARY: 'normal', PLAIN_ON_PRIMARY: 'plain' },
     Date: class extends Date { static now() { return now; } },
     RdbHelper: { getInstance: () => db }, AppStorage: { setOrCreate: (k, v) => storage.set(k, v) },
     setInterval: callback => { tick = callback; return 1; }
@@ -116,14 +116,14 @@ test('首页按时间显示最近的私人日程、课程和考试，开始与�
   assert.equal(page.heroIdleTitle(), '今天的安排已结束');
 });
 
-test('仅“下一场考试”使用红底白字，优先显示的待办和进行中的安排保持原色', async () => {
+test('仅“下一场考试”直接显示在蓝色卡片上，优先显示的待办和进行中的安排保留标签底色', async () => {
   const { page, advance } = harness([event(E.EXAM, '考试', at(11), at(12))], [task('作业', at(10))]);
   await page.refreshTodayLearningTasks();
   assert.equal(page.heroTag(), '今日截止');
   assert.equal(page.heroTagTone(), 'normal');
   advance(at(10));
   assert.equal(page.heroTag(), '下一场考试');
-  assert.equal(page.heroTagTone(), 'exam');
+  assert.equal(page.heroTagTone(), 'plain');
   advance(at(11));
   assert.equal(page.heroTag(), '考试中');
   assert.equal(page.heroTagTone(), 'normal');

@@ -2358,7 +2358,7 @@ struct Home {
 
   private heroTagTone(): HitaTagTone {
     return !this.activeTodayEvent && !this.heroDeadline() && this.nextTodayEvent?.type === EasEventType.EXAM ?
-      HitaTagTone.EXAM_ON_PRIMARY : HitaTagTone.ON_PRIMARY;
+      HitaTagTone.PLAIN_ON_PRIMARY : HitaTagTone.ON_PRIMARY;
   }
 
   private heroIdleTitle(): string {

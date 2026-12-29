@@ -10,8 +10,8 @@ export enum HitaTagTone {
   NEUTRAL = 4,
   /** Light chip on the solid primary hero card. */
   ON_PRIMARY = 5,
-  /** White text on a solid red exam badge. */
-  EXAM_ON_PRIMARY = 6
+  /** White text aligned to the primary card's content edge, without a chip. */
+  PLAIN_ON_PRIMARY = 6
 }
 
 /** Capsule status label. Colors come from the tone only, so pages never pair foreground and background by hand. */
@@ -27,8 +27,9 @@ export struct HitaTag {
       .fontWeight(FontWeight.Medium)
       .fontColor(HitaTag.foreground(this.tone))
       .backgroundColor(HitaTag.background(this.tone))
-      .padding({ left: HitaDesign.spaceXs, right: HitaDesign.spaceXs, top: HitaDesign.space2xs,
-        bottom: HitaDesign.space2xs })
+      .padding(this.tone === HitaTagTone.PLAIN_ON_PRIMARY ?
+        { top: HitaDesign.space2xs, bottom: HitaDesign.space2xs } :
+        { left: HitaDesign.spaceXs, right: HitaDesign.spaceXs, top: HitaDesign.space2xs, bottom: HitaDesign.space2xs })
       // A 12 fp line plus 4 vp above and below is 24 vp tall, so this radius draws a capsule.
       .borderRadius(HitaDesign.radiusMd)
       .maxLines(1)
@@ -40,7 +41,7 @@ export struct HitaTag {
     if (tone === HitaTagTone.DANGER) return HitaColors.error;
     if (tone === HitaTagTone.EXAM) return $r('app.color.hita_error_8a2e42');
     if (tone === HitaTagTone.NEUTRAL) return HitaColors.onSurfaceVariant;
-    if (tone === HitaTagTone.ON_PRIMARY || tone === HitaTagTone.EXAM_ON_PRIMARY) return $r('app.color.hita_on_primary');
+    if (tone === HitaTagTone.ON_PRIMARY || tone === HitaTagTone.PLAIN_ON_PRIMARY) return $r('app.color.hita_on_primary');
     return HitaColors.primary;
   }
 
@@ -48,7 +49,7 @@ export struct HitaTag {
     if (tone === HitaTagTone.SUCCESS) return $r('app.color.hita_success_surface');
     if (tone === HitaTagTone.DANGER || tone === HitaTagTone.EXAM) return HitaColors.errorSurface;
     if (tone === HitaTagTone.NEUTRAL) return HitaColors.control;
-    if (tone === HitaTagTone.EXAM_ON_PRIMARY) return $r('app.color.hita_error_fill');
+    if (tone === HitaTagTone.PLAIN_ON_PRIMARY) return Color.Transparent;
     if (tone === HitaTagTone.ON_PRIMARY) return $r('app.color.hita_hero_chip');
     return HitaColors.selected;
   }
