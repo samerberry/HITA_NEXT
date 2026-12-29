@@ -9,7 +9,9 @@ export enum HitaTagTone {
   EXAM = 3,
   NEUTRAL = 4,
   /** Light chip on the solid primary hero card. */
-  ON_PRIMARY = 5
+  ON_PRIMARY = 5,
+  /** White text on a solid red exam badge. */
+  EXAM_ON_PRIMARY = 6
 }
 
 /** Capsule status label. Colors come from the tone only, so pages never pair foreground and background by hand. */
@@ -38,7 +40,7 @@ export struct HitaTag {
     if (tone === HitaTagTone.DANGER) return HitaColors.error;
     if (tone === HitaTagTone.EXAM) return $r('app.color.hita_error_8a2e42');
     if (tone === HitaTagTone.NEUTRAL) return HitaColors.onSurfaceVariant;
-    if (tone === HitaTagTone.ON_PRIMARY) return $r('app.color.hita_on_primary');
+    if (tone === HitaTagTone.ON_PRIMARY || tone === HitaTagTone.EXAM_ON_PRIMARY) return $r('app.color.hita_on_primary');
     return HitaColors.primary;
   }
 
@@ -46,6 +48,7 @@ export struct HitaTag {
     if (tone === HitaTagTone.SUCCESS) return $r('app.color.hita_success_surface');
     if (tone === HitaTagTone.DANGER || tone === HitaTagTone.EXAM) return HitaColors.errorSurface;
     if (tone === HitaTagTone.NEUTRAL) return HitaColors.control;
+    if (tone === HitaTagTone.EXAM_ON_PRIMARY) return $r('app.color.hita_error_fill');
     if (tone === HitaTagTone.ON_PRIMARY) return $r('app.color.hita_hero_chip');
     return HitaColors.selected;
   }

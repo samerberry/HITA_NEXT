@@ -27,6 +27,55 @@ const { EasTimetable } = load('common/model/timetable/TimetableModels.ets');
 const localTime = (day, hour = 0, minute = 0) => new Date(2026, 11, day, hour, minute).getTime();
 const scan = (text, table) => TaskRecognition.scan(text, localTime(27, 10), table);
 
+const homeworkNotice = '【离散数学作业通知】\n\n各位同学，请完成教材第六章课后习题第 1、3、5、8、12 题，' +
+  '并将手写作业扫描为 PDF 文件提交至雨课堂。\n\n截止时间：2027年1月3日 23:59\n\n请大家注意合理安排时间，逾期不予补交。';
+const homeworkOcr = '【离散数学作业通知】\n各位同学,请完成教材第六章课后\n习题第 1、3、5、8、12 题,并将\n' +
+  '手写作业扫描为 PDF 文件提交至雨\n课堂。\n截止时间:2027年1月3日 23:59\n请大家注意合理安排时间,逾期不\n予补交。';
+
+test('粘贴通知、真机 OCR、标题和题号被切断时均只生成一个有完整备注的作业', () => {
+  for (const input of [homeworkNotice, homeworkNotice.replace(/\n/g, ''), homeworkOcr,
+    homeworkOcr.replace('散数', '散\n数').replace('第 1、', '第\n1、').replace(' 23:59', '\n23：59'),
+    homeworkOcr.replace('时间:2027年1月3日 23:59', '时\n间:2027 年 1 月 3 日 23 : 59')]) {
+    const rows = scan(input);
+    assert.equal(rows.length, 1, input);
+    const row = rows[0];
+    assert.deepEqual([row.title, row.dueAt, row.allDay, row.until, row.warning],
+      ['离散数学 · 第六章课后习题', localTime(34, 23, 59), false, 0, '']);
+    assert.match(row.homework.details, /第 1、3、5、8、12 题.*手写.*PDF.*雨课堂/);
+    const data = new LearningContext();
+    data.subjects.push({ name: '离散数学', id: 'discrete', timetableId: 'fall', code: 'DM' },
+      { name: '数学', id: 'other', timetableId: 'fall', code: 'MA' });
+    const draft = TaskRecognition.fill(row, new LearningTask(), data, { id: 'fall' });
+    assert.equal(draft.subjectId, 'discrete');
+    assert.match(draft.note, /第六章课后习题/);
+    assert.match(draft.note, /提交至雨课堂/);
+    assert.match(draft.note, /合理安排时间.*逾期不予补交/);
+  }
+});
+
+test('作业去重保留同标题、同截止但题号不同的通知，独立日程和考试不并入作业', () => {
+  const rows = scan([homeworkNotice, homeworkNotice, homeworkNotice.replace('3、5', '4、6'),
+    '明天 14:00-15:30 小组讨论', '线性代数期末考试 后天 10:00-12:00 考场：A301'].join('\n'));
+  assert.equal(rows.length, 4);
+  assert.match(rows[1].source, /4、6/);
+  assert.equal(rows[2].title, '小组讨论');
+  assert.equal(rows[3].asExam('fall', []).name, '线性代数');
+  assert.equal(scan(homeworkNotice.replace('2027年1月3日', '2027年2月29日'))[0].dueAt, 0);
+  assert.equal(scan('【数据结构作业】请完成习题\n截止时间：明天或后天')[0].dueAt, 0);
+});
+
+test('作业区分发布和截止日期，保留分行的时刻，也支持没有标题的口语通知', () => {
+  const rows = scan('【线性代数作业通知】\n发布时间：12月27日\n第一章习题第 2、3 题\n截止日期：2027年1月3日\n截止时间：23:59\n' +
+    '读书会 地点：A302\n后天19:00');
+  assert.deepEqual(rows.map(row => [row.title, row.dueAt]), [
+    ['线性代数 · 第一章习题', localTime(34, 23, 59)], ['读书会', localTime(29, 19)]
+  ]);
+  const report = scan('请于明天晚上十点前完成数据结构实验报告，并以 PDF 文件提交到学习通。')[0];
+  assert.deepEqual([report.title, report.dueAt, report.homework.details],
+    ['完成数据结构实验报告', localTime(28, 22), 'PDF · 学习通']);
+  assert.equal(scan('12月28日交作业')[0].title, '交作业');
+});
+
 test('OCR keeps deadline lines with their titles and separates notices without inferring an extra task from the status bar', () => {
   const rows = scan('10:56\n数据结构作业\n截止时间：2027 年 1 月 6 日 20:30\n小组自习 明天 14:00-15:00 地点：A302');
   assert.deepEqual(rows.map(r => [r.title, r.dueAt, r.until, r.place]), [

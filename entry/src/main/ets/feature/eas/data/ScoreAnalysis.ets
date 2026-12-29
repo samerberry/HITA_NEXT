@@ -58,11 +58,11 @@ function orderOf(yearCode: string, termCode: string, termName: string): number {
   return Number(calendarYear) * 10 + '冬春夏秋'.indexOf(season.replace('寒', '冬'));
 }
 
-function termOrder(term: EasTermItem): number {
+export function termOrder(term: EasTermItem): number {
   return orderOf(term.yearCode, term.termCode, term.termName);
 }
 
-function rowOrder(label: string): number {
+export function rowOrder(label: string): number {
   // 兼容学年学期、自然年季节、研究生成绩公布日期以及短代码。
   const normalized = label.replace(/[|｜\s]/g, '').replace(/第?([一二三四1-4])学期$/, (_match: string, ordinal: string) => {
     const index = '一二三四'.indexOf(ordinal);
@@ -89,7 +89,7 @@ export class ScoreTrend {
     return type !== ScoreTestType.MIDTERM && type !== ScoreTestType.CREDIT;
   }
 
-  private add(order: number, items: EasCourseScoreItem[]): void {
+  add(order: number, items: EasCourseScoreItem[]): void {
     if (order <= 0) return;
     const point = new ScoreTermPoint(order, items);
     if (point.stats.numericCount) this.points.push(point);

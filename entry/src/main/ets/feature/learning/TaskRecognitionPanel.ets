@@ -22,13 +22,17 @@ import { RecognizedTask, TaskRecognition } from './TaskRecognition';
 export struct TaskRecognitionPanel {
   @Prop data: LearningContext = new LearningContext();
   @Prop base: LearningTask = new LearningTask();
+  @Prop sharedText: string = '';
+  @Prop sharedError: string = '';
   onBack: () => void = () => {};
   onApply: (rows: LearningTask[]) => void = () => {};
+  onEventChanged: () => void = () => {};
   onEdited: () => void = () => {};
   onBusy: (busy: boolean) => void = () => {};
   @State input: string = '';
   @State error: string = '';
-  @State busy: boolean = false;
+  @State scanning: boolean = false;
+  @State writing: boolean = false;
   @State results: RecognizedTask[] = [];
   @State selected: number[] = [];
   @State added: number[] = [];
@@ -38,6 +42,8 @@ export struct TaskRecognitionPanel {
   @State reminderMinutes: number = -1;
   @StorageProp('hita_nav_bar_vp') navBarInset: number = 16;
   private active: boolean = false;
+  private shareOpened: boolean = false;
+  private sharedEntry: boolean = false;
   private readonly inserted: Map<number, EasEventItem> = new Map<number, EasEventItem>();
   private table?: EasTimetable;
   private events: EasEventItem[] = [];
@@ -45,6 +51,21 @@ export struct TaskRecognitionPanel {
 
   aboutToAppear(): void { this.active = true; }
   aboutToDisappear(): void { this.active = false; }
+
+  private get busy(): boolean {
+    return this.scanning || this.writing;
+  }
+
+  private openShare(): void {
+    // 首次挂载后才能使用 UIContext。从日程或考试预览返回时保留用户的修改和勾选。
+    if (!this.active || this.shareOpened) return;
+    this.shareOpened = true;
+    this.sharedEntry = !!this.sharedText || !!this.sharedError;
+    if (!this.sharedEntry) return;
+    this.input = this.sharedText.slice(0, 8000);
+    this.error = this.sharedText.length > 8000 ? '仅保留前 8000 字，请核对后识别' : this.sharedError;
+    if (this.input.trim() && !this.error) void this.scan(false, true);
+  }
 
   private edit(text: string): void {
     if (this.busy || this.input === text) return;
@@ -56,12 +77,12 @@ export struct TaskRecognitionPanel {
     this.onEdited();
   }
 
-  private async scan(photo: boolean): Promise<void> {
+  private async scan(photo: boolean, automatic: boolean = false): Promise<void> {
     if (this.busy || !this.active) return;
-    this.busy = true;
+    this.scanning = true;
     this.error = '';
-    this.getUIContext().getFocusController().clearFocus();
     try {
+      if (!automatic) this.getUIContext().getFocusController().clearFocus();
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       if (photo) {
         const text = await TaskPhotoReader.pick();
@@ -76,8 +97,10 @@ export struct TaskRecognitionPanel {
       this.inserted.clear();
       const db = RdbHelper.getInstance();
       const id = this.base.timetableId || await TimetableSelectionStore.loadForQuery(context);
+      if (!this.active) return;
       this.table = id ? this.data.timetables.find(sheet => sheet.id === id) : await TimetableResolver.getForDisplay(db, true);
       const tasks = await db.getLearningTasks(true);
+      if (!this.active) return;
       const events = this.table ? await db.getEventsOfTimetable(this.table.id, true) : [];
       if (!this.active) return;
       this.events = events;
@@ -106,12 +129,13 @@ export struct TaskRecognitionPanel {
     } catch (error) {
       if (this.active) this.error = error instanceof Error && /[\u4e00-\u9fff]/.test(error.message) ?
         error.message : '识别失败，请检查内容或粘贴文字';
-    } finally { this.busy = false; }
+    } finally { if (this.active) this.scanning = false; }
   }
 
   private timeText(item: RecognizedTask): string {
     if (!item.dueAt) return '';
-    return EasTimeTools.printDate(item.dueAt) + (item.allDay ? ' 全天' : ' ' + EasTimeTools.printTime(item.dueAt)) +
+    return (item.homework && !item.until ? '截止 ' : '') +
+      EasTimeTools.printDate(item.dueAt) + (item.allDay ? ' 全天' : ' ' + EasTimeTools.printTime(item.dueAt)) +
       (item.until > 0 ? '–' + EasTimeTools.printTime(item.until) : '');
   }
 
@@ -123,9 +147,11 @@ export struct TaskRecognitionPanel {
 
   private apply(): void {
     if (!this.active || this.busy || !this.selected.length) return;
+    // 原课表已删除时不从其他学期或账号自动配课，仍可在编辑页手动指定。
+    const context = this.sharedEntry && !this.table ? new LearningContext() : this.data;
     const drafts = this.results.filter((row: RecognizedTask, i: number) => this.selected.includes(i))
       .map((row: RecognizedTask): LearningTask => {
-        const draft = TaskRecognition.fill(row, this.base, this.data, this.table);
+        const draft = TaskRecognition.fill(row, this.base, context, this.table);
         draft.id = newId();
         return draft;
       });
@@ -138,6 +164,7 @@ export struct TaskRecognitionPanel {
     this.error = '';
     this.reminderMinutes = -1;
     this.preview = exam ? row.asExam(this.table.id, this.data.subjects) : row.asEvent(this.table.id);
+    if (!exam && row.allDay) this.preview.from = 0;
     this.previewDay = row.dueAt ? LearningTaskRules.dayStart(row.dueAt) : 0;
     this.previewIndex = index;
   }
@@ -216,13 +243,14 @@ export struct TaskRecognitionPanel {
       }
       event.personalReminderMinutes = this.reminderMinutes;
     }
-    this.busy = true;
+    this.writing = true;
     this.error = '';
     this.onBusy(true);
     try {
       const db = RdbHelper.getInstance();
       if (exam) await db.addRecognizedExam(event);
       else await db.addPersonalEvent(event);
+      this.onEventChanged();
       if (this.active) {
         this.inserted.set(index, event);
         this.events.push(event);
@@ -233,7 +261,7 @@ export struct TaskRecognitionPanel {
     } catch (error) {
       if (this.active) this.error = error instanceof Error && /[\u4e00-\u9fff]/.test(error.message) ? error.message : '添加失败，请重试';
     } finally {
-      this.busy = false;
+      this.writing = false;
       this.onBusy(false);
     }
   }
@@ -241,18 +269,19 @@ export struct TaskRecognitionPanel {
   private async undo(index: number): Promise<void> {
     const event = this.inserted.get(index);
     if (!this.active || this.busy || !event) return;
-    this.busy = true;
+    this.writing = true;
     this.onBusy(true);
     this.error = '';
     try {
       await RdbHelper.getInstance().deleteEvent(event.id, event);
+      this.onEventChanged();
       this.inserted.delete(index);
       this.events = this.events.filter(row => row.id !== event.id);
       this.added = this.added.filter(i => i !== index);
     } catch (_) {
       if (this.active) this.error = '记录已变化或无法撤销，请在时间表中核对';
     } finally {
-      this.busy = false;
+      this.writing = false;
       this.onBusy(false);
     }
   }
@@ -266,6 +295,9 @@ export struct TaskRecognitionPanel {
         Text(item.title).fontSize(HitaDesign.body).fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.hita_text')).layoutWeight(1)
       }.width('100%').constraintSize({ minHeight: HitaDesign.minTouchTarget })
+      if (item.homework?.details) {
+        Text(item.homework.details).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant).width('100%')
+      }
       if (item.dueAt || item.place) {
         Text([this.timeText(item), item.place].filter(value => !!value).join(' · '))
           .fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).width('100%')
@@ -278,9 +310,9 @@ export struct TaskRecognitionPanel {
         HitaButton({ label: this.inserted.get(index)?.type === EasEventType.EXAM ? '撤销添加考试' : '撤销添加日程',
           variant: HitaButtonVariant.NEUTRAL, disabled: this.busy,
           onTap: () => { void this.undo(index); } }).margin({ top: HitaDesign.spaceSm })
-      } else if (this.table && (item.until > 0 || item.looksLikeExam())) {
+      } else if (this.table && (item.until > 0 || item.looksLikeExam() || (this.sharedEntry && !item.homework))) {
         Row({ space: HitaDesign.spaceSm }) {
-          if (item.until > Date.now() && !item.conflict) {
+          if ((item.until > Date.now() && !item.conflict) || (this.sharedEntry && !item.until)) {
             HitaButton({ label: '添加日程', variant: HitaButtonVariant.SECONDARY, disabled: this.busy,
               onTap: () => this.openPreview(index, false) }).layoutWeight(1)
           }
@@ -361,7 +393,7 @@ export struct TaskRecognitionPanel {
     Column() {
       ImmersiveHeader({ barHeight: 60, materialEnabled: CompatibleSheetMaterial.isEnabled() }) {
         Row({ space: HitaDesign.spaceMd }) {
-          HeaderBackButton({ onBack: () => this.onBack() }).enabled(!this.busy)
+          HeaderBackButton({ onBack: () => this.onBack() }).enabled(!this.writing)
           Text('自动识别').fontSize(HitaDesign.title).fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.hita_text')).layoutWeight(1)
           HeaderActionButton({ label: this.busy ? '处理中' : '识别', disabled: this.busy || !this.input.trim(),
@@ -390,5 +422,6 @@ export struct TaskRecognitionPanel {
           .padding({ left: HitaDesign.inset, right: HitaDesign.inset, top: HitaDesign.spaceSm })
       }
     }.width('100%').height('100%').padding({ bottom: this.navBarInset + HitaDesign.spaceMd })
+      .onAppear(() => this.openShare())
   }
 }

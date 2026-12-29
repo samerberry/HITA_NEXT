@@ -15,11 +15,13 @@ import { ClassReminderStore } from '../feature/timetable/data/ClassReminderStore
 import { AppearanceStore } from '../common/theme/AppearanceStore';
 import { NextClassWidgetService } from '../feature/widget/NextClassWidgetService';
 import { TimetableExecutionContext } from '../feature/assistant/TimetableExecutionContext';
+import { StudySharePresenter } from '../feature/learning/StudySharePresenter';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'HitaNEXT';
 
 export default class EntryAbility extends UIAbility {
+  private readonly studyShares: StudySharePresenter = new StudySharePresenter();
   private campusOperation: string = '';
   private campusOpening: boolean = false;
   private contentReady: boolean = false;
@@ -41,11 +43,12 @@ export default class EntryAbility extends UIAbility {
       ScheduleSyncService.attach(this.context);
     });
     TimetableExecutionContext.attach(this.context, this.startup);
-    this.captureReminderWant(want);
+    if (!this.studyShares.receive(want)) this.captureReminderWant(want);
     void this.startup.then(() => this.restoreClassReminders()).catch(() => {});
   }
 
   onNewWant(want: Want): void {
+    if (this.studyShares.receive(want)) return;
     this.captureReminderWant(want);
     if (this.campusOperation.length > 0 && this.contentReady) void this.openCampusConfirmation();
     if (typeof want.parameters?.['hitaReminderEventId'] === 'string' ||
@@ -73,6 +76,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    this.studyShares.detach();
     EasAccess.visible(false);
     TimetableExecutionContext.detach(this.context);
     ScheduleSyncService.detach();
@@ -109,6 +113,7 @@ export default class EntryAbility extends UIAbility {
       hilog.info(DOMAIN, TAG, 'Succeeded in loading content.');
       AppearanceStore.getInstance().onContentReady();
       this.contentReady = true;
+      this.studyShares.attach(windowStage.getMainWindowSync().getUIContext());
       TimetableExecutionContext.current()?.setStudyOpener(async (id: string): Promise<void> => {
         const mainWindow: window.Window = await window.getLastWindow(this.context);
         const router = mainWindow.getUIContext().getRouter();
@@ -164,6 +169,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy(): void {
+    this.studyShares.detach();
     this.contentReady = false;
     AppearanceStore.getInstance().detachWindow();
     hilog.info(DOMAIN, TAG, 'Ability onWindowStageDestroy');
@@ -171,6 +177,7 @@ export default class EntryAbility extends UIAbility {
 
   async onForeground(): Promise<void> {
     EasAccess.visible(true);
+    this.studyShares.foreground(true);
     const pending = AppStorage.get<string>('hita_campus_operation_waiting');
     if (pending !== undefined && pending.length > 0) {
       this.campusOperation = pending;
@@ -192,6 +199,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
+    this.studyShares.foreground(false);
     EasAccess.visible(false);
     AppStorage.setOrCreate('hita_app_foreground', false);
     hilog.info(DOMAIN, TAG, 'Ability onBackground');

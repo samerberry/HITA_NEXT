@@ -15,7 +15,7 @@ const missing = () => Object.assign(new Error('missing fixture'), { code: 240000
 // No platform accounts, network, real application database or device storage are used.
 function harness() {
   const state = { now: 1000000, active: true, calls: [], closed: 0, entries: new Map(), queries: [], removed: [],
-    boards: new Map(), reads: 0 };
+    boards: new Map(), reads: 0, batches: 0 };
   const rcp = {
     Request: class {
       constructor(url, method, headers, body) { Object.assign(this, { url, method, headers, body }); }
@@ -57,6 +57,11 @@ function harness() {
     async storeHomeworkBoard(board) {
       if (state.failCommit) throw new Error('failed commit');
       state.boards.set(board.platform, JSON.stringify(board));
+    },
+    async storeHomeworkBoards(boards) {
+      if (state.failCommit) throw new Error('failed commit');
+      for (const board of boards) state.boards.set(board.platform, JSON.stringify(board));
+      state.batches++;
     },
     async removeHomeworkBoard(platform) { state.boards.delete(platform); }
   };
@@ -429,6 +434,65 @@ test('local hiding suspends reminders, survives a verified reconnect, and resets
   state.remote = auth => new HomeworkSnapshot(auth.accountId, []);
   await HomeworkService.refresh('genius');
   assert.equal(await current(true), undefined, 'submitted assignments disappear from both lists');
+});
+
+test('batch hide and restore across platforms changes local visibility in one write and only restores future reminders', async () => {
+  const { state, HomeworkService, HomeworkBoard, HomeworkSnapshot, HomeworkItem, HomeworkAuth } = harness();
+  const deadline = state.now + 90 * 60000;
+  state.remote = auth => new HomeworkSnapshot(auth.platform, [new HomeworkItem('id', '习题', '数学', deadline, 'course'),
+    new HomeworkItem('keep', '讨论', '物理', 0, 'second')]);
+  await HomeworkService.connectGenius('genius', 'fixture', () => true);
+  await HomeworkService.connectWeb(new HomeworkAuth('grader', 'https://grader.hitsz.edu.cn', 'sessionid=x', ''), () => true);
+  const tasks = async (hidden = false) => HomeworkBoard.tasks(await HomeworkService.boards(), state.now, hidden);
+  const selected = (await tasks()).filter(task => task.title === '习题');
+  assert.equal(selected.length, 2);
+  for (const task of selected) await HomeworkService.setReminder(task.platform, task.id, deadline,
+    task.platform === 'genius' ? 60 : 15);
+  const reads = state.reads;
+  await HomeworkService.setHiddenBatch([...selected, selected[0]], true);
+  assert.equal(state.batches, 1);
+  assert.deepEqual((await tasks()).map(t => t.title), ['讨论', '讨论']);
+  assert.deepEqual((await tasks(true)).map(t => t.remindAt), [0, 0]);
+  await HomeworkService.setHiddenBatch(selected, true);
+  assert.equal(state.batches, 1, 'no extra writes when already hidden');
+  state.now += 45 * 60000;
+  await HomeworkService.setHiddenBatch(await tasks(true), false);
+  assert.equal(state.batches, 2);
+  assert.deepEqual((await tasks()).filter(t => t.title === '习题').map(t => t.remindAt), [0, deadline - 15 * 60000]);
+  assert.equal(state.reads, reads);
+  assert.equal(state.calls.length, 0);
+});
+
+test('a stale, expired, busy or failed selection does not partly hide other courses or platforms', async () => {
+  const { state, HomeworkService, HomeworkBoard, HomeworkSnapshot, HomeworkItem, HomeworkAuth } = harness();
+  const deadline = state.now + 60000;
+  const snapshot = platform => new HomeworkSnapshot(platform,
+    [Object.assign(new HomeworkItem('id', '测验', '数学', deadline, 'course'), { assessment: '考试' })]);
+  state.remote = auth => snapshot(auth.platform);
+  await HomeworkService.connectGenius('genius', 'fixture', () => true);
+  await HomeworkService.connectWeb(new HomeworkAuth('rain', 'https://www.yuketang.cn', 'sessionid=x', ''), () => true);
+  const selected = HomeworkBoard.tasks(await HomeworkService.boards(), state.now);
+  const hide = tasks => HomeworkService.setHiddenBatch(tasks, true);
+  for (const diff of [{ dueAt: 0 }, { platformCourseId: 'new' }, { title: '重发' }, { platformKind: '作业' },
+    { id: 'remote-rain-other-account' }]) {
+    await assert.rejects(hide([selected[0], { ...selected[1], ...diff }]), { reason: 'changed' });
+  }
+  let finish;
+  state.remote = () => new Promise(resolve => { finish = resolve; });
+  const updating = HomeworkService.refresh('rain');
+  await assert.rejects(hide(selected), { reason: 'busy' });
+  await new Promise(resolve => setImmediate(resolve));
+  finish(snapshot('rain'));
+  await updating;
+  state.failCommit = true;
+  await assert.rejects(hide(selected), /failed commit/);
+  state.failCommit = false;
+  state.now = deadline;
+  await assert.rejects(hide(selected), { reason: 'changed' });
+  assert.equal(state.batches, 0);
+  assert.ok((await HomeworkService.boards()).every(board => board.items.every(item => !item.hidden)));
+  await hide([selected[0]]);
+  assert.equal(state.batches, 1);
 });
 
 test('partial updates keep each course’s own check time; cached Rain papers expire offline without touching homework', () => {

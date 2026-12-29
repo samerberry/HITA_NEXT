@@ -15,6 +15,8 @@ import { ScoreTestType, OfficialScoreSummary, legacyScoreRequest, parseLegacySco
 
 export class ScoreQueryResult {
   items: EasCourseScoreItem[] = [];
+  // 威海默认页可能已完整返回全学期成绩，供本次页面内的范围筛选和趋势复用。
+  transcript?: EasCourseScoreItem[];
   summary: OfficialScoreSummary = new OfficialScoreSummary();
   summaryMessage: string = '';
 }
@@ -35,7 +37,7 @@ export class ScoreService {
   private api: EasApiClient = new EasApiClient();
 
   async weihaiTranscript(session: EasSession, term: EasTermItem, type: ScoreTestType,
-    active: () => boolean = () => true): Promise<EasCourseScoreItem[]> {
+    active: () => boolean = () => true, onTranscript?: (items: EasCourseScoreItem[]) => void): Promise<EasCourseScoreItem[]> {
     if (session.campus !== EasCampus.WEIHAI || session.getStudentType() !== '1' || DemoAccount.isSession(session)) {
       throw new Error('仅支持威海本科教务');
     }
@@ -59,6 +61,7 @@ export class ScoreService {
       items.push(...rows);
     }
     if (!useFirst || !term.getCode()) return items;
+    onTranscript?.(items);
     return items.filter((item: EasCourseScoreItem) => {
       if (Catalog.matchesTerm(item.termName, term)) return true;
       const short = /^(\d{4})年?([秋春夏冬])/.exec(item.termName.trim());
@@ -101,7 +104,8 @@ export class ScoreService {
       if (!content || !Array.isArray(content['list'])) throw new Error('教务未返回有效成绩列表，请稍后重试');
       result.items = parsed.list;
     } else if (session.campus === EasCampus.WEIHAI) {
-      result.items = await this.weihaiTranscript(session, term, type);
+      result.items = await this.weihaiTranscript(session, term, type, () => true,
+        (items: EasCourseScoreItem[]) => { result.transcript = items; });
     } else {
       const spec = legacyScoreRequest(session.campus, term, type);
       const pairs: string[] = [];

@@ -236,6 +236,185 @@ const semester = (year, season) => Object.assign(new EasTermItem(), {
 });
 const marked = (text, label, credits = 1) => Object.assign(grade(text, credits), { termName: label });
 const allTerms = () => Object.assign(new EasTermItem(), { yearName: '全部学期' });
+const { ScoreHistory } = load('feature/eas/data/ScoreHistory.ets');
+
+test('跨学期按自然顺序去重并筛选完整成绩单，保留同学期和跨学期的每次重修', async () => {
+  const terms = ScoreHistory.terms([term, allTerms(), semester(2025, 2), semester(2025, 1), semester(2025, 2)]);
+  assert.deepEqual(terms.map(ScoreHistory.label), ['2025秋', '2026春', '2026秋']);
+  const all = allTerms();
+  let count = 0;
+  const rows = [marked('45', '2025-20261'), marked('60', '2025-20261'), marked('80', '2026春'),
+    marked('97', '2026秋'), marked('91', ''), marked('优', '2026春')];
+  for (const row of rows.slice(0, -1)) {
+    row.courseName = '高等 数学（1）';
+    row.courseCode = 'MA1001';
+  }
+  const history = await ScoreHistory.load(terms.slice(0, 2), all, async t => {
+    assert.equal(t, all);
+    count++;
+    return rows;
+  }, () => true);
+  assert.equal(history.unassigned, 1);
+  assert.equal(history.filter('', T.RETAKE).items.length, 4);
+  for (const query of ['ｍａ1001', 'MA 1001', '等数学(1)']) {
+    const filtered = history.filter(query, T.RETAKE);
+    assert.deepEqual(filtered.items.map(row => row.displayScore()), ['80', '45', '60']);
+    assert.deepEqual(filtered.trend.points.map(p => [p.label, p.stats.average]), [['2025秋', 52.5], ['2026春', 80]]);
+  }
+  assert.equal(history.filter('missing', T.NORMAL).items.length, 0);
+  assert.equal(history.filter('', T.MIDTERM).trend, undefined);
+  assert.equal(history.filter('', T.CREDIT).trend, undefined);
+  assert.equal(count, 1);
+});
+
+test('跨学期下拉框最近学期在前，起止选择与查询顺序双向对应', () => {
+  const { ScorePage } = load('pages/ScorePage.ets');
+  const page = new ScorePage();
+  page.rangeTerms = ScoreHistory.terms([term, semester(2025, 1), semester(2025, 2)]);
+  const labels = page.rangeOptions().map(option => option.value);
+  assert.deepEqual(labels, ['2026秋', '2026春', '2025秋']);
+  assert.deepEqual(page.rangeTerms.map(ScoreHistory.label), ['2025秋', '2026春', '2026秋']);
+  labels.forEach((label, index) => {
+    const termIndex = page.reverseTermIndex(index);
+    assert.equal(ScoreHistory.label(page.rangeTerms[termIndex]), label);
+    assert.equal(page.reverseTermIndex(termIndex), index);
+  });
+});
+
+test('跨学期只补查缺少的学期，失败可单独重试，搜索和切换分布或趋势均不发请求、不写变动基线', async t => {
+  const { AcademicChangeStore } = load('feature/eas/AcademicChangeStore.ets');
+  const { ScorePage } = load('pages/ScorePage.ets');
+  const original = AcademicChangeStore.record;
+  let changes = 0;
+  AcademicChangeStore.record = async () => { changes++; return [{ label: '新成绩' }]; };
+  t.after(() => { AcademicChangeStore.record = original; });
+  const page = new ScorePage();
+  page.getUIContext = () => ({ getHostContext: () => ({}) });
+  page.session = Object.assign(session(C.SHENZHEN), { stuId: 'test-account' });
+  page.terms = [term, semester(2025, 1), semester(2025, 2)];
+  page.rangeTerms = ScoreHistory.terms(page.terms);
+  let fail = true;
+  const seen = [];
+  page.service = { query: async (_session, selected, type, summary) => {
+    seen.push([selected.getCode(), type, summary]);
+    if (selected.termCode === '2' && fail) throw Error('offline');
+    const result = new ScoreQueryResult();
+    result.items = [Object.assign(grade(selected === term ? '94' : '60', 2),
+      { courseName: selected === term ? '代数' : '力学', termName: selected.name })];
+    result.summary.gpa = '3.1';
+    return result;
+  } };
+  await page.queryReal();
+  assert.equal(page.summary.gpa, '3.1');
+  page.toggleRange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(seen, [['2026-20271', T.NORMAL, undefined], ['2025-20262', T.NORMAL, false], ['2025-20261', T.NORMAL, false]]);
+  assert.equal(page.summary.gpa, '');
+  assert.equal(page.statistics.count, 2);
+  assert.equal(page.statistics.average, 77);
+  assert.equal(page.canRetryHistory, true);
+  assert.match(page.historyHint, /2026春/);
+  assert.deepEqual(page.scoreChanges, []);
+  page.filterHistory('力学');
+  assert.equal(page.statistics.count, 1);
+  page.selectView(1);
+  assert.equal(page.distribution.counted, 1);
+  page.selectView(2);
+  assert.equal(page.trend.points.length, 1);
+  fail = false;
+  await page.queryReal();
+  assert.equal(page.trend.points.length, 2);
+  assert.equal(page.canRetryHistory, false);
+  assert.deepEqual(seen.slice(3), [['2025-20262', T.NORMAL, false]]);
+  page.filterHistory('');
+  assert.equal(page.statistics.count, 3);
+  assert.equal(page.trend.points.length, 3);
+  page.changeRange(1, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.scores.length, 2);
+  assert.deepEqual(page.trend.points.map(point => point.label), ['2026春', '2026秋']);
+  page.changeRange(0, false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.rangeStart, 0);
+  assert.equal(page.rangeEnd, 0);
+  assert.deepEqual(page.trend.points.map(point => point.label), ['2025秋']);
+  page.selectView(0);
+  page.toggleRange();
+  assert.equal(page.crossTerm, false);
+  assert.equal(page.scores.length, 1);
+  assert.equal(page.summary.gpa, '3.1');
+  assert.deepEqual(page.scoreChanges, [{ label: '新成绩' }]);
+  assert.equal(changes, 1);
+  assert.equal(seen.length, 4);
+});
+
+test('跨学期复用威海默认 GET 的完整成绩单，切换期中后单独读取且不显示均分或趋势', async () => {
+  const { ScorePage } = load('pages/ScorePage.ets');
+  const page = new ScorePage();
+  page.session = session(C.WEIHAI);
+  page.terms = [term, semester(2025, 1), allTerms()];
+  page.rangeTerms = ScoreHistory.terms(page.terms);
+  const seen = [];
+  page.service = {
+    query: async () => {
+      const result = new ScoreQueryResult();
+      result.items = [marked('94', '2026秋')];
+      result.transcript = [marked('88', '2025秋'), ...result.items];
+      return result;
+    },
+    weihaiTranscript: async (s, selected, type) => {
+      seen.push([selected.name, type]);
+      return [marked('22', '2026秋')];
+    }
+  };
+  await page.queryReal();
+  page.toggleRange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(seen, []);
+  assert.equal(page.statistics.count, 2);
+  page.selectView(2);
+  assert.equal(page.trend.points.length, 2);
+  page.typeIndex = 1;
+  await page.queryReal();
+  assert.deepEqual(seen, [['全部学期', T.MIDTERM]]);
+  assert.equal(page.viewIndex, 0);
+  assert.equal(page.trend, undefined);
+  assert.equal(page.statistics.count, 1);
+  assert.equal(page.statistics.passed, 0);
+  assert.equal(page.statistics.failed, 0);
+  const pageText = fs.readFileSync(path.join(root, 'pages/ScorePage.ets'), 'utf8');
+  assert.match(pageText, /if \(TYPES\[this.typeIndex\] !== ScoreTestType.MIDTERM && TYPES\[this.typeIndex\] !== ScoreTestType.CREDIT\) \{[\s\S]*?this.metric\('平均分'/);
+});
+
+test('跨学期在身份失效时停止后续请求，切换账号或退出后旧请求不会回填结果和缓存', async () => {
+  const { ScorePage } = load('pages/ScorePage.ets');
+  const page = new ScorePage();
+  page.session = session(C.BENBU);
+  page.terms = [term, semester(2025, 1), semester(2025, 2)];
+  page.rangeTerms = ScoreHistory.terms(page.terms);
+  page.rangeEnd = 2;
+  page.crossTerm = true;
+  let requests = 0;
+  page.service = { query: async () => {
+    if (++requests === 1) return { items: [grade('87', 2)] };
+    throw Error('教务会话已过期，请在“更多”的教务账号中重新登录');
+  } };
+  await page.queryReal();
+  assert.equal(requests, 2);
+  assert.match(page.errorText, /重新登录/);
+  assert.equal(page.queried, false);
+  assert.equal(page.scores.length, 0);
+  const pending = deferred();
+  page.service = { query: () => pending.promise };
+  const read = page.queryReal();
+  page.onPageHide();
+  page.session = session(C.SHENZHEN);
+  pending.resolve({ items: [grade('99', 4)] });
+  await read;
+  assert.equal(page.scores.length, 0);
+  assert.equal(page.historyCache.size, 0);
+  assert.equal(page.crossTerm, false);
+});
 
 test('course distribution uses four numeric bands and never converts grade text to points', () => {
   const rows = ['0', '59.9', '60', '79.99', '80', '89.99', '90', '100', '101', '—', '及格', '待定']

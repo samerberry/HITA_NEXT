@@ -94,6 +94,7 @@ import { BackupPanel } from '../feature/backup/BackupPanel';
 import { LearningTasksPanel } from '../feature/learning/LearningTasksPanel';
 import { platformName } from '../feature/learning/platform/HomeworkBoard';
 import { taskFlipOpacity, taskFlipProjection, taskFlipRelease, taskFlipTarget } from '../feature/learning/TodayTaskFlip';
+import { StudyPlannerPanel } from '../feature/learning/StudyPlannerPanel';
 import { ScorePage } from './ScorePage';
 import { CreditPage } from './CreditPage';
 import { EmptyClassroomPage } from './EmptyClassroomPage';
@@ -309,6 +310,7 @@ struct Home {
   @State academicPanelOpen: boolean = false;
   @State academicPanelKind: number = 0;
   private friendPanelBack: (() => boolean) | undefined = undefined;
+  private studyPanelBack?: () => boolean;
   @State learningBusy: boolean = false;
   @State private linkedTaskSheetVisible: boolean = false;
   private linkedTaskSheetExiting: boolean = false;
@@ -321,6 +323,8 @@ struct Home {
   @State todayLearningTaskCount: number = 0;
   private nextPlatformExpiry: number = 0;
   @State todayTaskDeck: LearningTask[] = [];
+  @State private nextDeadlineToday: LearningTask | undefined = undefined;
+  @State private remainingToday: number = 0;
   @State todayTaskIndex: number = 0;
   @State private todayDeckDrag: number = 0;
   @State private todayDeckMoving: boolean = false;
@@ -344,8 +348,8 @@ struct Home {
   @State importing: boolean = false;
   @State importMessage: string = '';
   @State importError: string = '';
-  @State activeClass: EasEventItem | undefined = undefined;
-  @State nextClass: EasEventItem | undefined = undefined;
+  @State activeTodayEvent: EasEventItem | undefined = undefined;
+  @State nextTodayEvent: EasEventItem | undefined = undefined;
   @State nowTick: number = Date.now();
   @State private avatarPaths: string[] = [];
   @State private nicknameProfiles: EasNicknameProfile[] = [];
@@ -385,6 +389,7 @@ struct Home {
   @StorageProp('hita_calendar_sync_status') calendarSyncStatus: string = '';
   @StorageProp('hita_reminder_open_event') @Watch('onPendingReminderChanged') pendingReminderEvent: string = '';
   @StorageProp('hita_learning_open_task') @Watch('onPendingLearningTaskChanged') pendingLearningTask: string = '';
+  @StorageProp('hita_share_event_revision') @Watch('onSharedEventChanged') sharedEventRevision: number = 0;
   private remindersReady: boolean = false;
   private reminderOpening: boolean = false;
   @State classReminderEnabled: boolean = false;
@@ -767,6 +772,9 @@ struct Home {
         const now: number = Date.now();
         this.nowTick = now;
         this.updateTodayHighlights();
+        if (this.nextDeadlineToday && LearningTaskRules.deadline(this.nextDeadlineToday) <= now) {
+          this.updateTodayDeadlines();
+        }
         if (this.nextPlatformExpiry > 0 && now >= this.nextPlatformExpiry) {
           this.nextPlatformExpiry = 0;
           void this.refreshTodayLearningTasks();
@@ -913,8 +921,10 @@ struct Home {
         this.timetableWeek = currentWeek > 0 ? currentWeek : 1;
       }
     }
+    const tomorrow = new Date(now0);
+    tomorrow.setDate(tomorrow.getDate() + 1);
     const today: EasEventItem[] = allEvents.filter((event: EasEventItem): boolean =>
-      event.from >= now0 && event.from < now0 + DAY_MS);
+      event.type !== EasEventType.TAG && event.to > now0 && event.from < tomorrow.getTime() && event.to > event.from);
     today.sort((a: EasEventItem, b: EasEventItem): number => a.from - b.from);
     this.todayItems = today;
     this.nowTick = Date.now();
@@ -1106,8 +1116,14 @@ struct Home {
     const courses: EasEventItem[] = this.todayItems.filter((event: EasEventItem): boolean =>
       event.type === EasEventType.CLASS);
     const selection = CurrentClassSelection.find(courses, now);
-    this.activeClass = selection.current;
-    this.nextClass = selection.next;
+    const exams = CurrentClassSelection.find(this.todayItems.filter(event => event.type === EasEventType.EXAM), now);
+    const personal = CurrentClassSelection.find(this.todayItems.filter(event => event.type === EasEventType.OTHER), now);
+    // 同时进行或同一时间开始时，优先提示考试，再是上课、私人日程。
+    this.activeTodayEvent = exams.current ?? selection.current ?? personal.current;
+    let next = exams.next;
+    if (selection.next && (!next || selection.next.from < next.from)) next = selection.next;
+    if (personal.next && (!next || personal.next.from < next.from)) next = personal.next;
+    this.nextTodayEvent = next;
   }
 
   private pageWeek(side: number): number {
@@ -1996,7 +2012,7 @@ struct Home {
   }
 
   private openAcademicPanel(kind: number): void {
-    if (!this.canOpenSheet() || ![1, 2, 3, 4, 5, 7].includes(kind)) {
+    if (!this.canOpenSheet() || ![1, 2, 3, 4, 5, 7, 9].includes(kind)) {
       return;
     }
     this.academicPanelKind = kind;
@@ -2006,6 +2022,10 @@ struct Home {
   }
 
   private onPendingLearningTaskChanged(): void { this.openPendingLearningTask(); }
+
+  private onSharedEventChanged(): void {
+    if (this.pageVisible && this.currentTimetable) void this.refreshSummaries(true);
+  }
 
   private openPendingLearningTask(): void {
     if (!this.remindersReady || !this.pageVisible || !this.pendingLearningTask) return;
@@ -2277,24 +2297,8 @@ struct Home {
     return 0xFF2E86E8;
   }
 
-  private todayClassCount(): number {
-    let count: number = 0;
-    for (let i: number = 0; i < this.todayItems.length; i++) {
-      if (this.todayItems[i].type === EasEventType.CLASS) {
-        count++;
-      }
-    }
-    return count;
-  }
-
-  private completedClassCount(): number {
-    let count: number = 0;
-    for (let i: number = 0; i < this.todayItems.length; i++) {
-      if (this.todayItems[i].type === EasEventType.CLASS && this.todayItems[i].to <= this.nowTick) {
-        count++;
-      }
-    }
-    return count;
+  private completedTodayCount(): number {
+    return this.todayItems.filter(event => event.to <= this.nowTick).length;
   }
 
   private static durationText(milliseconds: number): string {
@@ -2319,60 +2323,99 @@ struct Home {
     return this.currentTimetable !== undefined ? this.currentTimetable.getWeekNumber(this.nowTick) : -1;
   }
 
-  /** The class the hero card follows: the ongoing one first, then the next one today. */
+  /** 正在进行的安排优先。若待办将在下一项安排前截止，提前显示并允许直接打开。 */
+  private heroDeadline(): LearningTask | undefined {
+    const task = this.nextDeadlineToday;
+    if (this.activeTodayEvent || !task) return undefined;
+    return !this.nextTodayEvent || LearningTaskRules.deadline(task) < this.nextTodayEvent.from ? task : undefined;
+  }
+
+  private updateTodayDeadlines(): void {
+    const now = this.nowTick;
+    const remaining = this.todayTaskDeck.filter(task => LearningTaskRules.deadline(task) > now &&
+      LearningTaskRules.group(task, now) === 1);
+    this.nextDeadlineToday = remaining[0];
+    this.remainingToday = remaining.length;
+  }
+
   private heroEvent(): EasEventItem | undefined {
-    return this.activeClass !== undefined ? this.activeClass : this.nextClass;
+    return this.activeTodayEvent ?? this.nextTodayEvent;
   }
 
   private todayHeroHeight(): number {
-    if (this.activeClass !== undefined) return 196;
-    return this.nextClass !== undefined ? 180 : 156;
+    if (this.activeTodayEvent) return 196;
+    return this.nextTodayEvent || this.heroDeadline() ? 180 : 156;
   }
 
   private heroTag(): string {
-    if (this.activeClass !== undefined) return '上课中';
-    if (this.nextClass !== undefined) return '下一节';
-    if (!this.hasTimetable) return '今天';
-    return this.todayClassCount() > 0 ? '已下课' : '今天';
+    if (this.heroDeadline()) return '今日截止';
+    const event = this.heroEvent();
+    if (!event) return this.todayItems.length ? '已结束' : '今天';
+    if (event.type === EasEventType.EXAM) return this.activeTodayEvent ? '考试中' : '下一场考试';
+    if (event.type === EasEventType.OTHER) return this.activeTodayEvent ? '进行中' : '下一项日程';
+    return this.activeTodayEvent ? '上课中' : '下一节';
+  }
+
+  private heroTagTone(): HitaTagTone {
+    return !this.activeTodayEvent && !this.heroDeadline() && this.nextTodayEvent?.type === EasEventType.EXAM ?
+      HitaTagTone.EXAM_ON_PRIMARY : HitaTagTone.ON_PRIMARY;
   }
 
   private heroIdleTitle(): string {
     if (!this.hasTimetable) return '先导入一份课表吧';
-    if (this.todayClassCount() > 0) return '今天的课都上完了';
-    return '今天没有课';
+    return this.todayItems.length ? '今天的安排已结束' : '今天暂无安排';
   }
 
-  /** Whole minutes until the hero class ends (ongoing) or starts (next). */
   private heroMinutesLeft(): number {
+    const task = this.heroDeadline();
+    if (task) return Math.max(0, Math.ceil((LearningTaskRules.deadline(task) - this.nowTick) / 60000));
     const event: EasEventItem | undefined = this.heroEvent();
     if (event === undefined) return 0;
-    const target: number = this.activeClass !== undefined ? event.to : event.from;
+    const target: number = this.activeTodayEvent ? event.to : event.from;
     return Math.max(0, Math.ceil((target - this.nowTick) / 60000));
   }
 
   private heroCountdownSuffix(): string {
-    return this.activeClass !== undefined ? ' 后下课' : ' 后上课';
+    if (this.heroDeadline()) return ' 后截止';
+    if (this.heroEvent()?.type === EasEventType.CLASS) return this.activeTodayEvent ? ' 后下课' : ' 后上课';
+    return this.activeTodayEvent ? ' 后结束' : ' 后开始';
   }
 
-  private tomorrowClasses(): EasEventItem[] {
-    const start: number = new Date(new Date(this.nowTick).setHours(0, 0, 0, 0)).getTime() + DAY_MS;
+  private tomorrowEvents(): EasEventItem[] {
+    const day = new Date(this.nowTick);
+    const start = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1).getTime();
+    const end = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 2).getTime();
     return this.timetableEvents.filter((event: EasEventItem): boolean =>
-      event.type === EasEventType.CLASS && event.from >= start && event.from < start + DAY_MS)
+      event.type !== EasEventType.TAG && event.to > event.from && event.from >= start && event.from < end)
       .sort((a: EasEventItem, b: EasEventItem): number => a.from - b.from);
   }
 
-  /** Summary of tomorrow's first class, shown once today is done. */
   private tomorrowText(): string {
     if (!this.hasTimetable) return '登录教务或手动创建课表';
-    const classes = this.tomorrowClasses();
-    if (classes.length === 0) return '明天也没有课';
-    return '明天 ' + classes.length.toString() + ' 节课，' + EasTimeTools.printTime(classes[0].from) +
-      ' 开始 · ' + classes[0].name;
+    const events = this.tomorrowEvents();
+    if (!events.length) return '明天暂无安排';
+    return '明天 ' + events.length + ' 项 · ' + EasTimeTools.printTime(events[0].from) + ' ' + events[0].name;
   }
 
   private heroDetailAction(): (() => void) | undefined {
-    const event: EasEventItem | undefined = this.heroEvent() ?? this.tomorrowClasses()[0];
+    const task = this.heroDeadline();
+    if (task) return () => { AppStorage.setOrCreate('hita_learning_open_task', task.id); };
+    const event: EasEventItem | undefined = this.heroEvent() ?? this.tomorrowEvents()[0];
     return event === undefined ? undefined : () => this.openEventDetail(event.id);
+  }
+
+  private heroSubtitle(): string {
+    const task = this.heroDeadline();
+    if (task) return Home.todayTaskSubtitle(task);
+    const event = this.heroEvent();
+    return (event && Home.placeTeacher(event)) || '地点未填写';
+  }
+
+  private heroTime(): string {
+    const task = this.heroDeadline();
+    if (task) return Home.todayTaskTime(task);
+    const event = this.heroEvent();
+    return event ? EasTimeTools.printTime(event.from) + ' - ' + EasTimeTools.printTime(event.to) : '';
   }
 
   private todayScheduleItems(): EasEventItem[] {
@@ -2439,6 +2482,7 @@ struct Home {
           this.todayTaskIndex = 0;
         }
         this.todayTaskDeck = ordered;
+        this.updateTodayDeadlines();
       }
     } catch (_) {
       // Keep the last successful preview if a read is temporarily unavailable.
@@ -3130,10 +3174,14 @@ struct Home {
       } : this.academicPanelKind === 7 ? (action: DismissSheetAction) => {
         if (action.reason === DismissReason.PRESS_BACK && this.friendPanelBack?.()) return;
         action.dismiss();
+      } : this.academicPanelKind === 9 ? (action: DismissSheetAction) => {
+        if (this.learningBusy || (action.reason === DismissReason.PRESS_BACK && this.studyPanelBack?.())) return;
+        action.dismiss();
       } : undefined,
       shouldDismiss: this.backupSheetOpen ? (sheetDismiss: SheetDismiss) => {
         if (!this.backupBusy) sheetDismiss.dismiss();
-      } : this.academicPanelOpen && this.academicPanelKind !== 7 ? (sheetDismiss: SheetDismiss) => {
+      } : this.academicPanelOpen && this.academicPanelKind !== 7 && this.academicPanelKind !== 9 ?
+        (sheetDismiss: SheetDismiss) => {
         if (!this.learningBusy) sheetDismiss.dismiss();
       } : this.widgetBackgroundSheetOpen ? (sheetDismiss: SheetDismiss) => {
         this.confirmWidgetBackgroundDismiss(() => sheetDismiss.dismiss());
@@ -3168,11 +3216,12 @@ struct Home {
         this.importPanelBusy = false;
         this.backupSheetOpen = false;
         this.backupBusy = false;
-        // 考试、学习待办和好友课表都可写入时间表，关闭面板后保留当前查看周。
-        const scheduleClosed = this.academicPanelOpen && [1, 5, 7].includes(this.academicPanelKind);
+        // 可能写入时间表的面板关闭后保留当前查看周。
+        const scheduleClosed = this.academicPanelOpen && [1, 5, 7, 9].includes(this.academicPanelKind);
         this.academicPanelOpen = false;
         this.academicPanelKind = 0;
         this.friendPanelBack = undefined;
+        this.studyPanelBack = undefined;
         this.learningBusy = false;
         this.widgetBackgroundDirty = false;
         this.widgetBackgroundBusy = false;
@@ -3431,6 +3480,14 @@ struct Home {
           .width('100%').height('100%');
       } else if (this.academicPanelOpen && this.academicPanelKind === 5) {
         this.learningPanel(false);
+      } else if (this.academicPanelOpen && this.academicPanelKind === 9) {
+        StudyPlannerPanel({
+          anchorId: this.timeline?.anchor.id ?? this.currentTimetable?.id ?? '',
+          onBackReady: (handler: () => boolean) => { this.studyPanelBack = handler; },
+          onClose: () => this.closeActiveSheet(),
+          onBusyChanged: (busy: boolean) => { this.learningBusy = busy; }
+        }).width('100%').height('100%')
+          .attributeModifier(new CompatibleLightModifier(HitaDesign.radiusXl, CompatibleSheetMaterial.isEnabled(), true));
       } else if (this.academicPanelOpen && this.academicPanelKind === 7) {
         FriendTimetablePanel({
           visible: this.activeSheetVisible && this.pageVisible,
@@ -3621,7 +3678,8 @@ struct Home {
         }
 
         ListItem() {
-          this.todaySectionHeader({ title: '待办', countText: '共 ' + this.todayLearningTaskCount + ' 项未处理' });
+          this.todaySectionHeader({ title: '待办', countText: (this.remainingToday > 0 ?
+            '今日截止 ' + this.remainingToday + ' 项 · ' : '') + '共 ' + this.todayLearningTaskCount + ' 项未处理' });
         }
         ListItem() {
           this.todayLearningTaskEntry();
@@ -3685,26 +3743,25 @@ struct Home {
   todayHeroCard() {
     Column() {
       Row() {
-        HitaTag({ text: this.heroTag(), tone: HitaTagTone.ON_PRIMARY });
+        HitaTag({ text: this.heroTag(), tone: this.heroTagTone() });
         Blank();
-        if (this.todayClassCount() > 0) {
-          Text('已上 ' + this.completedClassCount().toString() + ' / ' + this.todayClassCount().toString() + ' 节')
+        if (this.todayItems.length > 0) {
+          Text('已结束 ' + this.completedTodayCount() + ' / ' + this.todayItems.length + ' 项')
             .fontSize(HitaDesign.label)
             .fontColor($r('app.color.hita_on_primary_secondary'));
         }
       }
       .width('100%');
 
-      if (this.heroEvent() !== undefined) {
-        Text((this.heroEvent() as EasEventItem).name)
+      if (this.heroDeadline() || this.heroEvent()) {
+        Text(this.heroDeadline()?.title ?? this.heroEvent()?.name ?? '')
           .fontSize(HitaDesign.title)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.hita_on_primary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .margin({ top: 12 });
-        Text(Home.placeTeacher(this.heroEvent() as EasEventItem).length > 0 ?
-          Home.placeTeacher(this.heroEvent() as EasEventItem) : '地点未填写')
+        Text(this.heroSubtitle())
           .fontSize(HitaDesign.caption)
           .fontColor($r('app.color.hita_on_primary_secondary'))
           .maxLines(1)
@@ -3729,16 +3786,15 @@ struct Home {
               .fontColor($r('app.color.hita_on_primary_secondary'));
           }
           Blank();
-          Text(EasTimeTools.printTime((this.heroEvent() as EasEventItem).from) + ' - ' +
-            EasTimeTools.printTime((this.heroEvent() as EasEventItem).to))
+          Text(this.heroTime())
             .fontSize(HitaDesign.caption)
             .fontColor($r('app.color.hita_on_primary'))
             .margin({ bottom: HitaDesign.space2xs });
         }
         .width('100%')
         .alignItems(VerticalAlign.Bottom);
-        if (this.activeClass !== undefined) {
-          Progress({ value: this.activeClass.getProgress(this.nowTick) * 100, total: 100, type: ProgressType.Linear })
+        if (this.activeTodayEvent !== undefined) {
+          Progress({ value: this.activeTodayEvent.getProgress(this.nowTick) * 100, total: 100, type: ProgressType.Linear })
             .width('100%')
             .height(HitaDesign.space2xs)
             .color($r('app.color.hita_on_primary'))
@@ -4393,11 +4449,12 @@ struct Home {
             .attributeModifier(new CompatibleMaterialModifier(COLOR_NAV_ACTIVE))
             .flexShrink(0)
             .margin({ left: 8 })
-            .accessibilityText('添加课程、考试或日程')
+            .accessibilityText('添加课程、考试、日程或安排自习')
             .bindMenu([
               { value: '添加课程', action: () => this.openTimetableEntry(EasEventType.CLASS) },
               { value: '添加考试', action: () => this.openTimetableEntry(EasEventType.EXAM) },
-              { value: '添加日程', action: () => this.openTimetableEntry(EasEventType.OTHER) }
+              { value: '添加日程', action: () => this.openTimetableEntry(EasEventType.OTHER) },
+              { value: '安排自习', action: () => this.openAcademicPanel(9) }
             ], {
               placement: Placement.BottomRight,
               transition: TransitionEffect.scale({ x: 0.2, y: 0.2,

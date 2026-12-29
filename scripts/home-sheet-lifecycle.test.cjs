@@ -206,7 +206,7 @@ test('the timetable plus menu opens the course, exam and personal event editors 
   const { page } = harness();
   const types = { CLASS: 'CLASS', EXAM: 'EXAM', OTHER: 'OTHER' };
   const entries = new Function('EasEventType', 'return ' + menu[1]).call(page, types);
-  assert.deepEqual(entries.map(entry => entry.value), ['添加课程', '添加考试', '添加日程']);
+  assert.deepEqual(entries.map(entry => entry.value), ['添加课程', '添加考试', '添加日程', '安排自习']);
   page.currentTimetable = { id: 'selected' };
   page.timetableWeek = 19;
   for (const [index, type] of Object.values(types).entries()) {
@@ -219,6 +219,12 @@ test('the timetable plus menu opens the course, exam and personal event editors 
   assert.match(editor, /initialType: this\.timetableEntry\.type/);
   assert.match(editor, /targetTimetableId: this\.timetableEntry\.timetableId/);
   assert.match(editor, /targetWeek: this\.timetableEntry\.week/);
+  entries[3].action();
+  assert.equal(page.academicPanelKind, 9);
+  assert.equal(page.sheetLayout().height, 'large');
+  page.willDisappear();
+  page.didDisappear();
+  assert.equal(page.canOpenSheet(), true);
 });
 
 test('timetable additions retain the displayed week, editor type and detents until dismissal finishes', () => {
@@ -500,6 +506,32 @@ test('friend timetable opens at medium height, avoids the keyboard and restores 
   page.openImportTimetableSheet();
   assert.equal(page.sheetLayout().height, 'large');
   assert.equal(page.sheetLayout().keyboardAvoidMode, undefined);
+});
+
+test('自习预览按返回键回到推荐，保存期间阻止返回、滑动和遮罩退出', () => {
+  for (const reason of ['back', 'swipe', 'mask']) {
+    const { page } = harness();
+    page.openAcademicPanel(9);
+    let preview = true;
+    page.studyPanelBack = () => { const consumed = preview; preview = false; return consumed; };
+    const sheet = page.dismissal();
+    assert.equal(sheet.shouldDismiss, undefined);
+    const action = { reason, dismiss: () => page.willDisappear() };
+    page.learningBusy = true;
+    sheet.onWillDismiss(action);
+    assert.equal(page.activeSheetVisible, true);
+    assert.equal(preview, true);
+    page.learningBusy = false;
+    sheet.onWillDismiss(action);
+    if (reason === 'back') {
+      assert.equal(preview, false);
+      assert.equal(page.activeSheetVisible, true);
+      sheet.onWillDismiss(action);
+    }
+    assert.equal(page.activeSheetVisible, false);
+    page.didDisappear();
+    assert.equal(page.studyPanelBack, undefined);
+  }
 });
 
 test('import handles back inside a subview, while swipe and mask close the entire sheet', () => {

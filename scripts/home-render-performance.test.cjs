@@ -154,12 +154,12 @@ test('today upcoming and ongoing course countdowns show whole minutes', () => {
   const { page } = harness();
   const home = page.constructor;
   const contains = function (ts) { return ts >= this.from && ts <= this.to; };
-  page.nextClass = { from: 120_000, to: 600_000 };
+  page.nextTodayEvent = { type: 'CLASS', from: 120_000, to: 600_000 };
   assert.equal(page.heroMinutesLeft(), 2);
   assert.equal(page.heroCountdownSuffix(), ' 后上课');
   page.nowTick = 61_000;
   assert.equal(page.heroMinutesLeft(), 1, 'partial minutes round up');
-  page.activeClass = { from: -60_000, to: 7_380_000 };
+  page.activeTodayEvent = { type: 'CLASS', from: -60_000, to: 7_380_000 };
   page.nowTick = 0;
   assert.equal(page.heroMinutesLeft(), 123, 'the ongoing class counts down to its end');
   assert.equal(page.heroCountdownSuffix(), ' 后下课');

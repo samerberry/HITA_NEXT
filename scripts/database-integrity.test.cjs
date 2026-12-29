@@ -1616,6 +1616,35 @@ test('platform tasks merge with Today and matched courses, without changing loca
   } finally { f.sql.close(); }
 });
 
+test('platform batch changes commit together and notify projections only once, after a successful statement', async () => {
+  const f = database();
+  try {
+    let changes = 0;
+    const db = new (load('common/db/RdbHelper.ets', {
+      '../util/ScheduleChangeSignal': { ScheduleChangeSignal: { notify: () => changes++ } }
+    }).RdbHelper)();
+    db.store = f.db.store;
+    const batch = hidden => ['genius', 'grader', 'rain'].map(platform => ({
+      platform, binding: platform + '-account', parts: 1, updatedAt: Date.now(), warning: '',
+      items: [{ id: '1', courseId: 'c', course: 'Math', title: 'Math homework', dueAt: 0, link: '', hidden }]
+    }));
+    await db.storeHomeworkBoards([]);
+    assert.equal(changes, 0);
+    await db.storeHomeworkBoards(batch(false));
+    assert.equal(changes, 1);
+    assert.equal((await db.getPendingLearningTasks()).length, 3);
+    f.sql.exec("CREATE TRIGGER no_rain BEFORE INSERT ON homework_platform WHEN NEW.platform='rain' " +
+      "BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    await assert.rejects(db.storeHomeworkBoards(batch(true)), /disk full/);
+    assert.equal(changes, 1);
+    assert.equal((await db.getPendingLearningTasks()).length, 3);
+    f.sql.exec('DROP TRIGGER no_rain');
+    await db.storeHomeworkBoards(batch(true));
+    assert.equal(changes, 2);
+    assert.equal((await db.getPendingLearningTasks()).length, 0);
+  } finally { f.sql.close(); }
+});
+
 test('upgraded learning tasks default to Today and support hiding independently of notifications', async () => {
   const f = database();
   try {

@@ -91,7 +91,7 @@ test('Today lists the exam section between the schedule and the always-visible t
   const home = read('pages/Home.ets');
   const today = home.slice(home.indexOf('  tabToday()'), home.indexOf('  todayHeader()'));
   assert.match(today, /Home\.todayItemKey\(event\)\);\s*\}\s*if \(this\.todayExamItems\(\)\.length > 0\) \{\s*ListItem\(\) \{\s*this\.todaySectionHeader\(\{ title: '考试', countText: this\.todayExamItems\(\)\.length \+ ' 项' \}\);/);
-  assert.match(today, /Home\.todayItemKey\(exam\)\);\s*\}\s*ListItem\(\) \{\s*this\.todaySectionHeader\(\{ title: '待办', countText: '共 ' \+ this\.todayLearningTaskCount \+ ' 项未处理' \}\);\s*\}\s*ListItem\(\) \{\s*this\.todayLearningTaskEntry\(\);/);
+  assert.match(today, /Home\.todayItemKey\(exam\)\);\s*\}\s*ListItem\(\) \{\s*this\.todaySectionHeader\(\{ title: '待办', countText: \(this\.remainingToday > 0 \?\s*'今日截止 ' \+ this\.remainingToday \+ ' 项 · ' : ''\) \+ '共 ' \+ this\.todayLearningTaskCount \+ ' 项未处理' \}\);\s*\}\s*ListItem\(\) \{\s*this\.todayLearningTaskEntry\(\);/);
   assert.match(today, /ForEach\(this\.todayExamItems\(\),[\s\S]*?this\.todayExamCard\(exam\);/);
   assert.equal(today.split('this.todayLearningTaskEntry()').length - 1, 1);
   assert.doesNotMatch(today, /ForEach\(this\.todayLearningTasks/);

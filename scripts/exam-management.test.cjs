@@ -23,7 +23,7 @@ function load(file, mocks = {}, cache = new Map()) {
   if (file.endsWith('ExamPage.ets') || file.endsWith('AddEventPage.ets')) {
     source = source.slice(0, source.indexOf('\n  build()')) + '\n}\n';
     source = source.replace(/^@(Entry|Component)\r?\n/gm, '')
-      .replace(/@(State|Prop|StorageProp)(\([^)]*\))?\s+/g, '')
+      .replace(/@(State|Prop|StorageProp|Watch)(\([^)]*\))?\s+/g, '')
       .replace(/(?:export\s+)?struct ExamPage/, 'export class ExamPage')
       .replace('export struct EventEditorForm', 'export class EventEditorForm');
   }
@@ -143,6 +143,26 @@ function setup(seeds = [exam('a'), exam('b', 'current')], extras = {}) {
   editor.targetTimetableId = 'current';
   return { page, editor, rows, calls, db, prompt };
 }
+
+test('a shared exam refreshes only the visible local list, even during an academic query', async () => {
+  const { page, rows, calls } = setup([]);
+  rows.set('shared', exam('shared'));
+  page.onSharedEventChanged();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(page.exams, []);
+  page.learningActive = true;
+  page.demoMode = true;
+  page.onSharedEventChanged();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(page.exams, []);
+  page.demoMode = false;
+  page.querying = true;
+  page.onSharedEventChanged();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(page.exams.map(event => event.id), ['shared']);
+  assert.equal(page.querying, true);
+  assert.deepEqual(calls.syncs, []);
+});
 
 test('demo exams stay empty without exposing or changing saved real exams and review tasks', async () => {
   const { DemoAccount } = load('feature/eas/demo/DemoAccount.ets');

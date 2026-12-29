@@ -83,6 +83,7 @@ export struct ExamPage {
   @State savingExamColor: boolean = false;
   @StorageProp('hita_status_bar_vp') statusBarInset: number = STATUS_BAR_INSET_FALLBACK;
   @StorageProp('hita_nav_bar_vp') navBarInset: number = NAV_BAR_INSET_FALLBACK;
+  @StorageProp('hita_share_event_revision') @Watch('onSharedEventChanged') sharedEventRevision: number = 0;
   /** Keep the editor identity until its dismissal animation finishes. */
   @State sheetVisible: boolean = false;
   /** 0=closed, 1=exam detail, 2=editor, 3=remote exam detail. */
@@ -180,6 +181,10 @@ export struct ExamPage {
         this.hasSession = false;
       }
     }
+  }
+
+  private onSharedEventChanged(): void {
+    if (this.learningActive && !this.demoMode) void this.loadExams();
   }
 
   private async loadExams(): Promise<void> {

@@ -1729,8 +1729,16 @@ export class RdbHelper {
   }
 
   async storeHomeworkBoard(board: HomeworkBoard): Promise<void> {
-    await this.s().executeSql('INSERT OR REPLACE INTO homework_platform (platform, body) VALUES (?, ?)',
-      [board.platform, JSON.stringify(board)]);
+    await this.storeHomeworkBoards([board]);
+  }
+
+  // 多个平台的收起或恢复作为一条 SQL 提交，避免部分成功或重复触发提醒和卡片刷新。
+  async storeHomeworkBoards(boards: HomeworkBoard[]): Promise<void> {
+    if (!boards.length) return;
+    const values: string[] = [];
+    for (const board of boards) values.push(board.platform, JSON.stringify(board));
+    await this.s().executeSql('INSERT OR REPLACE INTO homework_platform (platform, body) VALUES ' +
+      boards.map(() => '(?, ?)').join(', '), values);
     ScheduleChangeSignal.notify();
   }
 

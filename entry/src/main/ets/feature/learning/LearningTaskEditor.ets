@@ -21,8 +21,11 @@ export struct LearningTaskEditor {
   @Prop initialTask: LearningTask = new LearningTask();
   @Prop data: LearningContext = new LearningContext();
   @Prop isNew: boolean = true;
+  @Prop sharedText: string = '';
+  @Prop sharedError: string = '';
   onCancel: () => void = () => {};
   onSaved: () => void = () => {};
+  onEventChanged: () => void = () => {};
   onDelete: () => void = () => {};
   onBusyChanged: (busy: boolean) => void = () => {};
   onDraftChanged: (dirty: boolean) => void = () => {};
@@ -38,13 +41,26 @@ export struct LearningTaskEditor {
   @State associationChoices: SelectionSheetOption[] = [];
   @StorageProp('hita_nav_bar_vp') navBarInset: number = 16;
   private active: boolean = false;
+  private initialized: boolean = false;
+  private sharedEntry: boolean = false;
+  private initialShare: boolean = false;
   private associationSheetDismissing: boolean = false;
 
   aboutToAppear(): void {
     this.active = true;
+    if (this.initialized) return;
+    this.initialized = true;
     this.draft = LearningTaskRules.copy(this.initialTask);
     this.title = this.draft.title;
     this.note = this.draft.note;
+    // 分享只初始化独立的新建页，不能替换正在编辑的草稿。
+    if (this.isNew && (this.sharedText.trim() || this.sharedError) && this.draft.kind === LearningTaskKind.HOMEWORK &&
+      !this.title && !this.note && !this.draft.subjectId && !this.draft.timetableId && !this.draft.examId &&
+      !this.draft.dueAt && !this.draft.remindAt) {
+      this.sharedEntry = true;
+      this.initialShare = true;
+      this.recognize();
+    }
   }
 
   aboutToDisappear(): void { this.active = false; }
@@ -63,8 +79,23 @@ export struct LearningTaskEditor {
     this.recognizing = true;
   }
 
+  private closeRecognition(): void {
+    if (this.initialShare) {
+      this.onCancel();
+      return;
+    }
+    this.recognizing = false;
+    this.reportDraftChange();
+  }
+
   private review(rows: LearningTask[]): void {
     if (!this.active || !rows.length) return;
+    if (this.initialShare) {
+      this.initialShare = false;
+      for (const row of rows) {
+        if (!row.subjectId) row.kind = LearningTaskKind.OTHER;
+      }
+    }
     this.recognizing = false;
     this.waiting = rows.slice(1);
     this.draft = rows[0];
@@ -82,6 +113,7 @@ export struct LearningTaskEditor {
   }
 
   private subjectText(): string {
+    if (this.draft.kind === LearningTaskKind.OTHER) return '未关联';
     const subject: EasTermSubject | undefined = LearningTaskRules.subject(this.draft, this.data);
     return subject?.name ?? (this.draft.courseName.length > 0 ? this.draft.courseName + '（已移除）' : '选择课程');
   }
@@ -94,8 +126,8 @@ export struct LearningTaskEditor {
 
   private chooseAssociation(): void {
     if (!this.active || this.saving || this.associationSheetVisible || this.associationSheetDismissing) return;
-    const homework: boolean = this.draft.kind === LearningTaskKind.HOMEWORK;
-    const choices: SelectionSheetOption[] = homework ?
+    const course: boolean = this.draft.kind !== LearningTaskKind.REVIEW;
+    const choices: SelectionSheetOption[] = course ?
       this.data.subjects.map((subject: EasTermSubject): SelectionSheetOption => ({
         id: subject.id, title: subject.name, subtitle: this.timetableName(subject.timetableId)
       })) : this.data.events.filter(event => event.type === EasEventType.EXAM).sort((a, b) => a.from - b.from)
@@ -103,8 +135,11 @@ export struct LearningTaskEditor {
           id: exam.id, title: exam.name,
           subtitle: EasTimeTools.printDate(exam.from) + ' · ' + this.timetableName(exam.timetableId)
         }));
+    if (this.sharedEntry && this.draft.kind === LearningTaskKind.HOMEWORK) {
+      choices.unshift({ id: '', title: '不关联课程', subtitle: '存为其他待办' });
+    }
     if (choices.length === 0) {
-      this.error = homework ? '请先新建或导入课程' : '请先在考试页面导入或添加考试';
+      this.error = course ? '请先新建或导入课程' : '请先在考试页面导入或添加考试';
       return;
     }
     this.associationChoices = choices;
@@ -119,9 +154,13 @@ export struct LearningTaskEditor {
     if (!this.active || this.saving || this.associationSheetDismissing || !this.associationSheetVisible) return;
     const next: LearningTask = LearningTaskRules.copy(this.draft);
     let subject: EasTermSubject | undefined;
-    if (next.kind === LearningTaskKind.HOMEWORK) {
+    if (this.sharedEntry && !id) {
+      next.kind = LearningTaskKind.OTHER;
+      next.timetableId = '';
+    } else if (next.kind !== LearningTaskKind.REVIEW) {
       subject = this.data.subjects.find(item => item.id === id);
       if (subject === undefined) return;
+      next.kind = LearningTaskKind.HOMEWORK;
       next.timetableId = subject.timetableId;
     } else {
       const exam: EasEventItem | undefined = this.data.events.find(item => item.id === id && item.type === EasEventType.EXAM);
@@ -249,7 +288,8 @@ export struct LearningTaskEditor {
   build() {
     if (this.recognizing) {
       TaskRecognitionPanel({ data: this.data, base: this.recognitionBase,
-        onBack: () => { this.recognizing = false; this.reportDraftChange(); },
+        sharedText: this.initialShare ? this.sharedText : '', sharedError: this.initialShare ? this.sharedError : '',
+        onBack: () => this.closeRecognition(), onEventChanged: () => this.onEventChanged(),
         onEdited: () => this.onDraftChanged(true), onBusy: (busy: boolean) => this.onBusyChanged(busy),
         onApply: (rows: LearningTask[]) => this.review(rows) })
     } else {
@@ -283,7 +323,7 @@ export struct LearningTaskEditor {
                 this.title = value; this.error = ''; this.reportDraftChange();
               })
               .enabled(!this.saving)
-            if (this.draft.kind === LearningTaskKind.HOMEWORK) {
+            if (this.draft.kind === LearningTaskKind.HOMEWORK || (this.sharedEntry && this.data.subjects.length > 0)) {
               this.field('关联课程', () => this.subjectText(), () => this.chooseAssociation())
             } else if (this.draft.kind === LearningTaskKind.REVIEW) {
               this.field('关联考试', () => this.examText(), () => this.chooseAssociation())
@@ -371,7 +411,7 @@ export struct LearningTaskEditor {
   @Builder
   private associationSheet() {
     SheetContent({ fillHeight: true }) {
-      SelectionSheetList({ title: this.draft.kind === LearningTaskKind.HOMEWORK ? '选择关联课程' : '选择关联考试',
+      SelectionSheetList({ title: this.draft.kind === LearningTaskKind.REVIEW ? '选择关联考试' : '选择关联课程',
         options: this.associationChoices, onSelect: (id: string) => this.pickAssociation(id) })
     }
   }

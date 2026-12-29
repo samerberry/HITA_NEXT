@@ -1,5 +1,6 @@
 import { EasEventItem, EasEventType, EasTermSubject, EasTimetable } from '../../common/model/timetable/TimetableModels';
 import { LearningContext, LearningTask, LearningTaskKind, LearningTaskRules } from '../../common/model/learning/LearningTask';
+import { HomeworkNotice } from './HomeworkNotice';
 
 const DATE = /(?:20\d{2}[-年/.])?\d{1,2}[月/.]\d{1,2}(?:[日号]|(?!\d|\s*[章节题页]))|20\d{2}-\d{1,2}-\d{1,2}|\d{2}-\d{2}(?![\d:]|\s*节)|大后天|后天|明天|明晚|明早|今天|今晚|今早|(?:第\s*\d{1,2}\s*周\s*)?(?:下下|本|这|下)?(?:星期|周|礼拜)[一二三四五六日天]/;
 const CLOCK = /(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|晚|早)?\s*(\d{1,2}|[一二三四五六七八九十两]{1,3})\s*(?::\s*(\d{1,2})(?::00)?|[点时](半|\d{1,2}分?)?)/;
@@ -9,6 +10,7 @@ const PLACE_SHORT = /(?:正心楼|致知楼|格物楼|主楼|逸夫楼|[一二�
 const HEADER = /^(?:@?全体成员|通知|温馨提示|注意事项|群公告|收到请回复|大家好|各位同学)[!！,:，。 ]*$/;
 
 export class RecognizedTask {
+  homework?: HomeworkNotice;
   title: string = '';
   source: string = '';
   place: string = '';
@@ -112,8 +114,11 @@ function timeOf(day: number, parts: RegExpExecArray, fallback: string): number {
 
 function parseLine(source: string, now: number, table?: EasTimetable): RecognizedTask {
   const item = new RecognizedTask();
+  item.homework = HomeworkNotice.read(source);
+  if (item.homework) source = item.homework.source;
   item.source = source;
-  const content = source.replace(/^\s*(?:[一二三四五六七八九十\d]+[、)]|\d+[.](?=\s|\D|\d{1,2}月|20\d{2}))\s*/, '');
+  const content = source.normalize('NFKC')
+    .replace(/^\s*(?:[一二三四五六七八九十\d]+[、)]|\d+[.](?=\s|\D|\d{1,2}月|20\d{2}))\s*/, '');
   const place = PLACE.exec(content);
   let text = content;
   if (place) {
@@ -124,17 +129,30 @@ function parseLine(source: string, now: number, table?: EasTimetable): Recognize
     text = content.replace(PLACE, extra > 0 ? ' ' + place[1].slice(extra) : ' ');
   } else {
     item.place = PLACE_SHORT.exec(content)?.[0]?.trim() ?? '';
-    if (item.place) text = content.replace('在' + item.place, ' ').replace(PLACE_SHORT, ' ');
+    if (item.place) {
+      text = content.replace('在' + item.place, ' ').replace(PLACE_SHORT, ' ');
+    } else {
+      // 分享的短消息常把地点写进一句话。只拆分明确的活动地点，保留“图书馆预约”等标题。
+      const venue = /在\s*(图书馆|体育馆|体育场|操场|礼堂|活动中心)\s*(?=参加|举行|集合|开会|自习|复习|进行)/.exec(content);
+      if (venue) {
+        item.place = venue[1];
+        text = content.replace(venue[0], ' ');
+      }
+    }
   }
   // 明确改期的通知只按新时间生成草稿，不会修改原有课程。
   const change = /(?:调整至|改到|改为|改至|延期至|推迟至|提前至)(.+)/.exec(text);
   if (change && DATE.test(change[1])) {
     text = text.slice(0, change.index).split(DATE)[0].replace(/(?:从|由|原定于?)\s*$/, '') + ' ' + change[1];
   }
-  const date = DATE.exec(text);
+  // 明确标出的截止时间优先，避免题号、发布日期等被当作交作业的日期。
+  const deadline = item.homework?.deadline ?? '';
+  const timing = DATE.test(deadline) ? deadline : text;
+  const date = DATE.exec(timing);
   const day = date ? dayOf(date[0], now, table) : 0;
   const hint = date && /晚|早/.test(date[0]) ? date[0].slice(-1) : '';
-  text = text.replace(DATE, ' ').replace(/[（(]?(星期|周)[一二三四五六日天][）)]?/, ' ');
+  const description = text;
+  text = timing.replace(DATE, ' ').replace(/[（(]?(星期|周)[一二三四五六日天][）)]?/, ' ');
   const periods = PERIODS.exec(text);
   const clock = CLOCK.exec(text);
   item.dueAt = day;
@@ -174,34 +192,54 @@ function parseLine(source: string, now: number, table?: EasTimetable): Recognize
     item.allDay = false;
     if (!item.warning) item.warning = '日期或时间待确认';
   } else if ((item.until || item.dueAt + (item.allDay ? 86400000 : 0)) < now) item.warning = '时间已过，请核对';
+  if (item.homework?.title) {
+    item.title = item.homework.title;
+    return item;
+  }
+  if (timing !== description) text = description.replace(deadline, ' ');
   const title = text.replace(/^\s*(?:[-•·]|@全体成员)\s*/g, '')
     .replace(/(?:截止日期|截止时间|截止于|截止到|截至|截止|完成时间|开始时间|考试时间|考试日期|提交时间|日期|时间|标题|任务名称)\s*:?/g, ' ')
     .replace(/请于\s*|^\s*请在\s*|^\s*(?:之)?前(?=提交|完成|交)|\s+(?:之)?前(?=提交|完成|交)/g, '')
     .replace(/^[\s:，,。；;、！]+|[\s:，,。；;、！]+$/g, '').replace(/\s+/g, ' ').trim();
-  item.title = (title || source).slice(0, 120);
+  const summary = item.homework ? title.replace(/^(?:各位同学|同学们|大家好)[,，:!\s]*/, '')
+    .replace(/^前(?=提交|完成|交)/, '')
+    .split(/[。!;]|[,，](?:请大家|并将|并以|逾期|要求|注意|提交至|上传至)/)[0].trim() : '';
+  item.title = (summary || title || source).slice(0, 120);
   return item;
 }
 
 function fragments(text: string): string[] {
-  const lines = text.normalize('NFKC').replace(/\r/g, '\n').split(/[\n;；]+|[。！](?=\s*\S)/);
+  const lines = text.normalize('NFKC').replace(/\r/g, '\n').replace(/([。!;])(?=\s*\S)/g, '$1\n').split(/\n+/);
   const parts: string[] = [];
   let block = '';
+  let homework = false;
   for (const raw of lines) {
     const line = raw.trim().replace(/[ \t]+/g, ' ')
       .replace(/(\d)\s*(年|月|点|:)\s*(?=\d)/g, '$1$2')
       .replace(/(\d)\s+(日|号)/g, '$1$2');
     if (!line || HEADER.test(line) || /^空教室查询于 /.test(line) || /^\d{1,2}:\d{2}$/.test(line) && !block) continue;
     const newDate = DATE.test(line);
-    const nextTitle = /^\s*(?:[一二三四五六七八九十\d]{1,2}[、.)]\s*|[-•·]\s+|[【《])/.test(line);
+    const numbered = /^(?:[一二三四五六七八九十\d]{1,2}[、.)]\s*|[-•·]\s+)/.test(line);
+    const heading = /^[【《]/.test(line) && !/^【(?:截止时间|提交方式|要求|备注|注意事项)】/.test(line);
+    const hasDate = DATE.test(block);
+    const nextTitle = heading || (numbered && (!homework || newDate)) || (homework && hasDate &&
+      /^(?:课程名称|科目|考试日期|考试安排|考试通知|.{1,25}作业通知|.{0,15}(?:读书会|班会|自习|讲座|例会)(?:\s|地点|时间|$))/.test(line));
     const continuation = /^(?:任务地点|(?:考试)?(?:地点|教室|时间)|考场(?:地点|位置|名称)?|地址|座位号?|座号|截止|提交时间|备注|要求)\s*[:：]/.test(line);
-    const onlyTime = !block.replace(DATE, '').replace(CLOCK, '').replace(PERIODS, '')
+    const onlyTime = hasDate && !homework && !block.replace(DATE, '').replace(CLOCK, '').replace(PERIODS, '')
       .replace(/(?:时间|日期|截止|[，,。: \n()])/g, '').trim();
-    if (block && (nextTitle || (DATE.test(block) && (newDate || (!onlyTime && !continuation && !CLOCK.test(line) &&
-        !PERIODS.test(line) && !PLACE_SHORT.test(line) && !DATE.test(line) && !/^(?:请|于|在)/.test(line)))))) {
+    const anotherDate = newDate && !(homework && /^(?:截止|截至|提交时间|上交时间)/.test(line) &&
+      !/(?:截止|截至|提交时间|上交时间)/.test(block));
+    const independent = !homework && !onlyTime && !continuation && !CLOCK.test(line) &&
+      !PERIODS.test(line) && !PLACE_SHORT.test(line) && !/^(?:请|于|在)/.test(line);
+    if (block && (nextTitle || (hasDate && (anotherDate || independent)))) {
       parts.push(block);
       block = '';
+      homework = false;
     }
-    block += (block ? '\n' : '') + line;
+    // 跨行的“作/业”“课后/习题”也是作业标识。保留正文标点，供备注和摘要使用。
+    if (!homework) homework = HomeworkNotice.matches(block.slice(-32) + line);
+    const content = homework ? line : line.replace(/[。!;]$/, '');
+    block += (block ? '\n' : '') + content;
   }
   if (block) parts.push(block);
   return parts;
@@ -213,7 +251,8 @@ export class TaskRecognition {
     for (const block of fragments(text.trim().slice(0, 8000))) {
       const draft = parseLine(block, now, table);
       if (!result.some(row => row.title === draft.title && row.dueAt === draft.dueAt &&
-        row.until === draft.until && row.place === draft.place)) result.push(draft);
+        row.until === draft.until && row.place === draft.place &&
+        (!draft.homework || row.source.replace(/\s/g, '') === draft.source.replace(/\s/g, '')))) result.push(draft);
     }
     return result;
   }
@@ -232,8 +271,13 @@ export class TaskRecognition {
       if (lead >= 0) next.remindAt = Math.max(0, LearningTaskRules.deadline(next) - lead);
     }
     if (next.kind === LearningTaskKind.HOMEWORK && !next.subjectId) {
-      const matches = context.subjects.filter(subject => (!table || subject.timetableId === table.id) &&
-        !!subject.name.trim() && row.source.includes(subject.name.trim()));
+      const course = row.homework?.course.normalize('NFKC').replace(/\s/g, '') ?? '';
+      const source = row.source.normalize('NFKC').replace(/\s/g, '');
+      const matches = context.subjects.filter(subject => {
+        const name = subject.name.normalize('NFKC').replace(/\s/g, '');
+        return (!table || subject.timetableId === table.id) && !!name &&
+          (course ? course === name : source.includes(name));
+      });
       if (matches.length === 1) {
         next.subjectId = matches[0].id;
         next.courseName = matches[0].name;

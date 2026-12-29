@@ -4,7 +4,7 @@ import { newId } from '../../../common/model/timetable/TimetableModels';
 import { GeniusTa } from './GeniusTa';
 import { Grader } from './Grader';
 import { RainClass } from './RainClass';
-import { HomeworkAuth, HomeworkFailure, HomeworkSnapshot } from './HomeworkTypes';
+import { HomeworkAuth, HomeworkFailure, HomeworkItem, HomeworkSnapshot } from './HomeworkTypes';
 import { HOMEWORK_REMINDER_MINUTES, HOMEWORK_SOURCES, HomeworkBoard } from './HomeworkBoard';
 import { HomeworkTransport } from './HomeworkTransport';
 import { HomeworkVault } from './HomeworkVault';
@@ -66,13 +66,19 @@ export class HomeworkService {
 
   // 登录、刷新、断开互斥，但不阻塞其他来源。并发进入同一平台不重复发起请求。
   private static async run(platform: string, work: () => Promise<void>): Promise<void> {
-    if (!HOMEWORK_SOURCES.includes(platform)) throw new HomeworkFailure('access');
-    if (HomeworkService.running.has(platform)) throw new HomeworkFailure('busy');
-    HomeworkService.running.add(platform);
+    await HomeworkService.runForPlatforms([platform], work);
+  }
+
+  private static async runForPlatforms(platforms: string[], work: () => Promise<void>): Promise<void> {
+    for (const platform of platforms) {
+      if (!HOMEWORK_SOURCES.includes(platform)) throw new HomeworkFailure('access');
+      if (HomeworkService.running.has(platform)) throw new HomeworkFailure('busy');
+    }
+    for (const platform of platforms) HomeworkService.running.add(platform);
     try {
       await work();
     } finally {
-      HomeworkService.running.delete(platform);
+      for (const platform of platforms) HomeworkService.running.delete(platform);
     }
   }
 
@@ -162,20 +168,34 @@ export class HomeworkService {
   }
 
   static async setHidden(task: LearningTask, hidden: boolean): Promise<void> {
-    await HomeworkService.run(task.platform, async () => {
-      const board = await HomeworkService.current(task.platform);
-      if (!board) throw new HomeworkFailure('changed');
-      const item = board.items.find(row => HomeworkBoard.taskId(board, row) === task.id);
-      const now = Date.now();
-      if (!item || item.courseId !== task.platformCourseId || (item.assessment ?? '') !== task.platformKind ||
-        item.dueAt !== task.dueAt || LearningTaskRules.platformExpired(task, now)) throw new HomeworkFailure('changed');
-      if ((item.hidden === true) === hidden) return;
-      item.hidden = hidden;
-      // 恢复时仅重排未来的提醒，避免补发收起期间错过或已响过的提醒。
-      if (!hidden && item.reminderMinutes !== undefined && item.dueAt - item.reminderMinutes * 60000 <= now) {
-        item.reminderMinutes = undefined;
+    await HomeworkService.setHiddenBatch([task], hidden);
+  }
+
+  static async setHiddenBatch(tasks: LearningTask[], hidden: boolean): Promise<void> {
+    if (!tasks.length) return;
+    const platforms = Array.from(new Set<string>(tasks.map(task => task.platform)));
+    await HomeworkService.runForPlatforms(platforms, async () => {
+      const boards = (await HomeworkService.boards()).filter(board => platforms.includes(board.platform));
+      const items = new Map<string, HomeworkItem>();
+      for (const board of boards) {
+        for (const row of board.items) items.set(HomeworkBoard.taskId(board, row), row);
       }
-      await RdbHelper.getInstance().storeHomeworkBoard(board);
+      const now = Date.now();
+      const changed = new Set<string>();
+      for (const task of tasks) {
+        const item = items.get(task.id);
+        if (!item || !task.id.startsWith('remote-' + task.platform + '-') || item.courseId !== task.platformCourseId ||
+          (item.assessment ?? '') !== task.platformKind || item.dueAt !== task.dueAt ||
+          item.title !== task.title || LearningTaskRules.platformExpired(task, now)) throw new HomeworkFailure('changed');
+        if ((item.hidden === true) === hidden) continue;
+        item.hidden = hidden;
+        changed.add(task.platform);
+        // 恢复时仅重排未来的提醒，避免补发收起期间错过或已响过的提醒。
+        if (!hidden && item.reminderMinutes !== undefined && item.dueAt - item.reminderMinutes * 60000 <= now) {
+          item.reminderMinutes = undefined;
+        }
+      }
+      if (changed.size) await RdbHelper.getInstance().storeHomeworkBoards(boards.filter(board => changed.has(board.platform)));
     });
   }
 

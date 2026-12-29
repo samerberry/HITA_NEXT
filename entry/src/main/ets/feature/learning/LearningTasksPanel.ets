@@ -20,6 +20,7 @@ import { LearningTaskReminders } from './LearningTaskReminders';
 import { HitaListRow, HitaRowAccessory } from '../../common/components/HitaListRow';
 import { HOMEWORK_REMINDER_MINUTES, HomeworkBoard, platformName } from './platform/HomeworkBoard';
 import { HomeworkPlatforms } from './platform/HomeworkPlatforms';
+import { HomeworkManager } from './platform/HomeworkManager';
 import { HomeworkService } from './platform/HomeworkService';
 
 const TASK_PAGE_DURATION: number = 220;
@@ -53,6 +54,7 @@ export struct LearningTasksPanel {
   @State private hiddenTasks: LearningTask[] = [];
   @State now: number = Date.now();
   @State private managingPlatforms: boolean = false;
+  @State private managingTasks: boolean = false;
   @State private boards: HomeworkBoard[] = [];
   @State private refreshing: boolean = false;
   @State private refreshError: string = '';
@@ -260,6 +262,7 @@ export struct LearningTasksPanel {
   private edit(task: LearningTask, animated: boolean = true): void {
     if ((animated && this.editing) || this.busy) return;
     this.managingPlatforms = false;
+    this.managingTasks = false;
     if (task.platform) {
       this.editing = false;
       this.draftDirty = false;
@@ -372,7 +375,7 @@ export struct LearningTasksPanel {
       });
       if (!this.active || answer.index < 0 || answer.index > hideIndex) return;
       if (answer.index === hideIndex) {
-        await this.setPlatformHidden(task, true);
+        await this.setPlatformHidden([task], true);
         return;
       }
       if (canRemind && answer.index === (canOpen ? 1 : 0)) {
@@ -386,28 +389,31 @@ export struct LearningTasksPanel {
     } catch (_) {}
   }
 
-  private async setPlatformHidden(task: LearningTask, hidden: boolean): Promise<void> {
-    if (!this.active || this.busy) return;
+  private async setPlatformHidden(tasks: LearningTask[], hidden: boolean): Promise<boolean> {
+    if (!this.active || this.busy || !tasks.length) return false;
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.setBusy(true);
     let message: string;
+    let saved = false;
     try {
-      await HomeworkService.setHidden(task, hidden);
+      await HomeworkService.setHiddenBatch(tasks, hidden);
+      saved = true;
       const result = await ClassReminderScheduler.sync(context);
       message = result.error || (hidden ? '已在本机收起' : '已恢复到待办');
     } catch (error) {
       const reason = HomeworkService.reason(error as Error);
-      message = reason === 'busy' ? '正在同步，请稍后重试' : reason === 'changed' ? '作业已更新，请重新打开' :
-        '保存失败，请重试';
+      message = saved ? '待办已更新，提醒待同步' : reason === 'busy' ? '正在同步，请稍后重试' :
+        reason === 'changed' ? '作业已更新，请重新选择' : '保存失败，请重试';
     } finally {
       this.setBusy(false);
     }
     if (this.active) {
-      await this.load();
+      await Promise.all([this.load(), this.readBoards()]);
       if (this.active) {
         try { this.getUIContext().getPromptAction().showToast({ message: message }); } catch (_) {}
       }
     }
+    return saved;
   }
 
   private pickPlatformReminder(task: LearningTask): void {
@@ -581,9 +587,16 @@ export struct LearningTasksPanel {
     List({ space: HitaDesign.gap }) {
       if (kind === LearningTaskKind.HOMEWORK && !this.examId) {
         ListItem() {
-          HitaListRow({ title: '作业平台', symbol: $r('sys.symbol.square_grid_2x2'),
-            subtitle: this.refreshError || this.platformSummary(), disabled: this.busy,
-            onTap: () => this.animatePage(() => { this.managingPlatforms = true; this.refreshError = ''; }) })
+          Column() {
+            HitaListRow({ title: '作业平台', symbol: $r('sys.symbol.square_grid_2x2'),
+              subtitle: this.refreshError || this.platformSummary(), disabled: this.busy,
+              onTap: () => this.animatePage(() => { this.managingPlatforms = true; this.refreshError = ''; }) })
+            if (this.boards.length && !this.subjectId) {
+              HitaListRow({ title: '平台待办', symbol: $r('sys.symbol.doc_text'), divider: true,
+                value: this.scoped(kind).filter(task => !!task.platform).length + ' 项', disabled: this.busy,
+                onTap: () => this.animatePage(() => { this.managingTasks = true; }) })
+            }
+          }.width('100%')
         }.backgroundColor(CompatibleSheetMaterial.cardColor($r('app.color.hita_surface'))).borderRadius(HitaDesign.cardRadius)
       }
       if (this.error.length > 0) {
@@ -656,7 +669,7 @@ export struct LearningTasksPanel {
                 }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                 HitaButton({ label: '恢复', variant: HitaButtonVariant.SECONDARY, fitContent: true,
                   buttonHeight: HitaDesign.compactControlHeight, disabled: this.busy,
-                  onTap: () => { void this.setPlatformHidden(task, false); } })
+                  onTap: () => { void this.setPlatformHidden([task], false); } })
               }.width('100%').padding(HitaDesign.inset).borderRadius(HitaDesign.cardRadius)
                 .backgroundColor(CompatibleSheetMaterial.cardColor($r('app.color.hita_surface')))
             }
@@ -707,16 +720,22 @@ export struct LearningTasksPanel {
         }.width('100%').layoutWeight(1).clip(true)
       }
     }.width('100%').height('100%')
-      .opacity(this.editing || this.managingPlatforms ? 0 : 1)
-      .translate({ x: this.editing || this.managingPlatforms ? -HitaDesign.spaceMd : 0 })
-      .enabled(!this.editing && !this.managingPlatforms)
-      .accessibilityLevel(this.editing || this.managingPlatforms ? 'no-hide-descendants' : 'auto')
+      .opacity(this.editing || this.managingPlatforms || this.managingTasks ? 0 : 1)
+      .translate({ x: this.editing || this.managingPlatforms || this.managingTasks ? -HitaDesign.spaceMd : 0 })
+      .enabled(!this.editing && !this.managingPlatforms && !this.managingTasks)
+      .accessibilityLevel(this.editing || this.managingPlatforms || this.managingTasks ? 'no-hide-descendants' : 'auto')
   }
 
   build() {
     Stack() {
       this.overview()
-      if (this.managingPlatforms) {
+      if (this.managingTasks) {
+        HomeworkManager({ boards: this.boards, now: this.now,
+          onCommit: (tasks: LearningTask[], hidden: boolean) => this.setPlatformHidden(tasks, hidden),
+          onClose: () => this.animatePage(() => { this.managingTasks = false; }) })
+          .width('100%').height('100%')
+          .transition(TransitionEffect.translate({ x: HitaDesign.spaceXl }).combine(TransitionEffect.OPACITY))
+      } else if (this.managingPlatforms) {
         HomeworkPlatforms({ boards: this.boards, refreshing: this.refreshing, now: this.now,
           onRefresh: () => { void this.refreshPlatforms(false); },
           onClose: () => this.animatePage(() => { this.managingPlatforms = false; }) })
