@@ -15,9 +15,11 @@ import {
   DAY_MILLIS,
   WEEK_MILLIS,
   EasEventItem,
+  EasEventType,
   EasTimetable
 } from '../../../common/model/timetable/TimetableModels';
 import { PlaceMarqueeFrame, placeMarqueeFrame } from './PlaceMarquee';
+import { TabletCardText } from './TabletCardText';
 import { CourseBlocks } from '../data/CourseBlocks';
 import { TimetableDisplayOptions } from '../data/TimetableDisplayOptions';
 import { TimetableBackdropColors, timetableLineInk } from '../../../common/theme/TimetableBackdrop';
@@ -88,6 +90,7 @@ class TimetableBlockLayout {
   lane: number = 0;
   lanes: number = 1;
   place: string;
+  teacher: string;
 
   constructor(event: EasEventItem, from: number, to: number) {
     this.event = event;
@@ -95,6 +98,7 @@ class TimetableBlockLayout {
     this.from = from;
     this.to = to;
     this.place = event.place.trim();
+    this.teacher = event.type === EasEventType.CLASS && event.teacher.trim() !== 'NULL' ? event.teacher.trim() : '';
   }
 
   /** 同名课程的重叠课次（如多位教师同时段授课）合并为一张卡片，而不是左右分栏。 */
@@ -110,6 +114,10 @@ class TimetableBlockLayout {
     const place: string = event.place.trim();
     if (place.length > 0 && this.place.split('/').indexOf(place) < 0) {
       this.place = this.place.length > 0 ? this.place + '/' + place : place;
+    }
+    const teacher = event.type === EasEventType.CLASS ? event.teacher.trim() : '';
+    if (teacher && teacher !== 'NULL' && !this.teacher.split('/').includes(teacher)) {
+      this.teacher = this.teacher ? this.teacher + '/' + teacher : teacher;
     }
     return true;
   }
@@ -163,14 +171,18 @@ export function timetableEventSpan(timetable: EasTimetable, event: EasEventItem,
 export class TimetableAxis {
   startHour: number = AXIS_START_HOUR;
   endHour: number = AXIS_END_HOUR;
+  tabletWidth: number = 0;
 
   hours(): number {
     return this.endHour - this.startHour;
   }
 
   canvasHeight(viewportHeight: number, phoneLayout: boolean): number {
-    const minHeight = phoneLayout ? TIMETABLE_GRID_TOP_PADDING +
-      this.hours() * TIMETABLE_PHONE_HOUR_HEIGHT + TIMETABLE_GRID_BOTTOM_PADDING : 1;
+    // 平板宽列能容纳单行课名，45 分钟的课格至少留出 24 vp。分屏窄列需要更多换行空间。
+    const minHour = phoneLayout ? TIMETABLE_PHONE_HOUR_HEIGHT :
+      this.tabletWidth > 0 ? (this.tabletWidth < 600 ? 44 : 32) : 0;
+    const minHeight = minHour ? TIMETABLE_GRID_TOP_PADDING +
+      this.hours() * minHour + TIMETABLE_GRID_BOTTOM_PADDING : 1;
     return Math.max(minHeight, viewportHeight);
   }
 
@@ -180,12 +192,13 @@ export class TimetableAxis {
   }
 
   same(other: TimetableAxis): boolean {
-    return this.startHour === other.startHour && this.endHour === other.endHour;
+    return this.startHour === other.startHour && this.endHour === other.endHour && this.tabletWidth === other.tabletWidth;
   }
 
   /** Call with the visible week's events; each call starts from the default range. */
-  static forEvents(timetable: EasTimetable, events: EasEventItem[]): TimetableAxis {
+  static forEvents(timetable: EasTimetable, events: EasEventItem[], tabletWidth: number = 0): TimetableAxis {
     const axis: TimetableAxis = new TimetableAxis();
+    axis.tabletWidth = tabletWidth;
     for (let i = 0; i < events.length; i++) {
       const week: number = timetable.getWeekNumber(events[i].from);
       const span: TimetableEventSpan | undefined = week > 0 ?
@@ -312,6 +325,9 @@ export class TimetableCardSurface {
   titleFont: string = '';
   titleY: number = 0;
   titleLineHeight: number = 0;
+  teacher: string = '';
+  teacherFont: string = '';
+  teacherY: number = 0;
   place: TimetablePlaceLabel | undefined = undefined;
 
   tint(): number {
@@ -323,7 +339,8 @@ export class TimetableCardSurface {
     return this.key + ':' + this.eventIds.join(',') + ':' + this.left + ':' + this.top + ':' + this.width + ':' +
       this.height + ':' + this.radius + ':' + this.color + ':' +
       this.titleLines.join('\n') + ':' + this.titleFont + ':' + this.titleY + ':' +
-      this.titleLineHeight + ':' + (this.place === undefined ? '' : this.place.text);
+      this.titleLineHeight + ':' + this.teacher + ':' + this.teacherFont + ':' + this.teacherY + ':' +
+      (this.place === undefined ? '' : this.place.text + ':' + this.place.font);
   }
 }
 
@@ -340,6 +357,10 @@ export function drawTimetableCardText(ctx: CanvasRenderer, card: TimetableCardSu
   ctx.textBaseline = 'middle';
   for (let i: number = 0; i < card.titleLines.length; i++) {
     ctx.fillText(card.titleLines[i], card.width / 2, card.titleY + i * card.titleLineHeight);
+  }
+  if (card.teacher) {
+    ctx.font = card.teacherFont;
+    ctx.fillText(card.teacher, card.width / 2, card.teacherY);
   }
   const place: TimetablePlaceLabel | undefined = card.place;
   if (place !== undefined && place.textWidth <= place.width) {
@@ -642,7 +663,7 @@ export function drawTimetableWeek(ctx: CanvasRenderingContext2D, w: number, h: n
     }
   }
   ctx.setLineDash([]);
-  ctx.font = '10' + fontUnit;
+  ctx.font = (axis.tabletWidth > 0 ? '12' : '10') + fontUnit;
   ctx.fillStyle = ink(labelColor, surface.textSub);
   for (let hour = axis.startHour; hour < axis.endHour; hour++) {
     const y: number = gridTop + (hour - axis.startHour) * hourH;
@@ -756,6 +777,7 @@ export function drawTimetableWeek(ctx: CanvasRenderingContext2D, w: number, h: n
     }
     const cardWidthScreen: number = bw;
     const cardHeightScreen: number = bh;
+    const tablet = axis.tabletWidth > 0 ? new TabletCardText(ctx, bw, bh, ev.name, layout.place, layout.teacher) : undefined;
     const textScale: number = layout.lanes > 1 ? 0.9 : 1;
     const marginScale: number = layout.lanes > 1 ? 0.85 : 1;
     const nameLength: number = ev.name.trim().length;
@@ -767,12 +789,12 @@ export function drawTimetableWeek(ctx: CanvasRenderingContext2D, w: number, h: n
     const compactCard: boolean = cardHeightScreen < 60;
     // One-hour cards are the common manual-event size.  Keep their text
     // breathing room small enough to retain Android-like title sizing.
-    const titlePaddingScreen: number = (compactCard ? 3 : 5) * marginScale;
+    const titlePaddingScreen: number = tablet?.inset ?? (compactCard ? 3 : 5) * marginScale;
     // A 45-minute class is a normal Android timetable card.  Reserve a
     // smaller, but still readable, place row instead of dropping the place
     // or squeezing the title into an invalid negative area.
-    const canShowPlace: boolean = hasPlace && cardHeightScreen >= 30;
-    const placeHeight: number = canShowPlace ?
+    const canShowPlace: boolean = tablet ? tablet.place.length > 0 : hasPlace && cardHeightScreen >= 30;
+    const placeHeight: number = tablet ? tablet.placeHeight : canShowPlace ?
       (compactCard ? Math.min(13, Math.max(10, cardHeightScreen * 0.28)) :
         Math.min(16, Math.max(10, cardHeightScreen * 0.34))) : 0;
     const placePaddingScreen: number = canShowPlace ? placeHeight + 2 : 0;
@@ -788,21 +810,21 @@ export function drawTimetableWeek(ctx: CanvasRenderingContext2D, w: number, h: n
     const minTitleSize: number = layout.lanes > 1 ? 5 : 6;
     const titleScreen: number = Math.max(minTitleSize,
       Math.min(maxTitleFromSpace, 13 * textScale * lengthScale));
-    const titleFont: number = Math.max(1, Math.round(titleScreen));
-    const titleLineHeight: number = Math.max(1, Math.floor(titleScreen * 1.15));
+    const titleFont = tablet?.titleFont || 'bold ' + Math.max(1, Math.round(titleScreen)).toString() + fontUnit;
+    const titleLineHeight: number = tablet?.lineHeight ?? Math.max(1, Math.floor(titleScreen * 1.15));
     // Chinese glyphs are close to one em wide.  A small allowance lets a
     // three-line card retain the full subject name instead of truncating at
     // only two characters on narrow day columns.
     const titleMaxChars: number = Math.max(2,
       Math.floor((cardWidthScreen - titlePaddingScreen * 2) / titleScreen * 1.18));
-    const titleLines: string[] = TimetableDrawStyle.wrap(ev.name === 'NULL' ? '' : ev.name,
+    const titleLines: string[] = tablet?.titleLines ?? TimetableDrawStyle.wrap(ev.name === 'NULL' ? '' : ev.name,
       titleMaxChars, maxTitleLines);
-    ctx.font = 'bold ' + titleFont.toString() + fontUnit;
+    ctx.font = titleFont;
     ctx.fillStyle = TimetableDrawStyle.blockText;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     if (card !== undefined) {
-      card.titleFont = 'bold ' + titleFont.toString() + fontUnit;
+      card.titleFont = titleFont;
       card.titleLineHeight = titleLineHeight;
     }
     if (titleLines.length > 0) {
@@ -810,14 +832,14 @@ export function drawTimetableWeek(ctx: CanvasRenderingContext2D, w: number, h: n
         y + bh - placeHeight - 2 : y + bh - titlePaddingScreen;
       const titleAreaTop: number = y + Math.round(titlePaddingScreen);
       const titleHeight: number = titleLines.length * titleLineHeight;
-      let titleY: number = titleAreaTop +
+      let titleY: number = tablet ? y + tablet.titleY : titleAreaTop +
         Math.max(0, (titleAreaBottom - titleAreaTop - titleHeight) / 2) + titleLineHeight / 2;
       if (card !== undefined) {
         card.titleY = titleY - y;
       }
       for (let line = 0; line < titleLines.length; line++) {
-        if (titleY + titleLineHeight / 2 > titleAreaBottom ||
-          titleY - titleLineHeight / 2 < titleAreaTop) {
+        if (!tablet && (titleY + titleLineHeight / 2 > titleAreaBottom ||
+          titleY - titleLineHeight / 2 < titleAreaTop)) {
           break;
         }
         if (card === undefined) {
@@ -828,21 +850,31 @@ export function drawTimetableWeek(ctx: CanvasRenderingContext2D, w: number, h: n
         titleY += titleLineHeight;
       }
     }
+    if (tablet && tablet.teacher) {
+      if (card !== undefined) {
+        card.teacher = tablet.teacher;
+        card.teacherFont = tablet.secondaryFont;
+        card.teacherY = tablet.teacherY;
+      } else {
+        ctx.font = tablet.secondaryFont;
+        ctx.fillText(tablet.teacher, x + bw / 2, y + tablet.teacherY);
+      }
+    }
     if (canShowPlace) {
       ctx.fillStyle = TimetableDrawStyle.blockText;
-      const placeFont: number = Math.round(10 * textScale);
-      ctx.font = placeFont.toString() + fontUnit;
+      const placeFont = tablet?.secondaryFont ?? Math.round(10 * textScale).toString() + fontUnit;
+      ctx.font = placeFont;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'alphabetic';
-      const placeText: string = layout.place;
+      const placeText: string = tablet?.place ?? layout.place;
       const placeAvailableWidth: number = Math.max(4, cardWidthScreen - titlePaddingScreen * 2);
       const placeTextWidth: number = ctx.measureText(placeText).width;
-      const placeTop: number = y + bh - placeHeight;
-      const placeY: number = y + bh - Math.max(4, placeHeight * 0.28);
+      const placeTop: number = tablet ? y + tablet.placeTop : y + bh - placeHeight;
+      const placeY: number = tablet ? placeTop + placeHeight * 0.78 : y + bh - Math.max(4, placeHeight * 0.28);
       const label: TimetablePlaceLabel = new TimetablePlaceLabel();
       label.text = placeText;
       // ArkUI may normalize the font getter to px; preserve the requested vp size.
-      label.font = placeFont.toString() + fontUnit;
+      label.font = placeFont;
       label.left = x + titlePaddingScreen;
       label.top = placeTop;
       label.width = placeAvailableWidth;

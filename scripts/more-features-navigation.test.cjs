@@ -25,8 +25,10 @@ test('More omits the assistant and keeps news and campus links as registered rou
   const settings = more.indexOf("this.moreSectionTitle('设置')");
   const extras = more.indexOf("this.moreSectionTitle('更多')");
   assert.ok(academic >= 0 && academic < settings && settings < extras);
-  // 更多 is the last section; it runs to the end of the scroll content.
-  const section = more.slice(extras, more.indexOf('Blank().height(this.dockPageInset()', extras));
+  // 更多 is the last section in the campus column. The shared scroll footer is in tabMine.
+  const columnEnd = more.indexOf('  private openDesktopWidgetManager()', extras);
+  assert.ok(columnEnd > extras);
+  const section = more.slice(extras, columnEnd);
   const routes = JSON.parse(fs.readFileSync(path.join(root, '../resources/base/profile/main_pages.json'))).src;
   assert.doesNotMatch(more, /XiaoyiAssistantEntry|AssistantDockItem|title: '助手'/);
   const action = read('feature/assistant/AssistantDockItem.ets');

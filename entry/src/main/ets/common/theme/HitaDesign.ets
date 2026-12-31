@@ -55,4 +55,7 @@ export class HitaDesign {
   static readonly libraryTileHeight: number = 96;
   static readonly libraryHeroHeight: number = 160;
   static readonly contentMaxWidth: number = 720;
+  /** Two 396 vp columns with page insets and a 16 vp gutter. */
+  static readonly tabletTwoColumnWidth: number = 840;
+  static readonly tabletContentMaxWidth: number = 1280;
 }

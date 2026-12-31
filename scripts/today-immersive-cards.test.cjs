@@ -90,8 +90,10 @@ test('edited course fields re-key today rows so the list redraws without restart
 test('Today lists the exam section between the schedule and the always-visible task entry', () => {
   const home = read('pages/Home.ets');
   const today = home.slice(home.indexOf('  tabToday()'), home.indexOf('  todayHeader()'));
+  assert.match(today, /this\.todayList\(false\);\s*if \(this\.tabletColumns\(\)\) \{\s*this\.todayList\(true\);/);
+  assert.match(today, /if \(!secondary\) \{[\s\S]*?this\.todayHeroCard\(\);[\s\S]*?if \(secondary === this\.todayAgendaOnRight\(\)\) \{/);
   assert.match(today, /Home\.todayItemKey\(event\)\);\s*\}\s*if \(this\.todayExamItems\(\)\.length > 0\) \{\s*ListItem\(\) \{\s*this\.todaySectionHeader\(\{ title: '考试', countText: this\.todayExamItems\(\)\.length \+ ' 项' \}\);/);
-  assert.match(today, /Home\.todayItemKey\(exam\)\);\s*\}\s*ListItem\(\) \{\s*this\.todaySectionHeader\(\{ title: '待办', countText: \(this\.remainingToday > 0 \?\s*'今日截止 ' \+ this\.remainingToday \+ ' 项 · ' : ''\) \+ '共 ' \+ this\.todayLearningTaskCount \+ ' 项未处理' \}\);\s*\}\s*ListItem\(\) \{\s*this\.todayLearningTaskEntry\(\);/);
+  assert.match(today, /Home\.todayItemKey\(exam\)\);\s*\}\s*\}\s*if \(!this\.tabletColumns\(\) \|\| secondary !== this\.todayAgendaOnRight\(\)\) \{\s*ListItem\(\) \{\s*this\.todaySectionHeader\(\{ title: '待办', countText: \(this\.remainingToday > 0 \?\s*'今日截止 ' \+ this\.remainingToday \+ ' 项 · ' : ''\) \+ '共 ' \+ this\.todayLearningTaskCount \+ ' 项未处理' \}\);\s*\}\s*ListItem\(\) \{\s*this\.todayLearningTaskEntry\(\);/);
   assert.match(today, /ForEach\(this\.todayExamItems\(\),[\s\S]*?this\.todayExamCard\(exam\);/);
   assert.equal(today.split('this.todayLearningTaskEntry()').length - 1, 1);
   assert.doesNotMatch(today, /ForEach\(this\.todayLearningTasks/);
@@ -174,6 +176,11 @@ test('exam rows keep all of today’s exams plus the nearest reminder without du
   const course = item('course', 8, 'CLASS'), ended = item('morning', 9), other = item('meeting', 10, 'OTHER');
   const later = item('afternoon', 14), tomorrow = item('tomorrow', 33), past = item('past', -24);
   page.todayItems = [course, ended, other, later];
+  page.hasTimetable = true;
+  page.tabletColumns = () => false;
+  assert.equal(page.todayAgendaOnRight(), false, 'one column retains agenda order');
+  page.tabletColumns = () => true;
+  assert.equal(page.todayAgendaOnRight(), true, 'busy days group scheduled events opposite the summary and tasks');
   page.timetableEvents = [tomorrow, later, other, past, ended, course];
   assert.deepEqual(page.todayScheduleItems(), [course, other]);
   assert.deepEqual(page.todayExamItems(), [ended, later], 'the nearest reminder is already in today’s exams');
@@ -183,6 +190,7 @@ test('exam rows keep all of today’s exams plus the nearest reminder without du
   page.nowTick = later.to;
   assert.deepEqual(page.todayExamItems(), [ended, later, tomorrow], 'completed exams remain alongside the next reminder');
   page.todayItems = [];
+  assert.equal(page.todayAgendaOnRight(), false, 'a free day leaves the second column for tasks');
   page.timetableEvents = [past, { ...tomorrow, from: page.nowTick + 14 * day, to: page.nowTick + 14 * day + hour }];
   assert.deepEqual(page.todayExamItems(), [], 'past and out-of-window exams do not produce a section');
 });

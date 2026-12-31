@@ -123,9 +123,10 @@ test('white icons outside a material host sit on solid fills', () => {
 
 test('pages brought onto the scale keep 4 vp spacing and token sizes', () => {
   const home = read('pages/Home.ets');
-  const pilot = ['tabToday', 'todayHeader', 'todayHeroCard', 'todayExamCard', 'todaySectionHeader', 'emptyToday',
+  const pilot = ['tabToday', 'todayList', 'todayHeader', 'todayHeroCard', 'todayExamCard', 'todaySectionHeader', 'emptyToday',
     'todayLearningTaskEntry', 'todayLearningTaskRow', 'todayTimeRail', 'todayExamRow',
-    'eventRow', 'tabMine', 'desktopWidgetSettings', 'appearanceSettings', 'appearanceOption', 'userCard',
+    'eventRow', 'tabMine', 'moreStudyColumn', 'moreCampusColumn', 'desktopWidgetSettings',
+    'appearanceSettings', 'appearanceOption', 'userCard',
     'sessionSheet', 'sessionAccountPanel', 'sessionCampusSelector', 'moreShortcut', 'moreSectionTitle', 'classReminderSettings'];
   for (const name of pilot) {
     const source = builder(home, name);
@@ -135,7 +136,7 @@ test('pages brought onto the scale keep 4 vp spacing and token sizes', () => {
     assert.deepEqual(hexColors(source), [], `${name}: hex colors`);
   }
   // More rows, status tags and sheet buttons go through the shared components.
-  const more = builder(home, 'tabMine');
+  const more = builder(home, 'moreStudyColumn') + builder(home, 'moreCampusColumn');
   assert.ok((more.match(/HitaListRow\(\{/g) || []).length >= 12);
   assert.doesNotMatch(home, /moreNavigationRow/);
   assert.match(builder(home, 'eventRow'), /HitaTag\(\{\s*text: Home\.todayChipText\([^}]*,\s*showBackground: false\s*\}\)/);
@@ -160,6 +161,31 @@ test('pages brought onto the scale keep 4 vp spacing and token sizes', () => {
     const source = read(file);
     assert.match(source, /HeaderActionButton\(\{ label: '/, file);
     assert.match(source, /materialEnabled: /, file);
+  }
+});
+
+test('More keeps one scroll area and the same section order when two tablet columns stack on phones', () => {
+  const home = read('pages/Home.ets');
+  const tab = builder(home, 'tabMine');
+  const study = builder(home, 'moreStudyColumn');
+  const campus = builder(home, 'moreCampusColumn');
+  assert.equal(((tab + study + campus).match(/\bScroll\(/g) || []).length, 1);
+  assert.match(tab, /Scroll\(this\.moreScroller\)/);
+  assert.match(tab, /\.align\(Alignment\.Top\)/, 'short two-column grids stay directly under the header');
+  assert.match(tab, /HeaderFade\.opacity\(this\.moreScroller\.currentOffset\(\)\.yOffset\)/);
+  assert.match(tab, /GridRow\(\{ columns: this\.tabletColumns\(\) \? 2 : 1, gutter: \{ x: HitaDesign\.spaceMd, y: 0 \} \}\)/);
+  assert.match(tab, /this\.moreStudyColumn\(\);\s*this\.moreCampusColumn\(\);/);
+  const titles = column => [...column.matchAll(/this\.moreSectionTitle\('([^']+)'\)/g)].map(match => match[1]);
+  assert.deepEqual(titles(study), ['课表工具', '教务功能']);
+  assert.deepEqual(titles(campus), ['校园生活', '设置', '更多']);
+  assert.match(study, /this\.userCard\(\)[\s\S]*'最近课表'[\s\S]*'课表管理'[\s\S]*'课表工具'/);
+  for (const column of [study, campus]) assert.match(column, /GridCol\(\{ span: 1 \}\)/);
+  // Header and scrolling content must share the same cap and horizontal insets.
+  const [body, header] = tab.split('HeaderFadeMask({');
+  assert.match(body, /\.constraintSize\(\{ maxWidth: this\.homeContentLimit\(\) \}\)/);
+  assert.match(header, /\.constraintSize\(\{ maxWidth: this\.homeHeaderLimit\(\) \}\)/);
+  for (const area of [body, header]) {
+    assert.match(area, /\.padding\(\{ left: HitaDesign\.inset, right: HitaDesign\.inset/);
   }
 });
 

@@ -36,6 +36,41 @@ test('rail mode: landscape tablets and fully unfolded tri-folds only, never phon
   assert.equal(dockRailMode(NaN, 900, true, true), false);
 });
 
+test('all three home pages respond to the usable tablet width and retain the phone and fold layouts', () => {
+  const home = read('pages/Home.ets');
+  const methods = home.slice(home.indexOf('  private railMode()'), home.indexOf('  private static readFoldRailPanel()'));
+  const compiled = ts.transpileModule('class Home {' + methods + '}', {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 }
+  }).outputText;
+  const deviceInfo = { deviceType: 'tablet' };
+  const { HitaDesign } = load('common/theme/HitaDesign.ets');
+  const { FLOATING_ACTION_GAP } = load('feature/timetable/views/FloatingActionsMotion.ets');
+  const Page = new Function('deviceInfo', 'HitaDesign', 'FLOATING_ACTION_GAP', ...Object.keys(geometry),
+    compiled + ';return Home;')(deviceInfo, HitaDesign, FLOATING_ACTION_GAP, ...Object.values(geometry));
+  const page = new Page();
+  Object.assign(page, { statusBarInset: 24, navBarInset: 16, foldRailPanel: geometry.FoldRailPanel.None });
+  for (const [width, height, columns, inGutter] of [
+    [0, 0, false, false], [1440, 960, true, true], [960, 1440, true, false],
+    [1000, 800, true, true], [999, 800, false, true], [840, 1100, true, false],
+    [839, 1100, false, false], [500, 760, false, false], [1100, 450, true, false]
+  ]) {
+    Object.assign(page, { homeWidth: width, homeHeight: height });
+    assert.equal(page.tabletColumns(), columns, width + 'x' + height);
+    assert.equal(page.homeContentLimit(), columns ? 1280 : 720);
+    assert.equal(page.homeHeaderLimit(), page.homeContentLimit());
+    assert.equal(page.floatingActionsInGutter(), inGutter);
+  }
+  deviceInfo.deviceType = 'phone';
+  Object.assign(page, { homeWidth: 1440, homeHeight: 960 });
+  assert.equal(page.tabletColumns(), false);
+  assert.equal(page.floatingActionsInGutter(), false);
+  page.foldRailPanel = geometry.FoldRailPanel.LargeInner;
+  assert.equal(page.tabletColumns(), false);
+  assert.equal(page.homeHeaderLimit(), '100%');
+  assert.equal(page.floatingActionsInGutter(), true);
+  assert.match(home, /if \(this\.currentTimetable !== undefined && this\.tabletColumns\(\)\) \{\s*this\.tabletWeekButton\(-1\);\s*this\.tabletWeekButton\(1\);/);
+});
+
 test('a grip-following compact rail starts on the left and moves for a right-hand grip', () => {
   assert.equal(geometry.dockRailOnRight(0), false);
   assert.equal(geometry.dockRailOnRight(-1), false);
@@ -188,10 +223,10 @@ test('fold rails: fully opened tri-folds and opened wide folds, not book-style d
   }
 });
 
-test('landscape tri-fold rails move the evening / return buttons into the side gutter', () => {
+test('tablet and fold rails move evening / return into the gutter only with enough vertical room', () => {
   assert.equal(geometry.DOCK_GUTTER_ACTION_EDGE, 16 + 28 - 24);
   const home = read('pages/Home.ets');
-  assert.ok(home.includes('if (this.foldRailPanel === FoldRailPanel.None || !this.railMode()) return false;'));
+  assert.match(home, /private floatingActionsInGutter\(\): boolean \{\s*if \(!this\.railMode\(\)\) return false;/);
   assert.ok(home.includes('return belowRail >= 20 + 48 + FLOATING_ACTION_GAP + 8;'));
   assert.ok(home.includes('leftInset: this.floatingActionsInGutter() ? 0 : this.railGutter(),'));
   assert.ok(home.includes('edgeMargin: this.floatingActionsInGutter() ? DOCK_GUTTER_ACTION_EDGE : 18,'));

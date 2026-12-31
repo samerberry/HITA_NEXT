@@ -1160,7 +1160,7 @@ struct Home {
     if (!table || this.timetableAreaW <= 0 || this.timetableAreaH <= 0 || !this.weekInRange(side)) return;
     const week = this.timeline ? TimetableTimeline.offset(table, monday) : this.pageWeek(side);
     const events = eventsOfWeek(table, this.timetableEvents, week);
-    const axis = TimetableAxis.forEvents(table, events);
+    const axis = TimetableAxis.forEvents(table, events, deviceInfo.deviceType === 'tablet' ? this.timetableAreaW : 0);
     const height = axis.canvasHeight(this.timetableAreaH - this.timetableChromeH - this.timetableScrollEndInset(),
       usesPhoneTimetable());
     const layer = new TimetableCardLayer();
@@ -1190,7 +1190,8 @@ struct Home {
     const weekEvents: EasEventItem[] = eventsOfWeek(this.currentTimetable,
       this.timetableEvents, this.timetableWeek);
     const current = EasTimetable.mondayMsOf(this.nowTick) === this.pageMonday(0);
-    const axis: TimetableAxis = TimetableAxis.forEvents(this.currentTimetable, weekEvents);
+    const axis: TimetableAxis = TimetableAxis.forEvents(this.currentTimetable, weekEvents,
+      deviceInfo.deviceType === 'tablet' ? this.timetableAreaW : 0);
     if (!axis.same(this.timetableAxis)) {
       this.timetableAxis = axis;
     }
@@ -1701,12 +1702,24 @@ struct Home {
     return this.railMode() ? DOCK_RAIL_INSET : 0;
   }
 
+  private tabletColumns(): boolean {
+    return deviceInfo.deviceType === 'tablet' &&
+      this.homeWidth - 2 * this.railGutter() >= HitaDesign.tabletTwoColumnWidth;
+  }
+
+  private homeContentLimit(): number {
+    return this.tabletColumns() ? HitaDesign.tabletContentMaxWidth : HitaDesign.contentMaxWidth;
+  }
+
+  private homeHeaderLimit(): Length {
+    return deviceInfo.deviceType === 'tablet' ? this.homeContentLimit() : '100%';
+  }
+
   /**
-   * A landscape tri-fold rail has room below and above the rail, so the evening / return
-   * controls sit in the side gutters instead of over the timetable.
+   * Move the evening and return buttons out of the grid when they fit below the rail.
    */
   private floatingActionsInGutter(): boolean {
-    if (this.foldRailPanel === FoldRailPanel.None || !this.railMode()) return false;
+    if (!this.railMode()) return false;
     const content: number = this.homeHeight - this.statusBarInset - this.navBarInset;
     const belowRail: number = (content - DOCK_WIDTH) / 2;
     // Both controls stacked (20 vp lift + 48 vp button + gap) must clear the rail with 8 vp to spare.
@@ -1788,8 +1801,8 @@ struct Home {
     if (this.currentTimetable === undefined) {
       return '';
     }
-    const monday: number = this.pageMonday(side);
-    return new Date(monday + dayIndex * DAY_MS).getDate().toString();
+    const date = new Date(this.pageMonday(side) + dayIndex * DAY_MS);
+    return this.tabletColumns() ? (date.getMonth() + 1) + '/' + date.getDate() : date.getDate().toString();
   }
 
   private timetableHeaderIsToday(dayIndex: number, side: number = 0): boolean {
@@ -2420,6 +2433,11 @@ struct Home {
 
   private todayScheduleItems(): EasEventItem[] {
     return this.todayItems.filter((event: EasEventItem): boolean => event.type !== EasEventType.EXAM);
+  }
+
+  /** On a free day keep the summary and upcoming exam together, with tasks in the other column. */
+  private todayAgendaOnRight(): boolean {
+    return this.tabletColumns() && this.hasTimetable && this.todayItems.length > 0;
   }
 
   private todayExamItems(): EasEventItem[] {
@@ -3630,7 +3648,26 @@ struct Home {
     Column() {
       this.todayHeader();
 
-      List({ space: HitaDesign.gap }) {
+      Row({ space: HitaDesign.spaceMd }) {
+        this.todayList(false);
+        if (this.tabletColumns()) {
+          this.todayList(true);
+        }
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .constraintSize({ maxWidth: this.homeContentLimit() })
+      .padding({ left: HitaDesign.inset, right: HitaDesign.inset })
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  private todayList(secondary: boolean) {
+    List({ space: HitaDesign.gap }) {
+      if (!secondary) {
         ListItem() {
           Column() {
             ImmersiveHeader({ barHeight: this.todayHeroHeight() }) {
@@ -3645,7 +3682,9 @@ struct Home {
           .borderRadius(HitaDesign.heroRadius)
           .clip(true)
         }
+      }
 
+      if (secondary === this.todayAgendaOnRight()) {
         if (!this.hasTimetable) {
           ListItem() {
             this.emptyToday();
@@ -3676,7 +3715,9 @@ struct Home {
             }
           }, (exam: EasEventItem) => Home.todayItemKey(exam));
         }
+      }
 
+      if (!this.tabletColumns() || secondary !== this.todayAgendaOnRight()) {
         ListItem() {
           this.todaySectionHeader({ title: '待办', countText: (this.remainingToday > 0 ?
             '今日截止 ' + this.remainingToday + ' 项 · ' : '') + '共 ' + this.todayLearningTaskCount + ' 项未处理' });
@@ -3685,19 +3726,14 @@ struct Home {
           this.todayLearningTaskEntry();
         }
       }
-      .width('100%')
-      .layoutWeight(1)
-      .constraintSize({ maxWidth: HitaDesign.contentMaxWidth })
-      .padding({ left: HitaDesign.inset, right: HitaDesign.inset })
-      // Reach the screen bottom; the last card still clears the dock when scrolled to the end.
-      .contentStartOffset(8)
-      .contentEndOffset(this.dockPageInset() + 16)
-      .scrollBar(BarState.Off)
-      .edgeEffect(EdgeEffect.Spring)
-      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
     }
-    .width('100%')
+    .layoutWeight(1)
     .height('100%')
+    .contentStartOffset(8)
+    .contentEndOffset(this.dockPageInset() + 16)
+    .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring)
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
   }
 
   @Builder
@@ -3732,6 +3768,7 @@ struct Home {
       .margin({ top: HitaDesign.space2xs });
     }
     .width('100%')
+    .constraintSize({ maxWidth: this.homeHeaderLimit() })
     .alignItems(HorizontalAlign.Start)
     .padding({ left: HitaDesign.inset, right: HitaDesign.inset, top: HitaDesign.spaceMd + this.statusBarInset,
       bottom: HitaDesign.spaceSm });
@@ -4140,22 +4177,32 @@ struct Home {
   @Builder
   weekDates(side: number) {
     Row() {
-      Text(this.timetableHeaderMonth(side))
+      Text(this.tabletColumns() ? '时间' : this.timetableHeaderMonth(side))
         .width(TIMETABLE_GUTTER_WIDTH)
-        .fontSize(TIMETABLE_HEADER_EMPHASIS_FONT)
+        .fontSize(this.tabletColumns() ? HitaDesign.caption : TIMETABLE_HEADER_EMPHASIS_FONT)
         .fontWeight(FontWeight.Medium)
         .fontColor(this.timetableInk('date'))
         .textAlign(TextAlign.Center)
       ForEach(DOW_NAMES, (name: string, dayIndex: number) => {
         Column() {
-          Text(name)
-            .fontSize(this.timetableHeaderIsToday(dayIndex, side) ? TIMETABLE_HEADER_EMPHASIS_FONT : TIMETABLE_HEADER_FONT)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.timetableInk('date'))
-          Text(this.timetableHeaderDate(dayIndex, side))
-            .fontSize(TIMETABLE_HEADER_FONT)
-            .fontColor(this.timetableInk('date'))
-            .margin({ top: 4 })
+          if (this.tabletColumns()) {
+            Text('周' + name + '  ' + this.timetableHeaderDate(dayIndex, side))
+              .fontSize(HitaDesign.body)
+              .minFontSize(HitaDesign.caption)
+              .maxFontSize(HitaDesign.body)
+              .maxLines(1)
+              .fontWeight(this.timetableHeaderIsToday(dayIndex, side) ? FontWeight.Bold : FontWeight.Medium)
+              .fontColor(this.timetableInk('date'))
+          } else {
+            Text(name)
+              .fontSize(this.timetableHeaderIsToday(dayIndex, side) ? TIMETABLE_HEADER_EMPHASIS_FONT : TIMETABLE_HEADER_FONT)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.timetableInk('date'))
+            Text(this.timetableHeaderDate(dayIndex, side))
+              .fontSize(TIMETABLE_HEADER_FONT)
+              .fontColor(this.timetableInk('date'))
+              .margin({ top: HitaDesign.space2xs })
+          }
         }
         .layoutWeight(1)
         .height('100%')
@@ -4230,6 +4277,26 @@ struct Home {
     }.width('100%').height('100%').clip(true)
     .translate({ x: side * this.timetableAreaW })
     .hitTestBehavior(HitTestMode.None).accessibilityLevel('no-hide-descendants')
+  }
+
+  @Builder
+  private tabletWeekButton(side: number) {
+    Button({ type: ButtonType.Circle }) {
+      SymbolGlyph(side < 0 ? $r('sys.symbol.chevron_left') : $r('sys.symbol.chevron_right'))
+        .fontSize(HitaDesign.iconMd)
+        .fontColor([this.timetableInk()])
+    }
+    .width(HitaDesign.minTouchTarget)
+    .height(HitaDesign.minTouchTarget)
+    .backgroundColor(Color.Transparent)
+    .accessibilityText(side < 0 ? '上一周' : '下一周')
+    .enabled(this.weekInRange(side) && !this.timetableAnimating)
+    .opacity(this.weekInRange(side) ? 1 : 0.4)
+    .onClick(() => {
+      if (this.canOpenSheet() && this.timetableDragOffset === 0 && this.weekInRange(side)) {
+        this.animateTimetableWeek(side);
+      }
+    })
   }
 
   @Builder
@@ -4437,6 +4504,12 @@ struct Home {
             .alignItems(HorizontalAlign.Start)
             .backgroundColor(Color.Transparent)
 
+            if (this.currentTimetable !== undefined && this.tabletColumns()) {
+              this.tabletWeekButton(-1);
+              this.tabletWeekButton(1);
+              Blank().width(HitaDesign.spaceSm).flexGrow(0);
+            }
+
             Button({ type: ButtonType.Circle }) {
               SymbolGlyph($r('sys.symbol.plus'))
                 .fontSize(HitaDesign.iconMd)
@@ -4555,158 +4628,21 @@ struct Home {
       Scroll(this.moreScroller) {
         Column() {
           Blank().height(MORE_HEADER_HEIGHT + this.statusBarInset);
-          this.userCard();
-
-          Row() {
-            this.moreShortcut({
-              symbol: $r('sys.symbol.calendar'),
-              title: '最近课表',
-              subtitle: this.importing ? '正在准备课表…' :
-                this.recentTimetable === undefined ? '暂无课表' : this.recentTimetable.name,
-              action: () => { void this.openRecentTimetable(); }
-            });
-            Blank().width(HitaDesign.gap);
-            this.moreShortcut({
-              symbol: $r('sys.symbol.doc_plaintext'),
-              title: '课表管理',
-              subtitle: this.timetableCount === 0 ? '暂无课表' : '共 ' + this.timetableCount.toString() + ' 张课表',
-              action: () => {
-                this.getUIContext().getRouter().pushUrl({ url: 'pages/TimetableManagerPage' });
-              }
-            });
+          GridRow({ columns: this.tabletColumns() ? 2 : 1, gutter: { x: HitaDesign.spaceMd, y: 0 } }) {
+            this.moreStudyColumn();
+            this.moreCampusColumn();
           }
           .width('100%')
-          .padding({ top: HitaDesign.gap });
-
-          this.moreSectionTitle('课表工具');
-          Column() {
-            this.desktopWidgetSettings();
-            HitaListRow({ symbol: $r('sys.symbol.checkmark_square'), title: '学习待办', subtitle: '课程作业、考试复习与其他待办',
-              divider: true, onTap: () => {
-                this.openAcademicPanel(5);
-              } });
-            HitaListRow({ symbol: $r('sys.symbol.repeat_1'), title: '导入课表',
-              subtitle: this.importing ? '正在从教务系统同步' : '从教务系统同步当前学期', divider: true, onTap: () => {
-                this.openImportTimetableSheet();
-              } });
-            HitaListRow({ symbol: $r('sys.symbol.person_2_fill'), title: '好友课表',
-              subtitle: '分享课表口令，查找共同空闲', divider: true, onTap: () => {
-                this.openAcademicPanel(7);
-              } });
-            HitaListRow({ symbol: $r('sys.symbol.calendar'),
-              title: this.calendarExporting ? '正在同步至手机日历…' : '同步至手机日历',
-              subtitle: this.currentTimetable === undefined ? '暂无课表' : this.currentTimetable.name, divider: true,
-              onTap: () => {
-                this.requestCalendarExport();
-              } });
-          }
-          .width('100%')
-          .padding({ top: HitaDesign.space2xs, bottom: HitaDesign.space2xs })
-          .backgroundColor(COLOR_CARD)
-          .borderRadius(HitaDesign.cardRadius);
-
-          this.moreSectionTitle('教务功能');
-          Column() {
-            HitaListRow({ symbol: $r('sys.symbol.calendar'), title: '考试',
-              subtitle: '查询教务考试或手动添加安排', onTap: () => {
-                this.openAcademicPanel(1);
-              } });
-            HitaListRow({ symbol: $r('sys.symbol.doc_plaintext'), title: '成绩管理',
-              subtitle: '查询成绩、分数分布与学期趋势', divider: true, onTap: () => {
-                this.openAcademicPanel(2);
-              } });
-            HitaListRow({ symbol: $r('sys.symbol.graduationcap'), title: '学分查询',
-              subtitle: '培养方案完成度与分类学分统计', divider: true, onTap: () => {
-                this.openAcademicPanel(3);
-              } });
-            HitaListRow({ symbol: $r('sys.symbol.magnifyingglass'), title: '空教室',
-              subtitle: '查询可用教室与空闲时段', divider: true, onTap: () => {
-                this.openAcademicPanel(4);
-              } });
-          }
-          .width('100%')
-          .padding({ top: HitaDesign.space2xs, bottom: HitaDesign.space2xs })
-          .backgroundColor(COLOR_CARD)
-          .borderRadius(HitaDesign.cardRadius);
-
-          this.moreSectionTitle('校园生活');
-          Column() {
-            HitaListRow({ symbol: $r('sys.symbol.creditcard'), title: '校园卡',
-              disabled: !CampusPortal.canUseCampusCard(this.sessionInfo),
-              subtitle: CampusPortal.canUseCampusCard(this.sessionInfo) ?
-                (this.sessionInfo?.campus === EasCampus.WEIHAI ? '查询校园卡余额' : '查询余额与消费统计') : '请先登录教务系统',
-              onTap: () => {
-                this.getUIContext().getRouter().pushUrl({ url: 'pages/CampusCardPage' });
-              } });
-            HitaListRow({ symbol: $r('sys.symbol.book'), title: '图书馆',
-              subtitle: CampusPortal.library(this.sessionInfo).title,
-              divider: true, onTap: () => {
-                const library = CampusPortal.library(this.sessionInfo);
-                if (library === CampusPortal.weihaiLibrary || library === CampusPortal.benbuLibrary) {
-                  this.getUIContext().getRouter().pushUrl({ url: 'pages/CampusLibraryPage',
-                    params: { campus: library === CampusPortal.weihaiLibrary ? EasCampus.WEIHAI : EasCampus.BENBU } });
-                  return;
-                }
-                this.getUIContext().getRouter().pushUrl({ url: 'pages/ShenzhenLibraryPage' });
-              } });
-            HitaListRow({ symbol: $r('sys.symbol.folder'), title: '课程资料',
-              subtitle: '按课程名称或课号搜索资料', divider: true, onTap: () => {
-                this.getUIContext().getRouter().pushUrl({
-                  url: 'pages/CourseResourcesPage', params: { mode: 'search' }
-                });
-              } });
-          }
-          .width('100%')
-          .padding({ top: HitaDesign.space2xs, bottom: HitaDesign.space2xs })
-          .backgroundColor(COLOR_CARD)
-          .borderRadius(HitaDesign.cardRadius);
-          this.moreSectionTitle('设置');
-          Column() {
-            this.classReminderSettings();
-            this.appearanceSettings();
-            this.assistantDockSettings();
-          }
-          .width('100%')
-          .padding({ top: HitaDesign.space2xs, bottom: HitaDesign.space2xs })
-          .backgroundColor(COLOR_CARD)
-          .borderRadius(HitaDesign.cardRadius);
-
-          this.moreSectionTitle('更多');
-          Column() {
-            HitaListRow({ symbol: $r('sys.symbol.doc_text'), title: '资讯',
-              subtitle: '博客与通知', onTap: () => {
-                this.getUIContext().getRouter().pushUrl({ url: 'pages/NewsPage' });
-              } });
-            HitaListRow({ symbol: $r('sys.symbol.link'), title: '常用入口',
-              subtitle: '校园网站与课程攻略', divider: true, onTap: () => {
-                this.getUIContext().getRouter().pushUrl({ url: 'pages/PortalsPage' });
-              } });
-            HitaListRow({ symbol: $r('sys.symbol.doc_plaintext'), title: '备份与恢复',
-              subtitle: '课表、设置与背景', divider: true, onTap: () => this.openBackupSheet() });
-            HitaListRow({ symbol: $r('sys.symbol.doc_plaintext'), title: '公告',
-              subtitle: '版本更新 · 服务与故障通知', divider: true, onTap: () => {
-                this.getUIContext().getRouter().pushUrl({ url: 'pages/NoticesPage' });
-              } });
-            HitaListRow({ symbol: $r('sys.symbol.info_circle'), title: '关于',
-              subtitle: '关于HITA NEXT', divider: true, onTap: () => {
-                this.getUIContext().getRouter().pushUrl({ url: 'pages/AppAboutPage' });
-              } });
-          }
-          .width('100%')
-          .padding({ top: HitaDesign.space2xs, bottom: HitaDesign.space2xs })
-          .backgroundColor(COLOR_CARD)
-          .borderRadius(HitaDesign.cardRadius);
-
+          .alignItems(ItemAlign.Start);
           Blank().height(this.dockPageInset() + HitaDesign.spaceLg);
         }
         .width('100%')
-        // Single source of truth for the tab's horizontal inset: every card,
-        // title and shortcut row below spans this padded content area.
         .padding({ left: HitaDesign.inset, right: HitaDesign.inset })
-        .constraintSize({ maxWidth: HitaDesign.contentMaxWidth });
+        .constraintSize({ maxWidth: this.homeContentLimit() });
       }
       .width('100%')
       .height('100%')
+      .align(Alignment.Top)
       .scrollBar(BarState.Off)
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
       .onDidScroll(() => {
@@ -4730,12 +4666,171 @@ struct Home {
       }
       .width('100%')
       .height(MORE_HEADER_HEIGHT + this.statusBarInset)
-      .padding({ left: 16, right: 16, top: this.statusBarInset })
+      .constraintSize({ maxWidth: this.homeHeaderLimit() })
+      .padding({ left: HitaDesign.inset, right: HitaDesign.inset, top: this.statusBarInset })
       .alignItems(VerticalAlign.Center)
       .hitTestBehavior(HitTestMode.Transparent);
     }
     .width('100%')
     .height('100%');
+  }
+
+  @Builder
+  private moreStudyColumn() {
+    GridCol({ span: 1 }) {
+      Column() {
+        this.userCard();
+
+        Row() {
+          this.moreShortcut({
+            symbol: $r('sys.symbol.calendar'),
+            title: '最近课表',
+            subtitle: this.importing ? '正在准备课表…' :
+              this.recentTimetable === undefined ? '暂无课表' : this.recentTimetable.name,
+            action: () => { void this.openRecentTimetable(); }
+          });
+          Blank().width(HitaDesign.gap);
+          this.moreShortcut({
+            symbol: $r('sys.symbol.doc_plaintext'),
+            title: '课表管理',
+            subtitle: this.timetableCount === 0 ? '暂无课表' : '共 ' + this.timetableCount.toString() + ' 张课表',
+            action: () => {
+              this.getUIContext().getRouter().pushUrl({ url: 'pages/TimetableManagerPage' });
+            }
+          });
+        }
+        .width('100%')
+        .padding({ top: HitaDesign.gap });
+
+        this.moreSectionTitle('课表工具');
+        Column() {
+          this.desktopWidgetSettings();
+          HitaListRow({ symbol: $r('sys.symbol.checkmark_square'), title: '学习待办', subtitle: '课程作业、考试复习与其他待办',
+            divider: true, onTap: () => {
+              this.openAcademicPanel(5);
+            } });
+          HitaListRow({ symbol: $r('sys.symbol.repeat_1'), title: '导入课表',
+            subtitle: this.importing ? '正在从教务系统同步' : '从教务系统同步当前学期', divider: true, onTap: () => {
+              this.openImportTimetableSheet();
+            } });
+          HitaListRow({ symbol: $r('sys.symbol.person_2_fill'), title: '好友课表',
+            subtitle: '分享课表口令，查找共同空闲', divider: true, onTap: () => {
+              this.openAcademicPanel(7);
+            } });
+          HitaListRow({ symbol: $r('sys.symbol.calendar'),
+            title: this.calendarExporting ? '正在同步至手机日历…' : '同步至手机日历',
+            subtitle: this.currentTimetable === undefined ? '暂无课表' : this.currentTimetable.name, divider: true,
+            onTap: () => {
+              this.requestCalendarExport();
+            } });
+        }
+        .width('100%')
+        .padding({ top: HitaDesign.space2xs, bottom: HitaDesign.space2xs })
+        .backgroundColor(COLOR_CARD)
+        .borderRadius(HitaDesign.cardRadius);
+
+        this.moreSectionTitle('教务功能');
+        Column() {
+          HitaListRow({ symbol: $r('sys.symbol.calendar'), title: '考试',
+            subtitle: '查询教务考试或手动添加安排', onTap: () => {
+              this.openAcademicPanel(1);
+            } });
+          HitaListRow({ symbol: $r('sys.symbol.doc_plaintext'), title: '成绩管理',
+            subtitle: '查询成绩、分数分布与学期趋势', divider: true, onTap: () => {
+              this.openAcademicPanel(2);
+            } });
+          HitaListRow({ symbol: $r('sys.symbol.graduationcap'), title: '学分查询',
+            subtitle: '培养方案完成度与分类学分统计', divider: true, onTap: () => {
+              this.openAcademicPanel(3);
+            } });
+          HitaListRow({ symbol: $r('sys.symbol.magnifyingglass'), title: '空教室',
+            subtitle: '查询可用教室与空闲时段', divider: true, onTap: () => {
+              this.openAcademicPanel(4);
+            } });
+        }
+        .width('100%')
+        .padding({ top: HitaDesign.space2xs, bottom: HitaDesign.space2xs })
+        .backgroundColor(COLOR_CARD)
+        .borderRadius(HitaDesign.cardRadius);
+      }
+      .width('100%');
+    }
+  }
+
+  @Builder
+  private moreCampusColumn() {
+    GridCol({ span: 1 }) {
+      Column() {
+        this.moreSectionTitle('校园生活');
+        Column() {
+          HitaListRow({ symbol: $r('sys.symbol.creditcard'), title: '校园卡',
+            disabled: !CampusPortal.canUseCampusCard(this.sessionInfo),
+            subtitle: CampusPortal.canUseCampusCard(this.sessionInfo) ?
+              (this.sessionInfo?.campus === EasCampus.WEIHAI ? '查询校园卡余额' : '查询余额与消费统计') : '请先登录教务系统',
+            onTap: () => {
+              this.getUIContext().getRouter().pushUrl({ url: 'pages/CampusCardPage' });
+            } });
+          HitaListRow({ symbol: $r('sys.symbol.book'), title: '图书馆',
+            subtitle: CampusPortal.library(this.sessionInfo).title,
+            divider: true, onTap: () => {
+              const library = CampusPortal.library(this.sessionInfo);
+              if (library === CampusPortal.weihaiLibrary || library === CampusPortal.benbuLibrary) {
+                this.getUIContext().getRouter().pushUrl({ url: 'pages/CampusLibraryPage',
+                  params: { campus: library === CampusPortal.weihaiLibrary ? EasCampus.WEIHAI : EasCampus.BENBU } });
+                return;
+              }
+              this.getUIContext().getRouter().pushUrl({ url: 'pages/ShenzhenLibraryPage' });
+            } });
+          HitaListRow({ symbol: $r('sys.symbol.folder'), title: '课程资料',
+            subtitle: '按课程名称或课号搜索资料', divider: true, onTap: () => {
+              this.getUIContext().getRouter().pushUrl({
+                url: 'pages/CourseResourcesPage', params: { mode: 'search' }
+              });
+            } });
+        }
+        .width('100%')
+        .padding({ top: HitaDesign.space2xs, bottom: HitaDesign.space2xs })
+        .backgroundColor(COLOR_CARD)
+        .borderRadius(HitaDesign.cardRadius);
+        this.moreSectionTitle('设置');
+        Column() {
+          this.classReminderSettings();
+          this.appearanceSettings();
+          this.assistantDockSettings();
+        }
+        .width('100%')
+        .padding({ top: HitaDesign.space2xs, bottom: HitaDesign.space2xs })
+        .backgroundColor(COLOR_CARD)
+        .borderRadius(HitaDesign.cardRadius);
+
+        this.moreSectionTitle('更多');
+        Column() {
+          HitaListRow({ symbol: $r('sys.symbol.doc_text'), title: '资讯',
+            subtitle: '博客与通知', onTap: () => {
+              this.getUIContext().getRouter().pushUrl({ url: 'pages/NewsPage' });
+            } });
+          HitaListRow({ symbol: $r('sys.symbol.link'), title: '常用入口',
+            subtitle: '校园网站与课程攻略', divider: true, onTap: () => {
+              this.getUIContext().getRouter().pushUrl({ url: 'pages/PortalsPage' });
+            } });
+          HitaListRow({ symbol: $r('sys.symbol.doc_plaintext'), title: '备份与恢复',
+            subtitle: '课表、设置与背景', divider: true, onTap: () => this.openBackupSheet() });
+          HitaListRow({ symbol: $r('sys.symbol.doc_plaintext'), title: '公告',
+            subtitle: '版本更新 · 服务与故障通知', divider: true, onTap: () => {
+              this.getUIContext().getRouter().pushUrl({ url: 'pages/NoticesPage' });
+            } });
+          HitaListRow({ symbol: $r('sys.symbol.info_circle'), title: '关于',
+            subtitle: '关于HITA NEXT', divider: true, onTap: () => {
+              this.getUIContext().getRouter().pushUrl({ url: 'pages/AppAboutPage' });
+            } });
+        }
+        .width('100%')
+        .padding({ top: HitaDesign.space2xs, bottom: HitaDesign.space2xs })
+        .backgroundColor(COLOR_CARD)
+        .borderRadius(HitaDesign.cardRadius);
+      }
+      .width('100%');
+    }
   }
 
   private openDesktopWidgetManager(): void {

@@ -793,7 +793,8 @@ test('only the viewed week widens the axis, and normal or empty weeks restore th
   // Home must use the same week selection for both axis calculation and drawing.
   const home = fs.readFileSync(path.join(root, 'pages/Home.ets'), 'utf8');
   assert.match(home, /const weekEvents: EasEventItem\[\] = eventsOfWeek\(this\.currentTimetable,\s*this\.timetableEvents, this\.timetableWeek\)/);
-  assert.match(home, /TimetableAxis\.forEvents\(this\.currentTimetable, weekEvents\)/);
+  assert.match(home, /TimetableAxis\.forEvents\(this\.currentTimetable, weekEvents,\s*deviceInfo\.deviceType === 'tablet' \? this\.timetableAreaW : 0\)/);
+  assert.match(home, /TimetableAxis\.forEvents\(table, events,\s*deviceInfo\.deviceType === 'tablet' \? this\.timetableAreaW : 0\)/);
 });
 
 test('first and last courses fit at their actual times on compact and tall canvases', () => {
@@ -842,6 +843,88 @@ test('the phone scrolls at the original course scale and unfolding fits the same
   assert.ok(TIMETABLE_GRID_TOP_PADDING + axis.hours() * hour <= cover, 'the final class is reachable');
   assert.equal(axis.canvasHeight(viewport, false), viewport, 'the inner screen can show all hours again');
   assert.equal(axis.canvasHeight(1200, true), 1200, 'the readable minimum never shrinks a larger canvas');
+});
+
+function tabletFixture(width, viewport, minutes = 105, overrides = {}) {
+  const { timetable, events } = fixture();
+  timetable.endTime = timetable.startTime + 7 * 86400000;
+  const course = Object.assign(events[0], {
+    name: '计算机组成原理与系统结构', teacher: '张老师', place: 'A101', to: events[0].from + minutes * 60000
+  }, overrides);
+  const axis = TimetableAxis.forEvents(timetable, [course], width);
+  const height = axis.canvasHeight(viewport, false);
+  const layer = new TimetableCardLayer();
+  const ctx = canvas();
+  const measure = (text, font) => Array.from(text).reduce((sum, ch) =>
+    sum + (ch.charCodeAt(0) < 128 ? 0.55 : 1), 0) * parseInt(font.match(/\d+/)[0]);
+  ctx.measureText = text => ({ width: measure(text, ctx.font) });
+  const labels = drawTimetableWeek(ctx, width, height, timetable, [course], 1, false, axis.hourHeight(height), 0,
+    false, false, '', false, layer, undefined, undefined, false, false, axis);
+  return { card: layer.surfaces[0], axis, height, timetable, course, labels, measure };
+}
+
+test('tablet week fits a full day on wide displays and keeps a readable scroll floor in small windows', () => {
+  for (const [width, viewport, expected] of [[1280, 560, 560], [800, 1080, 1080], [960, 340, 500],
+    [420, 360, 680], [420, 760, 760]]) {
+    const { axis, height, card, timetable, course } = tabletFixture(width, viewport, 45);
+    assert.equal(height, expected);
+    assert.ok(card.titleLines.length && card.place.text.startsWith(course.place));
+    assert.ok(card.titleY - card.titleLineHeight / 2 >= 0);
+    assert.ok(card.titleY + (card.titleLines.length - 0.5) * card.titleLineHeight <= card.place.top);
+    assert.ok(card.place.top + card.place.height <= card.height + 0.0001);
+    close(card.top, TIMETABLE_GRID_TOP_PADDING);
+    close(card.height, axis.hourHeight(height) * 0.75);
+    const x = card.left + card.width / 2, y = card.top + card.height / 2;
+    assert.equal(timetableSlotAt(timetable, [course], 1, axis, width, height, x, y), undefined);
+    const slot = timetableSlotAt(timetable, [course], 1, axis, width, height, x + (width - TIMETABLE_GUTTER_WIDTH) / 7, y);
+    assert.equal(slot.weekday, 2);
+    assert.equal(slot.start, 480);
+    assert.equal(axis.same(TimetableAxis.forEvents(timetable, [course])), false);
+  }
+});
+
+test('wide tablet text is measured, uses larger type and retains course, teacher and room in snapshots', () => {
+  const { card, course, labels, measure } = tabletFixture(1240, 740);
+  assert.equal(card.titleLines.join(''), course.name);
+  assert.match(card.titleFont, /bold 16vp/);
+  assert.equal(card.teacher, course.teacher);
+  assert.equal(card.place.text, course.place);
+  assert.equal(labels.length, 0);
+  assert.ok(card.titleLines.every(line => measure(line, card.titleFont) <= card.place.width));
+  assert.ok(card.titleY + (card.titleLines.length - 0.5) * card.titleLineHeight < card.teacherY);
+  assert.ok(card.teacherY < card.place.top);
+  const ctx = canvas();
+  drawTimetableCardSnapshot(ctx, card, 0);
+  assert.deepEqual(ctx.paints.filter(p => p.method === 'fillText').map(p => p.args[0]),
+    [...card.titleLines, course.teacher, course.place]);
+  const key = card.renderKey();
+  card.teacher = '王老师';
+  assert.notEqual(card.renderKey(), key, 'a changed teacher remounts the material with the new label');
+});
+
+test('tablet lab titles keep the last character with its neighbours and avoid a leading colon', () => {
+  for (const width of [960, 1280]) {
+    const { card, course, measure } = tabletFixture(width, 780, 180, { name: '大学物理实验：光电效应与太阳能电池特性' });
+    assert.equal(card.titleLines.join(''), course.name);
+    assert.ok(card.titleLines.every(line => line.length > 1 && !line.startsWith('：')));
+    assert.ok(card.titleLines.every(line => measure(line, card.titleFont) <= card.place.width));
+  }
+});
+
+test('tablet metadata never displaces a room, creates an unnecessary marquee or displays exam type as a teacher', () => {
+  const short = tabletFixture(1200, 620, 60, { name: '物理' });
+  assert.equal(short.card.place.text, 'A101 · 张老师');
+  assert.equal(short.labels.length, 0);
+  const long = tabletFixture(1200, 620, 60, { name: '物理', place: '大学城国际校区第一教学楼北侧报告厅101' });
+  assert.equal(long.labels.length, 1);
+  assert.equal(long.labels[0].text, long.course.place);
+  assert.equal(long.card.teacher, '');
+  const exam = tabletFixture(1200, 760, 105, { type: 'EXAM', teacher: '期末考试' });
+  assert.equal(exam.card.teacher, '');
+  assert.equal(exam.card.place.text, 'A101');
+  const tiny = tabletFixture(420, 360, 45, { name: '编程与计算机科学导论' });
+  assert.ok(tiny.card.titleLines.at(-1).endsWith('…'));
+  assert.ok(tiny.card.titleLines.every(line => tiny.measure(line, tiny.card.titleFont) <= tiny.card.place.width));
 });
 
 test('consecutive periods form one full-length card with all original IDs even out of order', () => {
