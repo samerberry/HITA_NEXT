@@ -63,10 +63,36 @@ function explicitlyUnsubmitted(row: RainRow): boolean {
   return ['is_submitted', 'submitted', 'is_submit'].some(field => /^(false|no|0|未提交|未交卷)$/i.test(String(row[field])));
 }
 
+function count(value: Object): number {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) return -1;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : -1;
+}
+
+function submissionState(value: Object, work: boolean): boolean | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const state = value as RainRow;
+  if (work) {
+    // 普通作业按题提交。进度中的 0/0、缺项或异常计数不能当作已交。
+    const total = count(state['total']);
+    const done = count(state['done']);
+    if (explicitlyUnsubmitted(state)) return false;
+    if (total > 0 && done >= 0 && done <= total) return done === total;
+  } else {
+    // 测验即使题目全部答完，仍需单独交卷。状态 1、2 仍可作答。
+    const code = count(state['status']);
+    if (code >= 1) return code > 2;
+  }
+  if (hasSubmitted(state)) return true;
+  if (explicitlyUnsubmitted(state)) return false;
+  return undefined;
+}
+
 // 普通作业可以逐题提交。只答了部分题目时，作业还要留在待办里。
 function answered(problem: RainRow): boolean {
   if (!problem['user']) return false;
   const user = object(problem['user']);
+  if (explicitlyUnsubmitted(user)) return false;
   if (hasSubmitted(user)) return true;
   const answers = user['my_answers'];
   if (Array.isArray(answers) && answers.length > 0) return true;
@@ -133,6 +159,9 @@ class RainEntry {
   }
 
   sameWindow(other: RainEntry): boolean {
+    // 不同章节项即使同名同截止，也可能是两份独立作业。只有缺乏明细的重复摘要才沿用标题去重。
+    if (this.kind === 'work' && (this.business || other.business || this.completed || other.completed ||
+      !this.item.checkPending || !other.item.checkPending)) return false;
     if (this.startAt && other.startAt && this.startAt !== other.startAt) return false;
     if (this.item.dueAt === other.item.dueAt) return true;
     // 仅在可匹配待考列表的唯一场次时，才允许章节缺少截止时间。
@@ -189,7 +218,8 @@ function uniqueEntries(source: RainEntry[]): RainEntry[] {
     if (entry.kind === 'exam' && entry.business) {
       entry.item.id = entry.item.courseId + '-exam-' + entry.business;
     }
-    const key = entry.item.courseId + ':' + entry.kind + ':' + (entry.business ? 'b' + entry.business : 'l' + entry.leaf);
+    const key = entry.item.courseId + ':' + entry.kind + ':' + (entry.business ? 'b' + entry.business : 'l' + entry.leaf) +
+      (entry.kind === 'work' ? ':' + entry.startAt + ':' + entry.item.dueAt : '');
     const previous = exact.get(key);
     if (!previous) {
       exact.set(key, entry);
@@ -348,9 +378,8 @@ export class RainClass {
     return root['data'];
   }
 
-  /** 网页「未完成」按章节编号读取学习进度。测验基本信息可能只包含试卷配置。 */
-  private async quizStates(course: RainCourse): Promise<Map<string, boolean>> {
-    const states = new Map<string, boolean>();
+  /** 网页“未完成”按课堂和章节编号读取进度。普通作业和测验共用一次查询，分别解释状态。 */
+  private async leafSchedules(course: RainCourse): Promise<RainRow> {
     const classroom = course.classroom;
     const referer = RainClass.ORIGIN + '/v2/web/studentLog/' + classroom;
     try {
@@ -363,59 +392,76 @@ export class RainClass {
         (sign ? '&sign=' + encodeURIComponent(sign) : '') + '&classroom_id=' + classroom + '&is_h5=true&uv_id=' +
         university + (platform ? '&platform_id=' + platform : '');
       const data = object(await this.get(path, referer, university));
-      const progress = object(data['leaf_schedules']);
-      for (const leaf of Object.keys(progress)) {
-        const value = progress[leaf];
-        if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
-        const state = value as RainRow;
-        // 状态 1、2 仍可作答。已答完所有题目不代表已交卷。
-        const status = state['status'];
-        if (typeof status === 'number' || typeof status === 'string') {
-          const code = Number(status);
-          if (Number.isSafeInteger(code) && code >= 1) states.set(leaf, code > 2);
-        } else if (hasSubmitted(state)) {
-          states.set(leaf, true);
-        } else if (explicitlyUnsubmitted(state)) {
-          states.set(leaf, false);
-        }
-      }
+      return object(data['leaf_schedules']);
     } catch (error) {
-      // 没有学习进度的课堂仍可通过测验详情确认交卷。限流、取消和失效会话由调用方处理。
+      // 没有学习进度的课堂仍可通过明细核对。限流、取消和失效会话由调用方处理。
       if (error instanceof HomeworkFailure && ['auth', 'cancel', 'limit'].includes(error.reason)) throw error;
+      return {};
     }
-    return states;
   }
 
-  private async checkPending(entries: RainEntry[], courses: RainCourse[], now: number): Promise<void> {
-    const active = entries.filter(entry => !entry.completed && (!entry.item.dueAt || entry.item.dueAt > now));
+  private static workOffset: number = 0;
+
+  private static checkOrder(entries: RainEntry[], now: number): RainEntry[] {
+    const active = entries.filter(entry => !entry.completed && !entry.expired(now));
     // 考试章节在交卷后仍会保留到截止日，必须逐场核对。普通作业的逐题检查放在最后。
     active.sort((a: RainEntry, b: RainEntry): number => {
       if (a.kind === 'work' && b.kind !== 'work') return 1;
       if (a.kind !== 'work' && b.kind === 'work') return -1;
+      const lateA = a.item.dueAt > 0 && a.item.dueAt <= now;
+      const lateB = b.item.dueAt > 0 && b.item.dueAt <= now;
+      if (lateA !== lateB) return lateA ? 1 : -1;
+      if (lateA) return b.item.dueAt - a.item.dueAt;
       return (a.item.dueAt || Number.MAX_SAFE_INTEGER) - (b.item.dueAt || Number.MAX_SAFE_INTEGER);
     });
+    const first = active.findIndex(entry => entry.kind === 'work');
+    if (first < 0 || active.length - first <= MAX_WORK_CHECKS) return active;
+    // 始终优先核对最近截止的一半，其余名额轮换，避免进度不可用时一直漏掉后面的作业。
+    // 进程内只保留偏移量，不记录账号、作业和答题内容。
+    const step = Math.floor(MAX_WORK_CHECKS / 2);
+    const start = first + step;
+    const size = active.length - start;
+    const split = start + RainClass.workOffset % size;
+    RainClass.workOffset = (RainClass.workOffset + step) % size;
+    return active.slice(0, start).concat(active.slice(split), active.slice(start, split));
+  }
+
+  private async checkPending(entries: RainEntry[], courses: RainCourse[], now: number): Promise<void> {
+    const active = RainClass.checkOrder(entries, now);
     const checked = new Map<string, RainEntry>();
-    const statesByClass = new Map<string, Map<string, boolean>>();
+    const byClass = new Map<string, RainEntry[]>();
+    for (const entry of active) {
+      if (entry.kind === 'exam') continue;
+      const group = byClass.get(entry.item.courseId) ?? [];
+      group.push(entry);
+      byClass.set(entry.item.courseId, group);
+    }
+    let workCourses = 0;
     let work = 0;
     let networkErrors = 0;
     for (const entry of active) {
       try {
-        if (entry.kind === 'quiz') {
-          const classroom = entry.item.courseId;
-          if (!statesByClass.has(classroom)) {
-            const course = courses.find(item => item.classroom === classroom);
-            const states = course?.university ? await this.quizStates(course) : new Map<string, boolean>();
-            statesByClass.set(classroom, states);
-          }
-          const submitted = statesByClass.get(classroom)?.get(entry.leaf);
-          if (submitted !== undefined) {
-            entry.completed = submitted;
-            entry.item.checkPending = false;
+        const classroom = entry.item.courseId;
+        const group = byClass.get(classroom);
+        if (entry.kind !== 'exam' && group) {
+          byClass.delete(classroom);
+          const course = courses.find(item => item.classroom === classroom);
+          if (course?.university && (entry.kind === 'quiz' || workCourses < MAX_WORK_CHECKS)) {
+            if (entry.kind === 'work') workCourses++;
+            // 一次应用整门课的进度，避免首项明细限流后丢失其余已知结果。
+            const states = await this.leafSchedules(course);
+            for (const target of group) {
+              const submitted = submissionState(states[target.leaf], target.kind === 'work');
+              if (submitted === undefined) continue;
+              target.completed = submitted;
+              target.item.checkPending = false;
+            }
           }
         }
         if (entry.kind === 'work') {
-          if (work++ >= MAX_WORK_CHECKS) break;
-          entry.completed = await this.fullySubmitted(entry);
+          if (!entry.item.checkPending || work >= MAX_WORK_CHECKS) continue;
+          work++;
+          entry.completed = await this.fullySubmitted(entry, checked);
         } else if (!entry.completed) {
           await this.checkAssessment(entry, checked);
         }
@@ -434,7 +480,7 @@ export class RainClass {
     const classroom = entry.item.courseId;
     const detail = object(await this.get('/mooc-api/v1/lms/learn/leaf_info/' + classroom + '/' + entry.leaf +
       '/?classroom_id=' + classroom));
-    const info = object(detail['content_info']);
+    const info: RainRow = detail['content_info'] ? object(detail['content_info']) : {};
     entry.business = id(info['leaf_type_id']) || id(info['courseware_id']);
     return detail;
   }
@@ -471,12 +517,28 @@ export class RainClass {
     checked.set(key, entry);
   }
 
-  private async fullySubmitted(entry: RainEntry): Promise<boolean> {
+  private async fullySubmitted(entry: RainEntry, checked: Map<string, RainEntry>): Promise<boolean> {
     const detail = await this.leafInfo(entry);
+    if (explicitlyUnsubmitted(detail)) {
+      entry.item.checkPending = false;
+      return false;
+    }
+    if (hasSubmitted(detail)) return true;
     const exercise = entry.business;
     const sku = id(detail['sku_id']);
     if (!exercise || !sku) return false;
+    const key = 'work:' + entry.item.courseId + ':' + exercise + ':' + sku + ':' + entry.startAt + ':' + entry.item.dueAt;
+    const previous = checked.get(key);
+    if (previous) {
+      entry.item.checkPending = previous.item.checkPending;
+      return previous.completed;
+    }
     const result = object(await this.get('/mooc-api/v1/lms/exercise/get_exercise_list/' + exercise + '/' + sku + '/'));
+    checked.set(key, entry);
+    if (explicitlyUnsubmitted(result)) {
+      entry.item.checkPending = false;
+      return false;
+    }
     if (hasSubmitted(result)) return true;
     const problems = rows(result['problems']);
     if (problems.length > 0) entry.item.checkPending = false;

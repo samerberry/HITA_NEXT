@@ -65,6 +65,19 @@ function fixture() {
   return Object.assign(state, { db, read: (id = 'fall') => StudyPlanData.load(db, id, now) });
 }
 
+test('自习推荐避开已安排的复习，完成后释放，其他课表绑定的作业不混入学习目标', async () => {
+  const s = fixture();
+  s.events.push(event(E.EXAM, '考试', time(0, 15), time(0, 17)));
+  const review = Object.assign(revision('梳理知识点', time(0, 9)), { reviewMinutes: 60 });
+  s.tasks.push(review, task('外校的作业', time(0, 16), { platform: 'rain', platformCourseLink: { timetableId: 'other' } }));
+  const before = await s.read();
+  assert.ok(!before.goals.some(goal => goal.title.includes('外校')));
+  assert.equal(before.suggest(now, 60, P.MORNING, before.goals[0])[0].from, time(0, 9, 10));
+  review.completedAt = now;
+  const after = await s.read();
+  assert.equal(after.suggest(now, 60, P.MORNING, after.goals[0])[0].from, time(0, 8));
+});
+
 test('浏览下个学期时按每个建议的实际日期归属，忽略其他校区及被替换的旧课次', async () => {
   const s = fixture();
   s.events.push(event(E.CLASS, '其他校区', time(0, 8), time(0, 12), 'other'),

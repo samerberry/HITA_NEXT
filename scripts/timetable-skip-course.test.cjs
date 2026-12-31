@@ -42,6 +42,7 @@ function harness() {
   const panCancel = home.match(/\.onActionCancel\(\(\) => \{\n(\s*if \(!this\.timetableAnimating\)[\s\S]*?)\n            \}\)/)[1];
   const code = `class Home {
     pageVisible = true; currentTab = 1; timetableWeek = 6;
+    paneWidth() { return 0; }
     currentTimetable = { id: 'table' };
     skippingCourse = false; courseSkipAnimating = false;
     courseSheetOpen = true; activeSheetVisible = true; courseColorEditing = false;
@@ -264,6 +265,27 @@ test('material clicks open courses and exams by identity without depending on sc
     assert.equal(page.activeSheetVisible, true);
     assert.equal(page.selectedCourse, expected);
   }
+});
+
+test('dual-pane clicks switch the preview, preserve explicit details and reject stale cards', () => {
+  const { page, course, exam } = harness();
+  page.activeSheetVisible = false;
+  page.courseSheetOpen = false;
+  page.paneWidth = () => 320;
+  page.timetableCardSurfaces.push({ key: 'exam-card', eventIds: ['exam'] });
+  page.openCourseCard('card');
+  assert.equal(page.paneCourse, course);
+  page.openCourseCard('exam-card');
+  assert.equal(page.paneCourse, exam);
+  assert.equal(page.panePickedId, exam.id);
+  assert.equal(page.activeSheetVisible, false);
+  page.currentTimetable = { id: 'changed' };
+  page.openCourseCard('card');
+  assert.equal(page.paneCourse, exam);
+  page.currentTimetable = { id: 'table' };
+  page.openEventDetail(exam.id);
+  assert.equal(page.courseSheetOpen, true);
+  assert.equal(page.selectedCourse, exam);
 });
 
 test('bubbling a material click into the grid does not replace or reopen the active detail sheet', () => {

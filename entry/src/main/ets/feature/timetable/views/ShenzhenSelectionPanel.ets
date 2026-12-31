@@ -18,12 +18,15 @@ import { EasUserMessages } from '../../eas/EasUserMessages';
 import { EmptyClassroomDisplay } from '../../eas/classroom/EmptyClassroomDisplay';
 import { EasAcademicCalendar } from '../../eas/data/EasAcademicCalendar';
 import { ShenzhenSelectionPreview } from '../../eas/data/ShenzhenSelectionPreview';
+import { ShenzhenSelectionPool } from '../../eas/data/ShenzhenCourseCatalog';
+import { ShenzhenLocalPlan, ShenzhenPlanTerm } from '../../eas/data/ShenzhenLocalPlan';
 import { ShenzhenSelectionSync } from '../../eas/data/ShenzhenSelectionSync';
 import { ShenzhenSelectedCourse } from '../../eas/data/ShenzhenWebTimetableParser';
 import { EasTermItem } from '../../eas/model/EasModels';
 import { CourseModeSegment } from './CourseModeSegment';
 import { CourseTextPickerDialog } from './CourseTextPickerDialog';
 import { SelectionWeekGrid } from './SelectionWeekGrid';
+import { ShenzhenSimulationPanel } from './ShenzhenSimulationPanel';
 
 const SWITCH_MS: number = 220;
 const TOOLBAR_HEIGHT: number = HitaDesign.minTouchTarget + HitaDesign.spaceXs;
@@ -31,6 +34,13 @@ const MODE_WIDTH: number = HitaDesign.compactControlHeight * 4;
 
 @Component
 export struct ShenzhenSelectionPanel {
+  @Prop simulationOnly: boolean = false;
+  onBackReady: (handler: () => boolean) => void = () => {};
+  @State private simulating: boolean = false;
+  private simulationBack: (() => boolean) | undefined = undefined;
+  private pools: ShenzhenSelectionPool[] = [];
+  private localTerms: ShenzhenPlanTerm[] = [];
+  @State private localIndex: number = 0;
   @Prop timetableId: string = '';
   @Prop @Watch('load') selectedTerm: EasTermItem | undefined = undefined;
   @Prop selectedStartTime: number = 0;
@@ -55,7 +65,16 @@ export struct ShenzhenSelectionPanel {
   private picker: CustomDialogController | undefined = undefined;
 
   aboutToAppear(): void {
+    this.onBackReady((): boolean => this.backFromSimulation());
     void this.load();
+  }
+
+  private backFromSimulation(): boolean {
+    if (this.simulationBack?.()) return true;
+    if (!this.simulating) return false;
+    this.simulationBack = undefined;
+    this.simulating = false;
+    return true;
   }
 
   aboutToDisappear(): void {
@@ -95,6 +114,9 @@ export struct ShenzhenSelectionPanel {
     this.picker?.close();
     this.picker = undefined;
     this.loading = true;
+    this.simulating = false;
+    this.simulationBack = undefined;
+    this.pools = [];
     this.targetWeek = 0;
     this.error = '';
     this.term = undefined;
@@ -109,6 +131,10 @@ export struct ShenzhenSelectionPanel {
         return;
       }
       this.session = session;
+      if (this.simulationOnly) {
+        await this.openLocal(request);
+        return;
+      }
       const provider = new EasDataProvider(new EasApiClient());
       const term = this.selectedTerm;
       if (!term || !term.yearCode || !term.termCode) {
@@ -118,7 +144,7 @@ export struct ShenzhenSelectionPanel {
       this.term = term;
       // 沿用导入页确定的学期、校历和作息，保留用户在导入前所做的调整。
       const start = EasAcademicCalendar.matchesTerm(this.selectedStartTime, term) ? this.selectedStartTime : undefined;
-      const courses = await provider.getShenzhenSelection(session, term);
+      const courses = await provider.getShenzhenSelection(session, term, this.pools);
       if (!this.active(request) || courses.length === 0) return;
       const result = ShenzhenSelectionPreview.build(courses, start, this.selectedSchedule);
       this.preview = result;
@@ -128,6 +154,33 @@ export struct ShenzhenSelectionPanel {
       if (this.active(request)) {
         this.error = EasUserMessages.fromError(e instanceof Error ? e.message : '', '暂时无法获取选课数据，请稍后重试');
       }
+    } finally {
+      if (this.active(request)) this.loading = false;
+    }
+  }
+
+  private async openLocal(request: number): Promise<void> {
+    const tables = await ShenzhenLocalPlan.tables(this.getUIContext().getHostContext() as common.Context);
+    if (!this.active(request)) return;
+    this.localTerms = ShenzhenLocalPlan.terms(tables, this.timetableId, this.selectedTerm);
+    await this.selectLocalTerm(0);
+  }
+
+  private async selectLocalTerm(index: number): Promise<void> {
+    const option = this.localTerms[index];
+    if (!option || !this.visible || !this.session) return;
+    const request = ++this.generation;
+    this.loading = true;
+    this.error = '';
+    this.localIndex = index;
+    this.term = option.term;
+    this.preview = new ShenzhenSelectionPreview();
+    this.simulationBack = undefined;
+    try {
+      const courses = await ShenzhenLocalPlan.read(option);
+      if (this.active(request)) this.preview = ShenzhenSelectionPreview.build(courses, option.start, option.schedule);
+    } catch (_) {
+      if (this.active(request)) this.error = '暂时无法读取本机课程';
     } finally {
       if (this.active(request)) this.loading = false;
     }
@@ -158,6 +211,7 @@ export struct ShenzhenSelectionPanel {
 
   private async sync(): Promise<void> {
     const term = this.term;
+    if (this.simulating || this.simulationOnly) return;
     if (!this.visible || this.syncing || this.loading || !term || !this.preview.events.length) return;
     const request = this.generation;
     const id = this.timetableId;
@@ -265,9 +319,15 @@ export struct ShenzhenSelectionPanel {
           Row({ space: HitaDesign.spaceXs }) {
             HeaderBackButton({ onBack: () => { if (!this.syncing) this.onClose(); } })
             Column() {
-              Text('选课预览').fontSize(HitaDesign.title).fontWeight(FontWeight.Medium)
-                .minFontSize(HitaDesign.body).maxFontSize(HitaDesign.title)
-                .fontColor(HitaColors.onSurface).maxLines(1)
+              if (this.simulationOnly) {
+                Text('选课模拟').fontSize(HitaDesign.title).fontWeight(FontWeight.Medium)
+                  .minFontSize(HitaDesign.body).maxFontSize(HitaDesign.title)
+                  .fontColor(HitaColors.onSurface).maxLines(1)
+              } else {
+                Text('选课预览').fontSize(HitaDesign.title).fontWeight(FontWeight.Medium)
+                  .minFontSize(HitaDesign.body).maxFontSize(HitaDesign.title)
+                  .fontColor(HitaColors.onSurface).maxLines(1)
+              }
               if (this.term) {
                 Text(EmptyClassroomDisplay.termName(this.term)).fontSize(HitaDesign.label)
                   .fontColor(HitaColors.onSurfaceVariant).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -300,6 +360,8 @@ export struct ShenzhenSelectionPanel {
             .transition(TransitionEffect.OPACITY)
         }
         Blank()
+        HeaderActionButton({ label: '选课模拟', disabled: this.syncing,
+          materialEnabled: CompatibleSheetMaterial.isEnabled(), onTap: () => { this.simulating = true; } })
         HeaderActionButton({ label: this.syncing ? '正在同步…' : '同步到时间表',
           disabled: this.syncing || !this.preview.events.length, materialEnabled: CompatibleSheetMaterial.isEnabled(),
           onTap: () => { void this.sync(); } })
@@ -366,10 +428,18 @@ export struct ShenzhenSelectionPanel {
     Column({ space: HitaDesign.spaceMd }) {
       if (this.loading) {
         LoadingProgress().width(HitaDesign.iconXl).height(HitaDesign.iconXl).color(HitaColors.primary)
-        Text('正在读取已选课程…').fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+        Text(this.simulationOnly ? '正在读取本机课程…' : '正在读取已选课程…')
+          .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
       } else {
         Text(this.error || '该学期暂无已选课程').fontSize(HitaDesign.body)
           .fontColor(HitaColors.onSurfaceVariant).textAlign(TextAlign.Center)
+        if (this.term && this.session) {
+          ImmersiveHeader({ barHeight: HitaDesign.minTouchTarget }) {
+            Row() {
+              HeaderActionButton({ label: '选课模拟', onTap: () => { this.simulating = true; } })
+            }.height(HitaDesign.minTouchTarget).width('100%').justifyContent(FlexAlign.Center)
+          }
+        }
         if (this.error) {
           ImmersiveHeader({ barHeight: HitaDesign.minTouchTarget }) {
             Row() {
@@ -382,7 +452,8 @@ export struct ShenzhenSelectionPanel {
     .transition(TransitionEffect.OPACITY.animation({ duration: 160, curve: Curve.EaseOut }))
   }
 
-  build() {
+  @Builder
+  private selectedCoursesView() {
     Column() {
       this.header()
       if (!this.loading && !this.error && this.preview.courses.length > 0) {
@@ -418,5 +489,24 @@ export struct ShenzhenSelectionPanel {
     }
     .width('100%').height('100%')
     .backgroundColor(CompatibleSheetMaterial.bodyColor($r('app.color.hita_page')))
+  }
+
+  build() {
+    if ((this.simulationOnly || this.simulating) && !this.loading && this.term && this.session) {
+      ForEach([this.localIndex], (index: number) => {
+        ShenzhenSimulationPanel({
+          visible: this.visible, term: this.term!, session: this.session!, selected: this.preview.courses,
+          start: this.simulationOnly ? this.localTerms[index].start : this.selectedStartTime,
+          schedule: this.simulationOnly ? this.localTerms[index].schedule : this.selectedSchedule,
+          pools: this.pools, localTerms: this.localTerms, localIndex: index,
+          onSelectTerm: (next: number) => { void this.selectLocalTerm(next); },
+          selectedUnavailable: !!this.error,
+          onBackReady: (handler: () => boolean) => { this.simulationBack = handler; },
+          onClose: () => this.onClose()
+        })
+      }, (index: number) => index.toString())
+    } else {
+      this.selectedCoursesView()
+    }
   }
 }

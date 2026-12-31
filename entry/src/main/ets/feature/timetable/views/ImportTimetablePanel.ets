@@ -26,7 +26,7 @@ import { EasWebLoginController } from '../../eas/webLogin/EasWebLoginController'
 import { hostOf, pathOf } from '../../eas/webLogin/EasWebLoginProbe';
 import { EasUserMessages } from '../../eas/EasUserMessages';
 import { EasImportResult, EasReimportConfirm, EasTermStartResult, EasTimetableImporter } from '../../eas/EasTimetableImporter';
-import { TimetableChangeGroup } from '../data/TimetableUpdateDiff';
+import { TimetableConflict } from '../data/TimetableUpdateDiff';
 import { TimetableUpdateDialog } from './TimetableUpdateDialog';
 import { ShenzhenSelectionPanel } from './ShenzhenSelectionPanel';
 import { WeihaiPhysicsPanel } from './WeihaiPhysicsPanel';
@@ -70,6 +70,8 @@ export struct ImportTimetablePanel {
   onImported: () => void = () => {};
   onSynced: () => void = () => {};
   @State private subview: string = '';
+  private selectionBack: (() => boolean) | undefined = undefined;
+  private simulationHint: EasTermItem | undefined = undefined;
   @State terms: EasTermItem[] = [];
   @State selectedTermIndex: number = -1;
   @State startTime: number = 0;
@@ -272,10 +274,18 @@ export struct ImportTimetablePanel {
       this.selectedTerm() !== undefined && ShenzhenSelectionPreview.canPreview(this.startTime);
   }
 
+  private canSimulateSelection(): boolean {
+    return this.session?.campus === EasCampus.SHENZHEN && !this.session.demoMode && !this.canPreviewSelection();
+  }
+
   private openSubview(): void {
     if (!this.visible || this.importing || this.closeTimer >= 0 || this.subview) return;
     if (this.canImportExperiments()) this.subview = 'experiments';
     else if (this.canPreviewSelection()) this.subview = 'selection';
+    else if (this.canSimulateSelection()) {
+      this.simulationHint = this.loading ? undefined : this.selectedTerm();
+      this.subview = 'simulation';
+    }
   }
 
   private setBusy(busy: boolean): void {
@@ -287,6 +297,8 @@ export struct ImportTimetablePanel {
   private handleBack(): boolean {
     if (!this.visible || this.importing) return true;
     if (this.subview) {
+      if (this.selectionBack?.()) return true;
+      this.selectionBack = undefined;
       this.subview = '';
       return true;
     }
@@ -409,7 +421,7 @@ export struct ImportTimetablePanel {
     try {
       const ctx: common.Context = this.getUIContext().getHostContext() as common.Context;
       const confirm: EasReimportConfirm = {
-        updateEdited: (changes: TimetableChangeGroup[]): Promise<boolean> => this.askUpdateEdited(changes),
+        updateEdited: (conflicts: TimetableConflict[]): Promise<string[]> => this.askUpdateEdited(conflicts),
         replaceAll: (reason: string): Promise<boolean> => this.askReplaceAll(reason)
       };
       const result: EasImportResult = await EasTimetableImporter.importCurrent(ctx,
@@ -676,7 +688,7 @@ export struct ImportTimetablePanel {
           this.setBusy(true);
           const ctx: common.Context = this.getUIContext().getHostContext() as common.Context;
           const confirm: EasReimportConfirm = {
-            updateEdited: (changes: TimetableChangeGroup[]): Promise<boolean> => this.askUpdateEdited(changes),
+            updateEdited: (conflicts: TimetableConflict[]): Promise<string[]> => this.askUpdateEdited(conflicts),
             replaceAll: (reason: string): Promise<boolean> => this.askReplaceAll(reason)
           };
           const result: EasImportResult = await EasTimetableImporter.importBenbuGraduateWebCourses(
@@ -722,11 +734,11 @@ export struct ImportTimetablePanel {
     }
   }
 
-  /** 列出用户改过、和教务不同的课，问要不要换成教务版本；返回键关闭按保留处理。 */
-  private askUpdateEdited(changes: TimetableChangeGroup[]): Promise<boolean> {
-    return new Promise<boolean>((resolve) => {
+  /** 与自动检查共用逐项核对界面，返回键关闭时保留本地改动。 */
+  private askUpdateEdited(conflicts: TimetableConflict[]): Promise<string[]> {
+    return new Promise<string[]>((resolve) => {
       let settled: boolean = false;
-      const finish = (value: boolean): void => {
+      const finish = (value: string[]): void => {
         if (!settled) {
           settled = true;
           resolve(value);
@@ -734,20 +746,20 @@ export struct ImportTimetablePanel {
       };
       this.editedDialog = new CustomDialogController({
         builder: TimetableUpdateDialog({
-          changes: changes,
-          title: '这些课你改过',
-          applyLabel: '改成教务版本',
+          conflicts: conflicts,
+          title: '核对本地修改',
+          applyLabel: '采用所选',
           busyLabel: '处理中',
-          dismissLabel: '保留我的修改',
-          onApply: async () => {
-            finish(true);
+          dismissLabel: '保留本地',
+          onApply: async (selected: string[]) => {
+            finish(selected);
           },
           onDismiss: async () => {
-            finish(false);
+            finish([]);
           }
         }),
         cancel: () => {
-          finish(false);
+          finish([]);
         },
         customStyle: true,
         autoCancel: false,
@@ -787,8 +799,16 @@ export struct ImportTimetablePanel {
           onClose: () => { this.handleBack(); },
           onSynced: () => this.onSynced()
         }).width('100%').height('100%');
+      } else if (this.subview === 'simulation') {
+        ShenzhenSelectionPanel({
+          simulationOnly: true, visible: this.visible, timetableId: this.timetableId,
+          selectedTerm: this.simulationHint,
+          onBackReady: (handler: () => boolean) => { this.selectionBack = handler; },
+          onClose: () => { this.handleBack(); }
+        }).width('100%').height('100%');
       } else if (this.subview === 'selection') {
         ShenzhenSelectionPanel({
+          onBackReady: (handler: () => boolean) => { this.selectionBack = handler; },
           visible: this.visible,
           timetableId: this.timetableId,
           selectedTerm: this.selectedTerm(),
@@ -967,6 +987,11 @@ export struct ImportTimetablePanel {
                 .margin({ left: HitaDesign.spaceXs });
             } else if (this.canPreviewSelection()) {
               HeaderActionButton({ label: '选课预览', disabled: this.importing,
+                materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(),
+                onTap: () => this.openSubview() })
+                .margin({ left: HitaDesign.spaceXs });
+            } else if (this.canSimulateSelection()) {
+              HeaderActionButton({ label: '选课模拟', disabled: this.importing,
                 materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(),
                 onTap: () => this.openSubview() })
                 .margin({ left: HitaDesign.spaceXs });

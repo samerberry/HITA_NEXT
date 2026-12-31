@@ -65,7 +65,8 @@ export struct HomeworkManager {
     this.rows = this.tasks.filter(task => {
       if (this.platform && task.platform !== this.platform) return false;
       if (this.view === HomeworkView.PENDING && !task.platformCheckPending) return false;
-      const text = [task.title, task.courseName, task.platformKind, platformName(task.platform)]
+      const text = [task.title, task.courseName, task.platformCourseLink?.subjectName ?? '',
+        task.platformCourseLink?.subjectCode ?? '', task.platformKind, platformName(task.platform)]
         .join(' ').normalize('NFKC').toLowerCase();
       return words.every(word => text.includes(word));
     });

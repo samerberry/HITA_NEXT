@@ -4,6 +4,7 @@ import { liveViewManager } from '@kit.LiveViewKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EasEventItem, EasEventType } from '../../../common/model/timetable/TimetableModels';
 import { EasTimeTools } from '../../../common/util/EasTimeTools';
+import { courseLiveEnd, EXAM_LIVE_ENABLED } from './ReminderLivePlan';
 import { TimetableLiveCard } from './TimetableLiveCard';
 
 // Stable across process restarts.
@@ -15,7 +16,9 @@ export class ReminderLiveView {
 
   static async reconcile(context: common.Context, id: number, event?: EasEventItem): Promise<void> {
     const now = Date.now();
-    if (event === undefined || now >= event.to) {
+    const exam = event?.type === EasEventType.EXAM;
+    const end = !event ? 0 : (exam ? event.to : courseLiveEnd(event.from, event.to));
+    if (event === undefined || (exam ? !EXAM_LIVE_ENABLED : event.type !== EasEventType.CLASS) || now >= end) {
       if (ReminderLiveView.applied.get(id) === '') return;
       try {
         const active = await liveViewManager.getActiveLiveView(id);
@@ -32,8 +35,7 @@ export class ReminderLiveView {
       return;
     }
     const before = now < event.from;
-    const boundary = before ? event.from : event.to;
-    const exam = event.type === EasEventType.EXAM;
+    const boundary = before ? event.from : end;
     const minutes = exam ? Math.ceil((boundary - now) / 60000) : 0;
     const revision = JSON.stringify([event.timetableId, event.id, event.from.toString(), event.to.toString(),
       event.name, event.place, before.toString(), minutes.toString()]);
@@ -52,9 +54,12 @@ export class ReminderLiveView {
       return;
     }
     const card = new TimetableLiveCard(before, exam, name, place,
-      EasTimeTools.printTime(event.from), EasTimeTools.printTime(event.to), boundary - at);
+      EasTimeTools.printTime(event.from), exam ? EasTimeTools.printTime(event.to) : '', boundary - at);
     const payload = card.liveView(context, action, id);
-    payload.liveViewData.primary.aliveTime = Math.min(28800, Math.max(15, Math.ceil((event.to - at) / 1000)));
+    // HarmonyOS rounds lifetimes below 15 s up to 15 s. Never extend a late course past its cutoff.
+    const aliveSeconds = Math.floor((end - at) / 1000);
+    if (!exam && aliveSeconds < 15) return ReminderLiveView.reconcile(context, id);
+    payload.liveViewData.primary.aliveTime = Math.min(28800, Math.max(15, aliveSeconds));
     // Create first for new occurrences. On process restart the system may already own this ID.
     let create = !ReminderLiveView.applied.get(id);
     let result: liveViewManager.LiveViewResult;
@@ -66,6 +71,11 @@ export class ReminderLiveView {
         throw new Error((create ? 'start' : 'update') + ': ' + String(code));
       }
       create = !create;
+      const retryAt = Date.now();
+      if (retryAt >= boundary) return ReminderLiveView.reconcile(context, id, event);
+      const retrySeconds = Math.floor((end - retryAt) / 1000);
+      if (!exam && retrySeconds < 15) return ReminderLiveView.reconcile(context, id);
+      payload.liveViewData.primary.aliveTime = Math.min(28800, Math.max(15, retrySeconds));
       try {
         result = create ? await liveViewManager.startLiveView(payload) : await liveViewManager.updateLiveView(payload);
       } catch (retryError) {

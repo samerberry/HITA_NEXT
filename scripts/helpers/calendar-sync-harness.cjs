@@ -98,9 +98,11 @@ function harness() {
       agentCalls.push(['cancel', id]); agentRows.delete(id);
     }
   };
-  Object.assign(state, { lastAgentId: 0, api: 26, notifications: true, live: new Map(), jobs: new Map(), liveCalls: [] });
+  Object.assign(state, { lastAgentId: 0, api: 26, notifications: true, live: new Map(), jobs: new Map(), liveCalls: [],
+    tokenCalls: 0, liveRequests: [], debug: false });
   const liveManager = {
     CapsuleType: { CAPSULE_TYPE_TIMER: 2, CAPSULE_TYPE_TEXT: 1 }, LayoutType: { LAYOUT_TYPE_DEFAULT: 0 },
+    ExtensionType: { EXTENSION_TYPE_PIC: 3 },
     async getActiveLiveView(id) {
       if (!state.live.has(id)) throw Object.assign(new Error('missing'), { code: 1003500009 });
       return state.live.get(id);
@@ -128,13 +130,15 @@ function harness() {
     const mod = { exports: {} };
     cache.set(file, mod);
     const platform = name => {
+      if (name === 'BuildProfile') return { get DEBUG() { return state.debug; } };
       if (name.endsWith('/theme/HitaColors')) return { HitaColors: { liveCapsule: { id: 1 } } };
       if (name.endsWith('/db/RdbHelper')) return { RdbHelper: { getInstance: () => rdb } };
       if (name === '@kit.ArkData') return { preferences: { getPreferences: async (ctx, options) => {
         if (!prefs.has(options.name)) prefs.set(options.name, new Map());
         const values = prefs.get(options.name);
         return { get: async (key, fallback) => values.has(key) ? values.get(key) : fallback,
-          put: async (key, value) => values.set(key, value), flush: async () => {} };
+          put: async (key, value) => values.set(key, value), flush: async () => {},
+          getAll: async () => Object.fromEntries(values), delete: async key => values.delete(key) };
       } } };
       if (name === '@kit.LiveViewKit') return { liveViewManager: liveManager };
       if (name === '@kit.BackgroundTasksKit') return { reminderAgentManager: agent, workScheduler: {
@@ -163,7 +167,27 @@ function harness() {
         }
       }) } };
       if (name === '@kit.PerformanceAnalysisKit') return { hilog: { info() {}, warn() {}, error() {} } };
-      if (name === '@kit.PushKit') return { pushService: { getToken: async () => '' } };
+      if (name === '@kit.PushKit') return { pushService: {
+        getToken: async () => {
+          state.tokenCalls++;
+          if (state.pushError) throw state.pushError;
+          return 'fixture-token';
+        },
+        receiveMessage: (kind, ability, callback) => { state.pushCallback = callback; }
+      } };
+      if (name === '@kit.ArkTS') return { buffer: Buffer };
+      if (name === '@kit.CryptoArchitectureKit') return { cryptoFramework: { createRandom: () => ({
+        generateRandomSync: size => ({ data: Buffer.alloc(size, 42) })
+      }) } };
+      if (name === '@kit.NetworkKit') return { http: { RequestMethod: { POST: 'POST' }, HttpDataType: { STRING: 0 },
+        createHttp: () => ({ destroy() {}, async request(url, options) {
+          const data = JSON.parse(options.extraData);
+          state.liveRequests.push({ url, data, redirects: options.maxRedirects });
+          if (state.liveTransport) return state.liveTransport(url, options);
+          const code = state.liveReply ? await state.liveReply(data) : data.action ? 'registered' : 'saved';
+          return { result: JSON.stringify({ code }), responseCode: code === 'scene_unavailable' ? 422 : 200 };
+        } })
+      } };
       if (name.startsWith('@kit.')) return {};
       return load(path.resolve(path.dirname(file), name + '.ets'));
     };

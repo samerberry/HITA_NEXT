@@ -7,19 +7,21 @@ const ts = require('typescript');
 const root = path.resolve(__dirname, '../entry/src/main/ets');
 const read = file => fs.readFileSync(path.resolve(root, file), 'utf8');
 const cache = new Map();
+const simulationPreferences = {};
 function load(file) {
   file = path.resolve(root, file);
   if (cache.has(file)) return cache.get(file).exports;
   let source = read(file);
-  if (file.endsWith('ShenzhenSelectionPanel.ets')) {
+  if (file.endsWith('ShenzhenSelectionPanel.ets') || file.endsWith('ShenzhenSimulationPanel.ets')) {
     source = source.slice(0, source.indexOf('  @Builder')) + '}';
     source = source.replace(/^@(Entry|Component)\r?\n/gm, '')
       .replace(/@(State|Prop|StorageProp|Watch)(\([^)]*\))?\s+/g, '')
-      .replace('struct ShenzhenSelectionPanel', 'class ShenzhenSelectionPanel');
+      .replace(/struct Shenzhen(Selection|Simulation)Panel/, 'class Shenzhen$1Panel');
   }
   const mod = { exports: {} };
   cache.set(file, mod);
   const req = name => {
+    if (name === '@kit.ArkData') return { preferences: simulationPreferences };
     if (name === '@kit.PerformanceAnalysisKit') return { hilog: { info() {}, warn() {}, error() {} } };
     if (name.endsWith('/CourseTextPickerDialog')) return {};
     if (name.endsWith('/common/theme/HitaDesign')) return load('common/theme/HitaDesign.ets');
@@ -44,6 +46,12 @@ const { EasSessionStore } = load('feature/eas/EasSessionStore.ets');
 const { EasTimePeriodInDay: Period, EasTimetable, EasEventType } = load('common/model/timetable/TimetableModels.ets');
 const { timetableEventSpan, eventsOfWeek } = load('feature/timetable/views/TimetableWeekDraw.ets');
 const { ShenzhenSelectionPanel: Page } = load('feature/timetable/views/ShenzhenSelectionPanel.ets');
+const { ShenzhenSimulationPanel: Simulation } = load('feature/timetable/views/ShenzhenSimulationPanel.ets');
+const { ShenzhenCoursePlan: Plan, planMeeting } = load('feature/eas/data/ShenzhenCoursePlan.ets');
+const { ShenzhenCourseCatalog: Catalog } = load('feature/eas/data/ShenzhenCourseCatalog.ets');
+const { ShenzhenPlanStore: PlanStore } = load('feature/eas/data/ShenzhenPlanStore.ets');
+const { ShenzhenLocalPlan: Local } = load('feature/eas/data/ShenzhenLocalPlan.ets');
+const { TimetableHistoryAccount: Account } = load('feature/timetable/data/TimetableHistoryAccount.ets');
 const termRows = [{ xn: '2026-2027', xq: '1' }, { xn: '2026-2027', xq: '2', xnxq: '2026-2027-2' }];
 const terms = () => parseShenzhenWebTerms(JSON.stringify(termRows));
 const row = { rwh: 'T1', kcdm: 'C1', kcmc: '高等数学', dgjsmc: '示例教师', xf: '3.5',
@@ -56,6 +64,157 @@ function session() {
   current.webCookies.set('JSESSIONID', 'fixture');
   return current;
 }
+
+test('深圳教学班查询分离全校与个人课池，个人课池先用相同查询条件初始化，不提交选退课', async () => {
+  const calls = [];
+  const provider = new Provider({ async request(_s, _cfg, path, options) {
+    assert.equal(options.method, 'POST');
+    assert.equal(options.shenzhenReadOnly, true);
+    assert.equal(options.useCache, false);
+    calls.push({ path, form: new URLSearchParams(options.body) });
+    const list = { list: [row], total: 65, pageSize: 20 };
+    const data = path.includes('queryYxkc') ? { yxkcList: [], xkgzszList: [
+      { xkfsdm: 'x1', xkfsmc: '选修' }, { XKFSDM: 'x1' }, { xkfsdm: 'yixuan' }
+    ] } : path.includes('queryKxrw') ? { kxrwList: list } : { rwList: list };
+    return { statusCode: 200, body: JSON.stringify(data) };
+  } });
+  const pools = [];
+  await provider.getShenzhenSelection(session(), terms()[1], pools);
+  assert.deepEqual(pools.map(p => [p.code, p.name]), [['x1', '选修']]);
+  const school = await provider.getShenzhenCatalog(session(), terms()[1], '数学 & B', 1);
+  const pool = await provider.getShenzhenCatalog(session(), terms()[1], '数学 & B', 4, pools[0].code);
+  assert.equal(school.more, true);
+  assert.equal(pool.more, false);
+  assert.equal(pool.courses[0].name, row.kcmc);
+  assert.deepEqual(calls.map(item => item.path.split('?')[0]), [
+    '/Xsxk/queryYxkc', '/Xsxktz/queryRwxxcxList', '/Xsxk/queryYxkc', '/Xsxk/queryKxrw'
+  ]);
+  assert.equal(calls[1].form.get('p_chaxungjz'), '数学 & B');
+  assert.equal(calls[2].form.toString(), calls[3].form.toString());
+  assert.deepEqual(['p_xn', 'p_xq', 'p_xnxq', 'p_gjz', 'p_kc_gjz', 'p_xkfsdm', 'pageNum']
+    .map(key => calls[3].form.get(key)), ['2026-2027', '2', '2026-2027-2', '数学 & B', '数学 & B', 'x1', '4']);
+});
+
+test('课池初始化取消或拒绝访问时停止，不把已选课程误当成可选教学班', async () => {
+  let active = true;
+  let calls = 0;
+  const p = new Provider({ async request() {
+    active = false;
+    calls++;
+    return { statusCode: 403, body: 'forbidden' };
+  } });
+  for (const account of [new EasSession(), Object.assign(session(), { demoMode: true }),
+    Object.assign(session(), { campus: EasCampus.WEIHAI })]) {
+    await assert.rejects(p.getShenzhenCatalog(account, terms()[0], '', 1), /深圳教务/);
+  }
+  assert.equal(calls, 0);
+  await assert.rejects(p.getShenzhenCatalog(session(), terms()[0], '', 1, 'x1', () => active), /取消/);
+  await assert.rejects(p.getShenzhenCatalog(session(), terms()[0], '', 1, 'x1'), /拒绝访问/);
+  assert.equal(calls, 2);
+  assert.throws(() => Catalog.parse('{"yxkcList":[]}', false, 1), /未读取/);
+  assert.throws(() => Catalog.parse('{"jg":-1,"kxrwList":[]}', false, 1), /查询失败/);
+});
+
+test('课池支持二进制周次、单双周、结构化节次和教室，多段排课缺一段时不虚报无冲突', () => {
+  const courses = Catalog.parse(JSON.stringify({ rwList: { list: [
+    { ...row, pkjgmx: '<p>1-8单周,星期三第3-4节 [T3401]</p>' },
+    { ...row, rwh: 'T2', sksjList: [{ xqj: '5', ksjc: '7', jsjc: '8', zc: '101'.padEnd(33, '0'), jasmc: 'B' }] },
+    { ...row, rwh: 'T3', sksjList: [{ xqj: '3', ksjc: '5', zc: '1-2' }, { xqj: 8, zc: '1-2' }] }
+  ] } }), true, 1).courses;
+  const result = Plan.build(courses, 0, []).preview;
+  assert.equal(result.events.length, 6);
+  assert.equal(result.events[0].place, 'T3401');
+  assert.equal(result.events[5].place, 'B');
+  assert.equal(result.table.getWeekNumber(result.events[5].from), 3);
+  assert.deepEqual(result.incomplete, ['T3']);
+});
+
+test('试排逐周求交，统计同一天不重复的早八、空档和完整冲突周次，换班不改原预览', () => {
+  const courses = selected([
+    { ...row, pkjgmx: planMeeting('1-4单', 1, 1, 2, '') },
+    { ...row, rwh: 'T2', kcdm: 'C2', kcmc: '英语', pkjgmx: planMeeting('1-4', 1, 2, 3, '') },
+    { ...row, rwh: 'T3', kcdm: 'C3', kcmc: '物理', pkjgmx: planMeeting('1-4双', 1, 5, 6, '') }
+  ]);
+  const initial = JSON.stringify(courses);
+  const a = Plan.build(courses, 0, []);
+  assert.equal(a.mornings, 2);
+  assert.equal(a.gaps, 2);
+  assert.equal(a.conflicts.length, 1);
+  assert.equal(a.conflicts[0].detail(), '第 1、3 周 · 周一 · 2 节');
+  const next = selected([{ ...row, rwh: 'T4', pkjgmx: planMeeting('1-4', 2, 3, 4, '') }])[0];
+  const b = Plan.build(a.adding(next), 0, []);
+  assert.equal(b.mornings, 0);
+  assert.equal(b.conflicts.length, 0);
+  assert.equal(b.preview.courses.length, 3);
+  assert.equal(a.preview.courses[0].key, 'T1');
+  b.preview.courses[1].lines.length = 0;
+  assert.equal(a.preview.courses[1].lines.length, 1);
+  assert.equal(JSON.stringify(courses), initial);
+  assert.throws(() => a.adding(courses[0]), /已在方案/);
+  assert.throws(() => a.adding(next, 'T3'), /同一门课/);
+});
+
+test('本地 A/B/C 草稿按账号、培养层次及学期隔离，清空后仍为空，不允许匿名串用', async t => {
+  const data = new Map();
+  simulationPreferences.getPreferences = async () => ({
+    get: async (key, fallback) => data.get(key) ?? fallback,
+    put: async (key, value) => data.set(key, value),
+    flush: async () => {}
+  });
+  t.mock.method(Account, 'key', async s => s.stuId ? 'owner-' + s.stuId : '');
+  const account = Object.assign(session(), { stuId: 'fixture-a' });
+  const store = new PlanStore();
+  await store.init({}, account, terms()[0]);
+  await store.write(0, selected([row]));
+  await store.write(1, []);
+  assert.equal((await store.read(0))[0].key, 'T1');
+  assert.deepEqual(await store.read(1), []);
+  assert.equal(await store.read(2), undefined);
+  await store.init({}, account, terms()[1]);
+  assert.equal(await store.read(0), undefined);
+  account.setStudentType('2');
+  await store.init({}, account, terms()[0]);
+  assert.equal(await store.read(0), undefined);
+  await store.init({}, Object.assign(session(), { stuId: 'fixture-b' }), terms()[0]);
+  assert.equal(await store.read(0), undefined);
+  await store.init({}, session(), terms()[0]);
+  assert.equal(store.ready(), false);
+  await assert.rejects(store.write(0, []), /无法保存/);
+});
+
+test('模拟只操作方案，查询在返回后失效，硬件返回先回方案，再回官方预览', async t => {
+  const ui = new Simulation();
+  const preview = new Page();
+  const source = selected([row]);
+  ui.selected = source;
+  ui.term = terms()[0];
+  ui.active = true;
+  await ui.load();
+  ui.manual();
+  ui.name = '线性代数';
+  ui.weeks = '1-16双';
+  ui.submitManual(false);
+  assert.equal(ui.view, 'plan');
+  assert.equal(ui.plans[0].preview.courses.length, 2);
+  assert.equal(ui.plans[1].preview.courses.length, 1);
+  assert.equal(source.length, 1);
+  let finish;
+  t.mock.method(Provider.prototype, 'getShenzhenCatalog', () => new Promise(resolve => { finish = resolve; }));
+  ui.openCatalog();
+  preview.simulating = true;
+  preview.simulationBack = () => ui.back();
+  assert.equal(preview.backFromSimulation(), true);
+  assert.equal(ui.view, 'plan');
+  assert.equal(preview.simulating, true);
+  finish({ more: true, courses: source });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ui.results.length, 0);
+  assert.equal(preview.backFromSimulation(), true);
+  assert.equal(preview.simulating, false);
+  assert.equal(preview.backFromSimulation(), false);
+  const sourceCode = read('feature/timetable/views/ShenzhenSimulationPanel.ets');
+  assert.doesNotMatch(sourceCode, /ShenzhenSelectionSync|RdbHelper|同步到时间表|EasTimetableImporter/);
+});
 
 function strictSchedule(rows, statusCode = 200) {
   const body = typeof rows === 'string' ? rows : JSON.stringify({ content: { kbjclist: rows } });
@@ -213,6 +372,85 @@ test('week picker animates to the target and ignores stale or out-of-range choic
   page.aboutToDisappear();
   accept({ index: 8 });
   assert.deepEqual(jumps, [[12, true]]);
+});
+
+test('深圳本地模拟在等待学期和校历时即可打开，保留原选课预览和其他校区入口', () => {
+  const file = read('feature/timetable/views/ImportTimetablePanel.ets');
+  const methods = file.slice(file.indexOf('  private selectedTerm()'), file.indexOf('  private setBusy('));
+  const js = ts.transpileModule('class Importer {' + methods + '}', {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 }
+  }).outputText;
+  const page = new Function('EasCampus', 'ShenzhenSelectionPreview', js + ';return new Importer()')(EasCampus, Preview);
+  Object.assign(page, { session: session(), visible: true, terms: [], selectedTermIndex: -1,
+    loading: true, detailsLoading: true, startTime: 0, closeTimer: -1 });
+  assert.equal(page.canSimulateSelection(), true);
+  page.openSubview();
+  assert.equal(page.subview, 'simulation');
+  assert.equal(page.simulationHint, undefined);
+  Object.assign(page, { subview: '', terms: terms(), selectedTermIndex: 0, startTime: Date.now() + 14 * 86400000,
+    loading: false, detailsLoading: false });
+  assert.equal(page.canSimulateSelection(), false);
+  page.openSubview();
+  assert.equal(page.subview, 'selection');
+  for (const user of [{ campus: EasCampus.SHENZHEN, demoMode: true }, { campus: EasCampus.WEIHAI },
+    { campus: EasCampus.BENBU }, undefined]) {
+    Object.assign(page, { session: user, startTime: 0 });
+    assert.equal(page.canSimulateSelection(), false);
+  }
+});
+
+test('离线模拟优先使用当前深圳本机课表，保留校历/作息/教学周，不带入考试和其他日程', async t => {
+  const start = new Date(2026, 7, 31).getTime();
+  const now = new Date(2026, 8, 14).getTime();
+  const bells = [Period.ofHour(8, 25, 9, 10), Period.ofHour(9, 15, 10, 0)];
+  const current = Object.assign(new EasTimetable(), { id: 'local', code: 'SHENZHEN:2026-20271',
+    startTime: start, endTime: new Date(2027, 0, 10).getTime(), scheduleStructure: bells });
+  const tables = [{ code: 'BENBU:2026-20271', id: 'ignored' }, current];
+  const options = Local.terms(tables, 'ignored', undefined, now);
+  assert.equal(options[0].tableId, 'local');
+  assert.equal(options.filter(x => x.tableId).length, 1);
+  assert.equal(options[0].term.getCode(), '2026-20271');
+  assert.equal(Local.terms([], '', undefined, now)[0].term.getCode(), '2026-20271');
+  const item = { timetableId: current.id, name: '数学', subjectId: 's', teacher: '老师', place: '楼',
+    type: EasEventType.CLASS, fromNumber: 1, lastNumber: 2, from: current.getTimestamps(1, 3, 1, 2)[0] };
+  const snapshot = { timetable: current, subjects: [{ id: 's', credit: 3, code: 'MAT' }],
+    events: [item, { ...item, from: current.getTimestamps(3, 3, 1, 2)[0] }, { ...item, type: EasEventType.EXAM },
+      { ...item, type: EasEventType.OTHER }, { ...item, timetableId: 'foreign', subjectId: 't' }] };
+  const { RdbHelper } = load('common/db/RdbHelper.ets');
+  t.mock.method(RdbHelper, 'getInstance', () => ({ async getTimetableHistory(id) {
+    assert.equal(id, 'local');
+    return { current: snapshot };
+  } }));
+  const courses = await Local.read(options[0]);
+  assert.equal(courses.length, 1);
+  assert.deepEqual(courses[0].lines, ['1、3周,星期三第1-2节 楼']);
+  const projected = Plan.build(courses, options[0].start, options[0].schedule);
+  assert.equal(projected.preview.events[0].from, item.from);
+  assert.equal(projected.preview.events.length, 2);
+  assert.equal(projected.preview.credits, 3);
+});
+
+test('完全离线亦可选学期手动试排，模拟入口不会请求教务或把草稿写入课表', async t => {
+  const account = session();
+  t.mock.method(EasSessionStore, 'getInstance', () => ({ init: async () => {}, loadPreferred: async () => account }));
+  const calls = t.mock.method(Provider.prototype, 'getShenzhenSelection', async () => { throw Error('offline'); });
+  const { RdbHelper } = load('common/db/RdbHelper.ets');
+  t.mock.method(RdbHelper, 'getInstance', () => ({ async init() { throw Error('offline'); } }));
+  const writes = t.mock.method(Sync, 'append', async () => { throw Error('must not write'); });
+  const page = new Page();
+  page.getUIContext = () => ({ getHostContext() {} });
+  page.simulationOnly = true;
+  await page.load();
+  assert.equal(page.loading, false);
+  assert.ok(page.localTerms.length >= 3);
+  const first = page.term;
+  await page.selectLocalTerm(1);
+  assert.notEqual(page.term.getCode(), first.getCode());
+  assert.equal(calls.mock.callCount(), 0);
+  page.timetableId = 'test';
+  page.preview = Preview.build(selected([row]), new Date(2026, 7, 31).getTime(), []);
+  await page.sync();
+  assert.equal(writes.mock.callCount(), 0);
 });
 
 test('queryYxkc uses the selected term and leaves import parameters alone', async () => {

@@ -7,7 +7,8 @@ import { ScoreService } from '../eas/ScoreService';
 import { EasTermItem, EasCourseScoreItem } from '../eas/model/EasModels';
 import { academicMajor, academicBody, academicChoices, academicPages } from '../eas/data/WeihaiAcademic';
 import { EasLegacyCourseCatalogParser as Catalog, LegacyCourseAttributes } from '../eas/data/EasLegacyCourseCatalogParser';
-import { localScoreStatistics, scoreHtmlText, ScoreTestType } from '../eas/data/ScoreData';
+import { scoreHtmlText, ScoreTestType } from '../eas/data/ScoreData';
+import { CreditStatus, creditStatus } from './CreditStatus';
 
 const PLAN = '/zxjh/queryZxkc';
 const EXPIRED = '教务会话已失效，请重新登录';
@@ -58,6 +59,9 @@ export class WeihaiStudyPlan {
   matched: number = 0;
   scoresReady: boolean = false;
   passed: Map<string, EasCourseScoreItem> = new Map<string, EasCourseScoreItem>();
+  attempts: Map<string, CreditStatus> = new Map<string, CreditStatus>();
+  groupTargets: Map<string, number> = new Map<string, number>();
+  groupCredits: Map<string, number> = new Map<string, number>();
   categories: string[] = [];
   outside: EasCourseScoreItem[] = [];
   groups: string[] = [];
@@ -105,6 +109,7 @@ export class WeihaiStudyPlan {
     next.profileKey = this.profileKey;
     next.target = this.target;
     next.groups = this.groups;
+    next.groupTargets = new Map<string, number>(this.groupTargets);
     next.requirements = this.requirements;
     next.notes = this.notes;
     next.notices = this.notices;
@@ -115,6 +120,7 @@ export class WeihaiStudyPlan {
       return copy;
     });
     if (this.scoresReady) next.reconcile(Array.from(this.passed.values()), claims);
+    next.attempts = new Map<string, CreditStatus>(this.attempts);
     return next;
   }
 
@@ -133,6 +139,8 @@ export class WeihaiStudyPlan {
     this.earned = 0;
     this.matched = 0;
     this.passed.clear();
+    this.attempts.clear();
+    this.groupCredits.clear();
     this.recognized.clear();
     this.categories = [];
     this.outside = [];
@@ -144,8 +152,12 @@ export class WeihaiStudyPlan {
       for (const course of year.courses) planned.set(WeihaiStudyPlan.key(course.code, course.name), course);
     }
     for (const row of scores) {
-      if (localScoreStatistics([row]).passed !== 1) continue;
       const key = WeihaiStudyPlan.scoreKey(row);
+      const status = row.displayScore() === '—' ? CreditStatus.PENDING : creditStatus(row.displayScore());
+      if (status !== CreditStatus.PASSED) {
+        if (status > (this.attempts.get(key) ?? CreditStatus.UNKNOWN)) this.attempts.set(key, status);
+        continue;
+      }
       const previous = this.passed.get(key);
       if (!previous || previous.credits < row.credits) this.passed.set(key, row);
     }
@@ -174,8 +186,11 @@ export class WeihaiStudyPlan {
     this.passed.forEach((row: EasCourseScoreItem, key: string) => {
       const course = planned.get(key);
       const credits = Number.isFinite(row.credits) ? Math.max(0, row.credits) : 0;
-      if (course || manual.has(key)) this.matched += credits;
-      else this.outside.push(row);
+      if (course || manual.has(key)) {
+        this.matched += credits;
+        const group = manual.get(key) || course?.category;
+        if (group) this.groupCredits.set(group, (this.groupCredits.get(group) ?? 0) + credits);
+      } else this.outside.push(row);
       const category = manual.get(key) || course?.category || row.courseCategory || course?.property || row.courseProperty || '未分类';
       sums.set(category, (sums.get(category) ?? 0) + credits);
       this.earned += credits;
@@ -219,6 +234,7 @@ export class WeihaiStudyPlan {
           continue;
         }
         if (!headers.length || !cells.length) continue;
+        if (!notes && cells.length === headers.length) this.readGroupTarget(headers, cells);
         const parts: string[] = [];
         cells.forEach((value: string, i: number) => {
           const title = headers[i] ?? '';
@@ -242,6 +258,18 @@ export class WeihaiStudyPlan {
       this.notices.push(text.includes('尚未发布') ? '教务提示培养方案尚未发布，暂无毕业学分要求' :
         '毕业学分要求表暂无数据，可自行设置目标');
     }
+  }
+
+  /** 仅接收单一明确课组的学分下限。方向表、学分上限和普通“学分”列不能用于倒推毕业要求。 */
+  private readGroupTarget(headers: string[], cells: string[]): void {
+    const names = headers.filter((s: string) => /^(课组名称|课程类别)$/.test(s));
+    const limits = headers.filter((s: string) => /^(要求学分|最低学分|应修学分|最低要求学分)$/.test(s));
+    if (names.length !== 1 || limits.length !== 1 || headers.some((s: string) => /方向|模块|专业名称/.test(s))) return;
+    const group = cells[headers.indexOf(names[0])].trim();
+    const value = cells[headers.indexOf(limits[0])].trim();
+    if (!group || /^(-+|无|合计|总计)$/.test(group) || !/^\d+(?:\.\d+)?$/.test(value)) return;
+    // 同名的多个要求可能来自不同方向或课程性质，不合计。
+    this.groupTargets.set(group, this.groupTargets.has(group) ? 0 : Number(value));
   }
 }
 

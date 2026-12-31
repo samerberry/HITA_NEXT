@@ -10,6 +10,13 @@ import { common } from '@kit.AbilityKit';
 const STORE_NAME: string = 'hitanext_store';
 const SEEN_PREFIX: string = 'timetable_remote_seen_';
 const CHECKED_PREFIX: string = 'timetable_update_checked_';
+const MODE_PREFIX: string = 'timetable_update_mode_';
+
+export enum TimetableUpdateMode {
+  MANUAL = 'manual',
+  CONFIRM = 'confirm',
+  AUTO = 'auto'
+}
 
 export class TimetableUpdateStore {
   private static instance: TimetableUpdateStore | undefined = undefined;
@@ -27,6 +34,28 @@ export class TimetableUpdateStore {
       this.store = await preferences.getPreferences(context, { name: STORE_NAME });
     } catch (e) {
       this.store = undefined;
+    }
+  }
+
+  // 每张教务课表单独选择。旧版用户、未知值和读取失败都沿用先确认的行为。
+  async loadMode(timetableId: string): Promise<TimetableUpdateMode> {
+    if (this.store && timetableId) {
+      try {
+        const mode = await this.store.get(MODE_PREFIX + timetableId, TimetableUpdateMode.CONFIRM);
+        if (mode === TimetableUpdateMode.AUTO) return TimetableUpdateMode.AUTO;
+        if (mode === TimetableUpdateMode.MANUAL) return TimetableUpdateMode.MANUAL;
+      } catch (_) {}
+    }
+    return TimetableUpdateMode.CONFIRM;
+  }
+
+  async saveMode(timetableId: string, mode: TimetableUpdateMode): Promise<void> {
+    if (!this.store || !timetableId) throw new Error('无法保存课表更新设置');
+    try {
+      await this.store.put(MODE_PREFIX + timetableId, mode);
+      await this.store.flush();
+    } catch (_) {
+      throw new Error('无法保存课表更新设置');
     }
   }
 

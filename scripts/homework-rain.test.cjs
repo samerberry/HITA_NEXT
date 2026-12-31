@@ -379,6 +379,74 @@ test('Rain Classroom caps supplementary checks and keeps unconfirmed items', asy
   assert.equal(checks[0].url, origin + infoPath(20));
 });
 
+const workInfo = id => success({ content_info: { leaf_type_id: id + 100 }, sku_id: 22 });
+const exerciseDetail = id => ({
+  [infoPath(id)]: workInfo(id),
+  [workPath(id + 100)]: success({ is_submitted: true })
+});
+
+test('Rain Classroom rechecks recent overdue work and retains unfinished assignments in the same chapter', async () => {
+  const now = seconds();
+  const http = mock({
+    [treePath(11)]: chapter(
+      leaf(1, { score_deadline: now - 86400 }), leaf(2, { score_deadline: now - 3600 }),
+      leaf(3, { score_deadline: now + 3600 }), leaf(4, { score_deadline: now + 3600 }),
+      leaf(5, { score_deadline: now - 31 * 86400 })),
+    ...exerciseDetail(1), ...exerciseDetail(2), ...exerciseDetail(3), ...exerciseDetail(4),
+    [workPath(102)]: success({ is_submitted: false }),
+    [workPath(104)]: success({ problems: [{ user: { submit_time: now } }, { user: { my_answers: [] } }] })
+  });
+  const { items } = await rain.read(bind(), http);
+  assert.deepEqual(items.map(i => [i.id, i.checkPending]), [['11-2', false], ['11-4', false]]);
+  const calls = http.calls.filter(c => c.url.includes('/leaf_info/')).map(c => c.url);
+  assert.deepEqual(calls, [3, 4, 2, 1].map(id => origin + infoPath(id)));
+});
+
+test('Rain Classroom preserves a separate unfinished exercise despite the same title, chapter and deadline', async () => {
+  const attrs = { name: '单元练习', score_deadline: seconds() + 3600 };
+  const http = mock({
+    [treePath(11)]: chapter(leaf(1, attrs), leaf(2, attrs), leaf(3, attrs)),
+    ...exerciseDetail(1), ...exerciseDetail(2), [infoPath(3)]: workInfo(2),
+    [workPath(102)]: success({ is_submitted: false, problems: [{ user: { my_answers: [1] } }] })
+  });
+  const { items } = await rain.read(bind(), http);
+  assert.deepEqual(items.map(i => [i.id, i.checkPending]), [['11-2', false]]);
+  assert.equal(http.calls.filter(c => c.url === origin + workPath(102)).length, 1);
+});
+
+test('Rain Classroom honors explicit work submission flags before checking answers that may still be drafts', async () => {
+  const http = mock({
+    [treePath(11)]: chapter(leaf(1), leaf(2), leaf(3)),
+    [infoPath(1)]: success({ is_submitted: true }),
+    [infoPath(2)]: success({ is_submitted: false }),
+    [infoPath(3)]: workInfo(3),
+    [workPath(103)]: success({ problems: [{ user: { is_submitted: false, my_answers: [1] } }] })
+  });
+  const { items } = await rain.read(bind(), http);
+  assert.deepEqual(items.map(i => [i.id, i.checkPending]), [['11-2', false], ['11-3', false]]);
+  assertReadOnly(http, [profile, list, upcoming, treePath(11), infoPath(1), infoPath(2), infoPath(3), workPath(103)]);
+});
+
+test('Rain Classroom rotates past failures even when all early tasks remain unverified', async () => {
+  const due = seconds() + 3600;
+  const tasks = Array.from({ length: 15 }, (_, i) => leaf(i + 1, { score_deadline: due + i }));
+  const routes = { [treePath(11)]: chapter(...tasks), ...exerciseDetail(15) };
+  const first = mock(routes);
+  const firstResult = await rain.read(bind(), first);
+  const second = mock(routes);
+  const secondResult = await rain.read(bind(), second);
+  const all = new Set();
+  for (const [http, result] of [[first, firstResult], [second, secondResult]]) {
+    const calls = http.calls.filter(c => c.url.includes('/leaf_info/')).map(c => c.url);
+    assert.equal(calls.length, 12);
+    assert.equal(calls[0], origin + infoPath(1));
+    for (const url of calls) all.add(url);
+    assert.ok(result.items.every(i => i.checkPending));
+    assert.equal(result.items.length, calls.includes(origin + infoPath(15)) ? 14 : 15);
+  }
+  assert.equal(all.size, 15);
+});
+
 test('Rain Classroom cancellation interrupts both the main list and optional submission checks', async () => {
   for (const tail of [upcoming, treePath(11), infoPath(1)]) {
     const http = mock({ [treePath(11)]: chapter(leaf(1), leaf(2)) });
@@ -489,6 +557,131 @@ function scheduleRoutes(cid, leaves, progress) {
     }
   };
 }
+
+test('Rain Classroom shares one progress request for quizzes and assignments without spending detail checks on confirmed work', async () => {
+  const tasks = Array.from({ length: 15 }, (_, i) => leaf(i + 1));
+  const progress = Object.fromEntries(tasks.slice(0, 13).map(task => [task.id, { done: 3, total: 3 }]));
+  progress[14] = { done: 1, total: 3 };
+  progress[16] = { status: 2, done: 3, total: 3 };
+  const http = mock({
+    [list]: success([schoolCourse(11)]),
+    ...scheduleRoutes(11, [], progress),
+    [treePath(11)]: chapter(...tasks, scheduleQuiz(16)),
+    ...exerciseDetail(15)
+  });
+  const { items } = await rain.read(bind(), http);
+  assert.deepEqual(items.map(i => [i.id, i.checkPending]), [['11-14', false], ['11-16', false]]);
+  const paths = [profile, list, upcoming, treePath(11), classroomPath(11), schedulePath(11), infoPath(16), infoPath(15), workPath(115)];
+  assert.deepEqual(http.calls.map(c => c.url).sort(), paths.map(p => origin + p).sort());
+  assertReadOnly(http, paths);
+});
+
+test('Rain Classroom reads full, partial and empty ordinary assignments in the same chapter even without exercise access', async () => {
+  const due = seconds() + 3600;
+  const attrs = { name: '课后作业', score_deadline: due };
+  const http = mock({
+    [list]: success([schoolCourse(11)]),
+    ...scheduleRoutes(11, [], {
+      1: { done: 8, total: 8 }, 2: { done: '0', total: '8' }, 3: { done: 2, total: 6 },
+      4: { done: '5', total: '5' }, 5: { done: 0, total: 1 }
+    }),
+    [treePath(11)]: chapter(leaf(1, attrs), leaf(2, attrs), leaf(3, attrs),
+      leaf(4, { score_deadline: due - 86400 }), leaf(5, { score_deadline: due - 86400 }))
+  });
+  const { items } = await rain.read(bind(), http);
+  assert.deepEqual(items.map(i => [i.id, i.checkPending]), [['11-2', false], ['11-3', false], ['11-5', false]]);
+  assertReadOnly(http, [profile, list, upcoming, treePath(11), classroomPath(11), schedulePath(11)]);
+  assert.equal(http.calls.length, 6);
+});
+
+test('Rain Classroom never assumes submission from invalid, missing or inconsistent progress values', async () => {
+  const invalid = [
+    { total: 0, done: 0 }, { total: 6 }, { done: 6 }, { total: '', done: '' },
+    { total: 5.5, done: 5.5 }, { total: true, done: true }, { total: 4, done: 8 },
+    { total: -1, done: -1 }, { total: 3, done: -1 }, { total: 4, done: null },
+    { total: '1e2', done: 100 }, { status: 5 }
+  ];
+  const http = mock({
+    [list]: success([schoolCourse(11)]),
+    ...scheduleRoutes(11, [], Object.fromEntries(invalid.map((row, i) => [i + 1, row]))),
+    [treePath(11)]: chapter(...invalid.map((_, i) => leaf(i + 1))),
+    ...exerciseDetail(1), ...exerciseDetail(2), [workPath(102)]: { status: 403 }
+  });
+  const { items } = await rain.read(bind(), http);
+  assert.equal(items.length, invalid.length - 1);
+  assert.ok(items.every(item => item.id !== '11-1' && item.checkPending));
+  assert.equal(http.calls.filter(c => c.url.includes('/leaf_info/')).length, invalid.length);
+});
+
+test('Rain Classroom continues reading a known work schedule after the detail budget is exhausted', async () => {
+  const tasks = Array.from({ length: 15 }, (_, i) => leaf(i + 1));
+  const progress = { 14: { total: 6, done: 4 }, 15: { total: 3, done: 3 } };
+  const http = mock({
+    [list]: success([schoolCourse(11)]),
+    ...scheduleRoutes(11, [], progress),
+    [treePath(11)]: chapter(...tasks)
+  });
+  const { items } = await rain.read(bind(), http);
+  assert.equal(items.length, 14);
+  assert.equal(items.find(item => item.id === '11-14').checkPending, false);
+  assert.ok(!items.some(item => item.id === '11-15'));
+  assert.equal(http.calls.filter(c => c.url.includes('/leaf_info/')).length, 12);
+  assert.equal(http.calls.filter(c => c.url === origin + schedulePath(11)).length, 1);
+});
+
+test('Rain Classroom does not reuse ordinary work progress across courses or refreshes', async () => {
+  for (const complete of [11, 12]) {
+    const routes = { [list]: success([schoolCourse(11), schoolCourse(12)]) };
+    for (const cid of [11, 12]) {
+      Object.assign(routes, scheduleRoutes(cid, [], { 7: { total: 1, done: Number(cid === complete) } }));
+      routes[treePath(cid)] = chapter(leaf(7));
+    }
+    const http = mock(routes);
+    const { items } = await rain.read(bind(), http);
+    assert.deepEqual(items.map(i => [i.id, i.checkPending]), [[(complete === 11 ? '12' : '11') + '-7', false]]);
+    assertReadOnly(http, [profile, upcoming, ...Object.keys(routes)]);
+  }
+});
+
+test('Rain Classroom applies all available progress before a missing detail can throttle the next request', async () => {
+  const http = mock({
+    [list]: success([schoolCourse(11)]),
+    ...scheduleRoutes(11, [], { 2: { total: 1, done: 1 }, 3: { total: 1, done: 0 } }),
+    [treePath(11)]: chapter(leaf(1), leaf(2), leaf(3), leaf(4)),
+    [infoPath(1)]: { status: 429 }
+  });
+  const { items } = await rain.read(bind(), http);
+  assert.deepEqual(items.map(i => [i.id, i.checkPending]), [['11-1', true], ['11-3', false], ['11-4', true]]);
+  assert.equal(http.calls.at(-1).url, origin + infoPath(1));
+});
+
+test('Rain Classroom falls back to work details on access errors, stops on cancellation, expired sessions and rate limits', async () => {
+  for (const stage of [classroomPath(11), schedulePath(11)]) {
+    for (const failure of [401, 403, 429, 'cancel']) {
+      const http = mock({
+        [list]: success([schoolCourse(11)]),
+        ...scheduleRoutes(11, [], {}),
+        [treePath(11)]: chapter(leaf(1), leaf(2)),
+        ...exerciseDetail(1), [stage]: { status: failure }
+      });
+      const request = http.request;
+      http.request = async (...args) => {
+        const response = await request(...args);
+        if (args[0] === origin + stage && failure === 'cancel') throw new HomeworkFailure('cancel');
+        return response;
+      };
+      if (failure === 401 || failure === 'cancel') {
+        await assert.rejects(rain.read(bind(), http), reason(failure === 401 ? 'auth' : 'cancel'));
+      } else {
+        const { items } = await rain.read(bind(), http);
+        assert.deepEqual(items.map(i => i.id), failure === 403 ? ['11-2'] : ['11-1', '11-2']);
+        assert.ok(items.every(i => i.checkPending));
+      }
+      assert.equal(http.calls.filter(c => c.url === origin + stage).length, 1);
+      if (failure !== 403) assert.equal(http.calls.at(-1).url, origin + stage);
+    }
+  }
+});
 
 test('Rain Classroom checks web progress once and reads quiz details only for the remaining unsubmitted leaf', async () => {
   const http = mock({

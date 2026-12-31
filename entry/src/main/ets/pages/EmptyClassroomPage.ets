@@ -2,6 +2,7 @@ import { HitaDesign } from '../common/theme/HitaDesign';
 import { SheetContent } from '../common/components/SheetContent';
 import { common } from '@kit.AbilityKit';
 import { HeaderBackButton } from '../common/components/HeaderBackButton';
+import { HeaderActionButton } from '../common/components/HeaderActionButton';
 import { HitaButton } from '../common/components/HitaButton';
 import { HitaTag, HitaTagTone } from '../common/components/HitaTag';
 import { ImmersiveHeader } from '../common/components/ImmersiveHeader';
@@ -716,6 +717,16 @@ export struct EmptyClassroomPage {
           Text(this.localTestData ? '空教室查询 · 本地数据' : '空教室查询')
             .fontSize(HitaDesign.title).fontWeight(FontWeight.Medium).fontColor(TEXT).layoutWeight(1)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (!this.target) {
+            HeaderActionButton({ label: '场地借用', materialEnabled: !this.presentedAsSheet ||
+              CompatibleSheetMaterial.isEnabled(), onTap: () => {
+              const ui = this.getUIContext();
+              if (this.presentedAsSheet) this.onClose();
+              ui.getRouter().pushUrl({ url: 'pages/VenueBorrowingPage' }).catch(() => {
+                ui.getPromptAction().showToast({ message: '暂时无法打开场地借用' });
+              });
+            } })
+          }
           Button({ type: ButtonType.Circle }) {
             if (this.loading || this.querying) {
               LoadingProgress().width(22).height(22).color(PRIMARY)

@@ -39,7 +39,10 @@ export class StudyPlanData {
     const goals: StudyGoal[] = [];
     const ids = data.timeline?.ids() ?? [anchor.id];
     for (const task of await db.getPendingLearningTasks()) {
-      if (task.completedAt || (task.timetableId && !ids.includes(task.timetableId))) continue;
+      if (task.completedAt || (task.timetableId && !ids.includes(task.timetableId)) ||
+        (task.platformCourseLink && !ids.includes(task.platformCourseLink.timetableId))) continue;
+      const review = LearningTaskRules.reviewBlock(task);
+      if (review && review.to > now) data.events.push(review);
       let deadline = LearningTaskRules.deadline(task);
       if (task.examId) {
         const exam = data.events.find(row => row.id === task.examId && row.type === EasEventType.EXAM);

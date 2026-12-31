@@ -1,4 +1,4 @@
-import { LearningTask, LearningTaskRules } from '../../../common/model/learning/LearningTask';
+import { LearningTask, LearningTaskRules, PlatformCourseLink } from '../../../common/model/learning/LearningTask';
 import { HomeworkFailure, HomeworkItem, HomeworkSnapshot } from './HomeworkTypes';
 
 export const HOMEWORK_SOURCES: string[] = ['genius', 'grader', 'rain'];
@@ -10,12 +10,13 @@ export function platformName(platform: string): string {
   return platform === 'rain' ? '雨课堂' : '';
 }
 
-/** 只持久化作业摘要和随机连接标识。凭据、账号和登录网址不参与课表与待办备份。 */
+/** 只持久化作业摘要、课程关联和随机连接标识。凭据、账号和登录网址不参与课表与待办备份。 */
 export class HomeworkBoard {
   platform: string;
   binding: string;
   // 凭据重存会轮换 binding。同一账号的任务沿用首次随机标识，使已触发的提醒仍可识别。
   taskScope?: string;
+  courseLinks?: PlatformCourseLink[];
   updatedAt: number;
   items: HomeworkItem[];
   warning: string;
@@ -36,6 +37,17 @@ export class HomeworkBoard {
         (board.taskScope !== undefined && (typeof board.taskScope !== 'string' || !board.taskScope)) ||
         !Number.isInteger(board.parts) || board.parts < 1 || board.parts > 24 || !Number.isFinite(board.updatedAt) ||
         !Array.isArray(board.items) || !board.items.every(HomeworkBoard.valid)) return undefined;
+      if (board.courseLinks !== undefined) {
+        const seen = new Set<string>();
+        board.courseLinks = Array.isArray(board.courseLinks) ? board.courseLinks.filter(link => {
+          if (!link || typeof link.courseId !== 'string' || !link.courseId.trim() || seen.has(link.courseId) ||
+            typeof link.timetableId !== 'string' || !link.timetableId || typeof link.timetableCode !== 'string' ||
+            typeof link.subjectId !== 'string' || !link.subjectId || typeof link.subjectCode !== 'string' ||
+            typeof link.subjectName !== 'string' || !link.subjectName.trim()) return false;
+          seen.add(link.courseId);
+          return true;
+        }) : [];
+      }
       return board;
     } catch (_) {
       return undefined;
@@ -90,7 +102,11 @@ export class HomeworkBoard {
       }
     }
     const board = new HomeworkBoard(platform, binding, now, Array.from(rows.values()), failed.size ? 'partial' : '');
-    if (same) board.taskScope = same.taskScope ?? same.binding;
+    if (same) {
+      board.taskScope = same.taskScope ?? same.binding;
+      // 暂无作业时也保留关联，下一次发布时仍按同一平台课程归入。
+      board.courseLinks = same.courseLinks?.slice();
+    }
     return board;
   }
 
@@ -108,6 +124,8 @@ export class HomeworkBoard {
   static tasks(boards: HomeworkBoard[], now: number = Date.now(), hidden: boolean = false): LearningTask[] {
     const tasks: LearningTask[] = [];
     for (const board of boards) {
+      const links = new Map<string, PlatformCourseLink>();
+      for (const link of board.courseLinks ?? []) links.set(link.courseId, link);
       for (const item of HomeworkBoard.activeItems(board, now, hidden)) {
         const task = new LearningTask();
         task.id = HomeworkBoard.taskId(board, item);
@@ -120,6 +138,7 @@ export class HomeworkBoard {
         task.platform = board.platform;
         task.platformKind = item.assessment ?? '';
         task.platformCourseId = item.courseId;
+        task.platformCourseLink = links.get(item.courseId);
         task.platformCheckedAt = item.checkedAt ?? 0;
         task.platformCheckPending = !task.platformCheckedAt || !!item.checkPending || (!!board.warning && board.warning !== 'partial');
         task.platformLink = item.link;

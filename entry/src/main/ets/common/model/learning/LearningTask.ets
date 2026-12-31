@@ -6,6 +6,17 @@ export enum LearningTaskKind {
   OTHER = 'OTHER'
 }
 
+/** 关联只保存在所属平台的本机记录中，不替换平台原课程名。 */
+export interface PlatformCourseLink {
+  courseId: string;
+  timetableId: string;
+  timetableCode: string;
+  subjectId: string;
+  subjectCode: string;
+  subjectName: string;
+  ambiguous?: boolean;
+}
+
 /** Personal tasks are independent of timetables, subjects and exams. */
 export class LearningTask {
   id: string = newId();
@@ -20,12 +31,15 @@ export class LearningTask {
   platformKind: string = '';
   platformLink: string = '';
   platformCourseId: string = '';
+  platformCourseLink?: PlatformCourseLink;
   platformCheckedAt: number = 0;
   platformCheckPending: boolean = false;
   courseCode: string = '';
   examId: string = '';
   examName: string = '';
   examAt: number = 0;
+  // 倒排复习以截止时刻为结束时间，旧待办与手动待办没有预留时段。
+  reviewMinutes: number = 0;
   dueAt: number = 0;
   allDay: boolean = false;
   completedAt: number = 0;
@@ -63,6 +77,20 @@ export class LearningTaskRules {
     if (!task.allDay || task.dueAt === 0) return task.dueAt;
     const date: Date = new Date(task.dueAt);
     return new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime() - 1;
+  }
+
+  static reviewBlock(task: LearningTask): EasEventItem | undefined {
+    if (task.kind !== LearningTaskKind.REVIEW || !task.reviewMinutes || !task.dueAt || task.allDay || task.completedAt) {
+      return undefined;
+    }
+    const event = new EasEventItem();
+    event.id = task.id;
+    event.name = task.title;
+    event.timetableId = task.timetableId;
+    event.type = EasEventType.OTHER;
+    event.from = task.dueAt - task.reviewMinutes * 60000;
+    event.to = task.dueAt;
+    return event;
   }
 
   // 雨课堂试卷截止即下架，其他作业仍可标记为逾期。
@@ -115,6 +143,9 @@ export class LearningTaskRules {
   /** Checks that hold for a saved task in any device time zone; reads and restores use only these. */
   static storedValidation(task: LearningTask): string {
     if (task.platform) return '平台作业由同步更新';
+    if (task.reviewMinutes !== undefined && task.reviewMinutes !== 0 &&
+      (task.kind !== LearningTaskKind.REVIEW || ![30, 45, 60, 90, 120].includes(task.reviewMinutes) ||
+        task.allDay || task.dueAt <= task.reviewMinutes * 60000)) return '复习时段无效';
     if (task.id.trim().length === 0) return '待办标识无效';
     if (task.title.trim().length === 0) return '请填写待办名称';
     if (task.title.length > 120 || task.note.length > 4000) return '名称或备注过长';
@@ -143,10 +174,28 @@ export class LearningTaskRules {
   static belongsToSubject(task: LearningTask, data: LearningContext, timetableId: string, subjectId: string): boolean {
     if (!subjectId || task.kind !== LearningTaskKind.HOMEWORK) return false;
     if (!task.platform) return task.timetableId === timetableId && LearningTaskRules.subject(task, data)?.id === subjectId;
+    return LearningTaskRules.platformSubject(task, data, timetableId)?.id === subjectId;
+  }
+
+  static platformSubject(task: LearningTask, data: LearningContext, timetableId: string): EasTermSubject | undefined {
+    if (!task.platform) return undefined;
+    const link = task.platformCourseLink;
+    if (link) {
+      // 已手动选择的课程不再跨课表按名称猜测。原课表或学期改变后须由用户重新选择。
+      if (link.courseId !== task.platformCourseId || link.timetableId !== timetableId ||
+        !data.timetables.some(table => table.id === timetableId && table.code === link.timetableCode)) return undefined;
+      const subject = data.subjects.find(item => item.timetableId === timetableId && item.id === link.subjectId);
+      if (subject) return subject;
+      // 同一学期重新导入后科目 ID 可能变化，只在课号和原名共同指向唯一科目时重新识别。
+      if (!link.subjectCode || link.ambiguous) return undefined;
+      const restored = data.subjects.filter(item => item.timetableId === timetableId &&
+        item.code === link.subjectCode && item.name === link.subjectName);
+      return restored.length === 1 ? restored[0] : undefined;
+    }
     const name = task.courseName.trim();
-    if (!name) return false;
+    if (!name) return undefined;
     const matches = data.subjects.filter(subject => subject.timetableId === timetableId && subject.name.trim() === name);
-    return matches.length === 1 && matches[0].id === subjectId;
+    return matches.length === 1 ? matches[0] : undefined;
   }
 
   static subject(task: LearningTask, context: LearningContext): EasTermSubject | undefined {

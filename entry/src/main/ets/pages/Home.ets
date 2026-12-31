@@ -37,7 +37,7 @@ import { CompatibleLightModifier } from '../common/theme/CompatibleLightModifier
 import { DockLightOverlay } from '../common/components/DockLightOverlay';
 import { DockLightController } from '../common/util/DockLightEffect';
 import { DOCK_HOLD_DELAY_MS, DockNavigationGuard } from '../common/util/DockNavigationGuard';
-import { display as screenDisplay } from '@kit.ArkUI';
+import { display as screenDisplay, window } from '@kit.ArkUI';
 import { DOCK_ITEM_COUNT, DOCK_HANDEDNESS_DURATION, DOCK_RAIL_INSET, DOCK_RAIL_THICKNESS, DOCK_SIDE_MARGIN, DOCK_WIDTH,
   DOCK_NAV_WIDTH, DOCK_NATIVE_PADDING, DOCK_ACTION_START, DOCK_ACTION_SIZE,
   DOCK_GUTTER_ACTION_EDGE, DOCK_RAIL_EXIT, DOCK_RAIL_MASK_WIDTH, DOCK_RAIL_MIN_TABLET_WIDTH, FoldRailPanel, dockRailMode, dockRailOnRight, dockWideFoldScreen, dockSideOffset,
@@ -75,6 +75,7 @@ import { EasSessionWatch } from '../feature/eas/EasSessionWatch';
 import { EasSessionStatus } from '../feature/eas/EasSessionStatus';
 import { EasImportResult, EasTimetableImporter, EasTimetableUpdate } from '../feature/eas/EasTimetableImporter';
 import { TimetableUpdateDialog } from '../feature/timetable/views/TimetableUpdateDialog';
+import { TimetableUpdateMode, TimetableUpdateStore } from '../feature/timetable/data/TimetableUpdateStore';
 import { EasUserMessages } from '../feature/eas/EasUserMessages';
 import { EasLoginPage } from '../feature/eas/webLogin/EasLoginPage';
 import { TimetableResolver } from '../feature/timetable/data/TimetableResolver';
@@ -104,9 +105,13 @@ import { TimetableDisplayOptions } from '../feature/timetable/data/TimetableDisp
 import { TimetableDisplayStore } from '../feature/timetable/data/TimetableDisplayStore';
 import { TimetableDisplaySettings } from '../feature/timetable/views/TimetableDisplaySettings';
 import { usesPhoneTimetable, observeTimetableFoldMode } from '../feature/timetable/views/TimetableScreenLayout';
+import { TimetableHinge, timetableHinge, timetableInnerScreen, timetablePaneWidth } from '../feature/timetable/views/TimetablePaneLayout';
+import { paneCourseForWeek } from '../feature/timetable/views/TimetablePaneSelection';
+import { TimetableCoursePane } from '../feature/timetable/views/TimetableCoursePane';
 import { ClassReminderStore } from '../feature/timetable/data/ClassReminderStore';
 import { personalReminderLabel } from '../feature/timetable/ui/PersonalReminderPicker';
-import { ReminderLiveScheduler } from '../feature/timetable/data/ReminderLiveScheduler';
+import { liveViewManager } from '@kit.LiveViewKit';
+import { CloudLiveReminders } from '../feature/timetable/data/CloudLiveReminders';
 import { ClassReminderScheduler, ClassReminderSyncResult } from '../feature/timetable/data/ClassReminderScheduler';
 import { CalendarExportResult } from '../feature/timetable/data/TimetableCalendarExporter';
 import {
@@ -129,6 +134,7 @@ import {
 const DAY_MS: number = 24 * 60 * 60 * 1000;
 /** 打开应用或回到前台时，距上次检查同一张课表至少间隔这么久；重启应用后仍然有效。 */
 const TIMETABLE_UPDATE_INTERVAL_MS: number = 60 * 60 * 1000;
+const UPDATE_CHECK_HEIGHT: number = HitaDesign.compactControlHeight - HitaDesign.space2xs;
 const COLOR_PRIMARY: Resource = $r('app.color.hita_primary');
 const COLOR_SURFACE: ResourceColor = $r('app.color.hita_page');
 const COLOR_CARD: ResourceColor = $r('app.color.hita_surface');
@@ -342,7 +348,7 @@ struct Home {
   @State calendarExporting: boolean = false;
   @State calendarExportSheetOpen: boolean = false;
   @State calendarExportTimetable: EasTimetable | undefined = undefined;
-  @State currentTimetable: EasTimetable | undefined = undefined;
+  @State @Watch('onUpdateTableChanged') currentTimetable: EasTimetable | undefined = undefined;
   @State private timeline: TimetableTimeline | undefined = undefined;
   @State recentTimetable: EasTimetable | undefined = undefined;
   @State importing: boolean = false;
@@ -393,6 +399,8 @@ struct Home {
   private remindersReady: boolean = false;
   private reminderOpening: boolean = false;
   @State classReminderEnabled: boolean = false;
+  @State courseLiveEnabled: boolean = false;
+  @State courseLiveStatus: string = '';
   @State assistantDockVisible: boolean = true;
   @State assistantDockSaving: boolean = false;
   @State reminderBusy: boolean = false;
@@ -409,7 +417,11 @@ struct Home {
   @State timetableAnimating: boolean = false;
   private importRequested: boolean = false;
   private openingRecentTimetable: boolean = false;
-  private timetableUpdateChecking: boolean = false;
+  @State private timetableUpdateChecking: boolean = false;
+  @State private updateSettingsExpanded: boolean = false;
+  @State private updateMode: TimetableUpdateMode = TimetableUpdateMode.CONFIRM;
+  @State private updateModeSaving: boolean = false;
+  private updateTableId: string = '';
   private timetableUpdatePrompting: boolean = false;
   private pendingTimetableUpdate: EasTimetableUpdate | undefined = undefined;
   private photoCropDialog: CustomDialogController | undefined = undefined;
@@ -437,6 +449,16 @@ struct Home {
   @State private distantWeekTransition: boolean = false;
   private timetableCardPainter: TimetableCardPainter = new TimetableCardPainter();
   @State private timetableCardSurfaces: TimetableCardSurface[] = [];
+  @State private timetableInner: boolean = false;
+  @State private hinge: TimetableHinge | undefined = undefined;
+  private foldRotationActive: boolean = false;
+  private panePickedId: string = '';
+  @State private paneHidden: boolean = false;
+  @State private paneCourse: EasEventItem | undefined = undefined;
+  @State private paneRevision: number = 0;
+  @State private paneTaskEvent: EasEventItem | undefined = undefined;
+  @State private paneTaskSubject: string = '';
+  @State private paneTaskId: string = '';
   // @State: the fixed today column and header fade are laid out from these.
   @State private timetableAreaW: number = 0;
   @State private timetableAreaH: number = 0;
@@ -525,6 +547,7 @@ struct Home {
     await TimetableSelectionStore.getInstance().init(ctx);
     await ClassReminderStore.getInstance().init(ctx);
     this.classReminderEnabled = await ClassReminderStore.getInstance().loadEnabled();
+    this.courseLiveEnabled = await ClassReminderStore.getInstance().cloudAllowed().catch((): boolean => false);
     this.reminderLeadMinutes = await ClassReminderStore.getInstance().loadLeadMinutes();
     this.examReminderEnabled = await ClassReminderStore.getInstance().loadExamEnabled();
     this.examReminderLeadMinutes = await ClassReminderStore.getInstance().loadExamLeadMinutes();
@@ -571,7 +594,9 @@ struct Home {
     this.widgetBackgroundSet = WidgetBackgroundStore.hasBackground(
       this.getUIContext().getHostContext() as common.Context);
     await this.reloadBackupState();
-    const preserveWeek: boolean = this.returningFromCourseEditor;
+    this.paneRevision++;
+    const preserveWeek: boolean = this.returningFromCourseEditor ||
+      (this.currentTab === TAB_TIMETABLE && this.paneCourse !== undefined && this.paneWidth() > 0);
     this.returningFromCourseEditor = false;
     await this.refreshSummaries(preserveWeek);
     await this.openPendingReminder();
@@ -592,6 +617,7 @@ struct Home {
       this.timetableDisplay = await TimetableDisplayStore.getInstance().load();
       this.timetableMaskDepth = this.timetableDisplay.wallpaperMask;
       this.classReminderEnabled = await ClassReminderStore.getInstance().loadEnabled();
+      this.courseLiveEnabled = await ClassReminderStore.getInstance().cloudAllowed().catch((): boolean => false);
       this.reminderLeadMinutes = await ClassReminderStore.getInstance().loadLeadMinutes();
       this.examReminderEnabled = await ClassReminderStore.getInstance().loadExamEnabled();
       this.examReminderLeadMinutes = await ClassReminderStore.getInstance().loadExamLeadMinutes();
@@ -687,6 +713,7 @@ struct Home {
   }
 
   private updateTimetableSystemBars(): void {
+    if (this.timetableInner || this.hinge || this.foldRotationActive) this.syncFoldRotation();
     const visible = this.pageVisible && this.currentTab === TAB_TIMETABLE && this.hasTimetableBackground();
     AppearanceStore.getInstance().setPageBarColors(visible ? this.timetableBackdrop.statusText : '',
       visible && !this.activeSheetVisible ? this.timetableBackdrop.navigationText : '');
@@ -770,7 +797,12 @@ struct Home {
     if (this.clockTimer < 0) {
       this.clockTimer = setInterval(() => {
         const now: number = Date.now();
+        if (!this.panePickedId && this.paneCourse && this.nowTick < this.paneCourse.to &&
+          now >= this.paneCourse.to && this.paneWidth() > 0) this.selectPaneCourse(now);
         this.nowTick = now;
+        if (this.reminderExpanded && this.courseLiveStatus !== CloudLiveReminders.lastStatus()) {
+          this.courseLiveStatus = CloudLiveReminders.lastStatus();
+        }
         this.updateTodayHighlights();
         if (this.nextDeadlineToday && LearningTaskRules.deadline(this.nextDeadlineToday) <= now) {
           this.updateTodayDeadlines();
@@ -1077,6 +1109,43 @@ struct Home {
     }
   }
 
+  private async changeCourseLive(enable: boolean): Promise<void> {
+    if (this.reminderBusy) return;
+    const demo = CloudLiveReminders.demoAvailable();
+    if (!demo && (!CloudLiveReminders.productionAvailable() || (enable && !this.classReminderEnabled))) return;
+    this.reminderBusy = true;
+    const ui = this.getUIContext().getPromptAction();
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    try {
+      if (enable) {
+        const choice = await ui.showDialog({
+          title: demo ? '测试课程实况窗' : '开启课程实况窗',
+          message: demo ? '将设备推送标识和一节虚构课程发送到华为云，测试课前提醒、开课更新和自动撤下。不会上传真实课表。' :
+            '为在应用退出后提醒上课，将设备推送标识、未来 7 天的课程名称、地点、起止时间和提醒提前量同步至华为云。' +
+            '实况窗在开课后最多保留 5 分钟。关闭后停止新增预约，已有预约需联网撤销。',
+          buttons: [{ text: '取消', color: $r('app.color.hita_text_secondary') },
+            { text: demo ? '开始测试' : '同意并开启', color: $r('app.color.hita_primary') }]
+        });
+        if (choice.index !== 1 || !this.pageVisible) return;
+        if (!await ClassReminderScheduler.requestNotification(ctx) || !await liveViewManager.isLiveViewEnabled()) {
+          ui.showToast({ message: '请在系统设置中允许 HITA NEXT 的通知和实况窗' });
+          return;
+        }
+      }
+      if (demo) {
+        this.courseLiveStatus = enable ? await CloudLiveReminders.startDemo(ctx) : await CloudLiveReminders.cancelDemo(ctx);
+        return;
+      }
+      if (enable && !this.classReminderEnabled) return;
+      await ClassReminderStore.getInstance().saveCloudAllowed(enable);
+      this.courseLiveEnabled = enable;
+      const result = await ClassReminderScheduler.sync(ctx);
+      if (result.error) ui.showToast({ message: result.error });
+    } catch (_) {
+      ui.showToast({ message: '实况窗设置未完成，请重试' });
+    } finally { this.reminderBusy = false; }
+  }
+
   private async setClassReminderEnabled(on: boolean): Promise<void> {
     if (this.reminderBusy) {
       return;
@@ -1085,6 +1154,10 @@ struct Home {
     const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
     try {
       if (!on) {
+        if (this.courseLiveEnabled) {
+          await ClassReminderStore.getInstance().saveCloudAllowed(false);
+          this.courseLiveEnabled = false;
+        }
         await ClassReminderStore.getInstance().saveEnabled(false);
         this.classReminderEnabled = false;
         const result = await ClassReminderScheduler.sync(ctx);
@@ -1160,7 +1233,7 @@ struct Home {
     if (!table || this.timetableAreaW <= 0 || this.timetableAreaH <= 0 || !this.weekInRange(side)) return;
     const week = this.timeline ? TimetableTimeline.offset(table, monday) : this.pageWeek(side);
     const events = eventsOfWeek(table, this.timetableEvents, week);
-    const axis = TimetableAxis.forEvents(table, events, deviceInfo.deviceType === 'tablet' ? this.timetableAreaW : 0);
+    const axis = TimetableAxis.forEvents(table, events, this.adaptiveGridWidth());
     const height = axis.canvasHeight(this.timetableAreaH - this.timetableChromeH - this.timetableScrollEndInset(),
       usesPhoneTimetable());
     const layer = new TimetableCardLayer();
@@ -1178,6 +1251,17 @@ struct Home {
     }
   }
 
+  private selectPaneCourse(now: number, events?: EasEventItem[]): void {
+    if (!this.currentTimetable) return;
+    const week = events ?? eventsOfWeek(this.currentTimetable, this.timetableEvents, this.timetableWeek);
+    const visible = new Set<string>();
+    for (const card of this.timetableCardSurfaces) {
+      for (const id of card.eventIds) visible.add(id);
+    }
+    if (!visible.has(this.panePickedId)) this.panePickedId = '';
+    this.paneCourse = paneCourseForWeek(week, visible, this.panePickedId, now);
+  }
+
   private drawTimetableNow(): void {
     this.refreshTimetableBackdrop();
     if (this.courseSkipAnimating) {
@@ -1190,8 +1274,7 @@ struct Home {
     const weekEvents: EasEventItem[] = eventsOfWeek(this.currentTimetable,
       this.timetableEvents, this.timetableWeek);
     const current = EasTimetable.mondayMsOf(this.nowTick) === this.pageMonday(0);
-    const axis: TimetableAxis = TimetableAxis.forEvents(this.currentTimetable, weekEvents,
-      deviceInfo.deviceType === 'tablet' ? this.timetableAreaW : 0);
+    const axis: TimetableAxis = TimetableAxis.forEvents(this.currentTimetable, weekEvents, this.adaptiveGridWidth());
     if (!axis.same(this.timetableAxis)) {
       this.timetableAxis = axis;
     }
@@ -1215,6 +1298,7 @@ struct Home {
         card.renderKey() !== this.timetableCardSurfaces[index].renderKey())) {
       this.timetableCardSurfaces = cards;
     }
+    if (this.paneWidth() > 0) this.selectPaneCourse(this.nowTick, weekEvents);
     if (labels.length !== this.timetablePlaceLabels.length ||
       labels.some((label: TimetablePlaceLabel, index: number): boolean =>
         !label.matches(this.timetablePlaceLabels[index]))) {
@@ -1319,10 +1403,18 @@ struct Home {
     if (card === undefined) {
       return;
     }
-    this.openEventDetail(card.eventIds[0]);
+    this.openEventDetail(card.eventIds[0], this.paneWidth() > 0);
   }
 
-  private openEventDetail(id: string | undefined): void {
+  private openPaneTasks(event: EasEventItem, subjectId: string, taskId: string): void {
+    if (!this.canOpenSheet() || event.id !== this.paneCourse?.id || this.timetableAnimating) return;
+    this.paneTaskEvent = event;
+    this.paneTaskSubject = subjectId;
+    this.paneTaskId = taskId;
+    this.openAcademicPanel(5);
+  }
+
+  private openEventDetail(id: string | undefined, inPane: boolean = false): void {
     if (!id || !this.canOpenSheet() || this.currentTimetable === undefined) return;
     const event = this.timetableEvents.find((item: EasEventItem): boolean => item.id === id &&
       (item.timetableId === this.currentTimetable?.id ||
@@ -1333,6 +1425,11 @@ struct Home {
       return;
     }
     if (event !== undefined && (event.type === EasEventType.CLASS || event.type === EasEventType.EXAM)) {
+      if (inPane) {
+        this.panePickedId = event.id;
+        this.paneCourse = event;
+        return;
+      }
       this.courseColorEditing = false;
       this.selectedCourse = event;
       this.courseSheetOpen = true;
@@ -1726,9 +1823,37 @@ struct Home {
     return belowRail >= 20 + 48 + FLOATING_ACTION_GAP + 8;
   }
 
-  /** Explicit width keeps centred timetable layers inside the screen; margin plus 100% would overflow. */
+  private availablePaneWidth(): number {
+    if (!this.currentTimetable) return 0;
+    if (this.hinge && !this.hinge.horizontal) return this.homeWidth - this.hinge.end;
+    return timetablePaneWidth(deviceInfo.deviceType === 'tablet', this.timetableInner || !!this.hinge,
+      Math.max(0, this.homeWidth - this.railGutter() * 2), this.homeHeight - this.statusBarInset - this.navBarInset,
+      this.homeWidth > this.homeHeight);
+  }
+
+  private paneWidth(): number {
+    // Only a vertical crease requires keeping the sidebar open.
+    return this.paneHidden && (!this.hinge || this.hinge.horizontal) ? 0 : this.availablePaneWidth();
+  }
+
+  private paneSpace(): number {
+    if (this.hinge && !this.hinge.horizontal && this.currentTimetable) return this.homeWidth - this.hinge.start;
+    const width = this.paneWidth();
+    return width > 0 ? width + HitaDesign.gap : 0;
+  }
+
+  private adaptiveGridWidth(): number {
+    return deviceInfo.deviceType === 'tablet' || this.paneWidth() > 0 ? this.timetableAreaW : 0;
+  }
+
+  private wideWeekHeader(): boolean {
+    return this.tabletColumns() && this.homeWidth - this.railGutter() * 2 - this.paneSpace() >= 760;
+  }
+
+  /** Keep all three week layers, their hit targets and the date header on the same measured axis. */
   private railContentWidth(): Length {
-    return this.railMode() ? Math.max(0, this.homeWidth - this.railGutter() * 2) : '100%';
+    return this.railMode() || this.paneSpace() > 0 ?
+      Math.max(0, this.homeWidth - this.railGutter() * 2 - this.paneSpace()) : '100%';
   }
 
   private static readFoldRailPanel(): FoldRailPanel {
@@ -1755,8 +1880,35 @@ struct Home {
     this.syncDockLayout();
   }
 
+  /** Let the inner screen turn with the hinge while respecting the system rotation lock. */
+  private syncFoldRotation(): void {
+    if (deviceInfo.deviceType !== 'phone' || !canIUse('SystemCapability.WindowManager.WindowManager.Core')) return;
+    const enable = this.pageVisible && this.currentTab === TAB_TIMETABLE &&
+      (this.timetableInner || this.hinge !== undefined);
+    if (enable === this.foldRotationActive) return;
+    try {
+      const host = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const main = host.windowStage.getMainWindowSync();
+      const normal = window.Orientation.UNSPECIFIED;
+      const flexible = window.Orientation.AUTO_ROTATION_RESTRICTED;
+      if (main.getPreferredOrientation() !== (enable ? normal : flexible)) {
+        this.foldRotationActive = false;
+        return;
+      }
+      this.foldRotationActive = enable;
+      void main.setPreferredOrientation(enable ? flexible : normal).catch(() => {
+        if (this.foldRotationActive === enable) this.foldRotationActive = !enable;
+      });
+    } catch (_) {
+      // A closing window can no longer accept orientation changes.
+    }
+  }
+
   private syncDockLayout(): void {
     this.foldRailPanel = Home.readFoldRailPanel();
+    this.timetableInner = timetableInnerScreen();
+    this.hinge = timetableHinge(this.homeWidth, this.homeHeight);
+    this.syncFoldRotation();
     const following: boolean = this.railFollowsHand();
     if (following !== this.railWasFollowing) {
       this.railGeneration++;
@@ -1802,7 +1954,7 @@ struct Home {
       return '';
     }
     const date = new Date(this.pageMonday(side) + dayIndex * DAY_MS);
-    return this.tabletColumns() ? (date.getMonth() + 1) + '/' + date.getDate() : date.getDate().toString();
+    return this.wideWeekHeader() ? (date.getMonth() + 1) + '/' + date.getDate() : date.getDate().toString();
   }
 
   private timetableHeaderIsToday(dayIndex: number, side: number = 0): boolean {
@@ -2198,32 +2350,78 @@ struct Home {
     }
   }
 
-  /**
-   * 打开应用或回到前台时检查当前教务课表在教务端是否有变化。只读取不写库，
-   * 有变化时列出并由用户决定是否更新；网络或登录问题静默跳过。
-   */
-  private async checkTimetableUpdate(force: boolean = false): Promise<void> {
-    if (this.pendingTimetableUpdate !== undefined) {
-      this.promptTimetableUpdate();
+  private async onUpdateTableChanged(): Promise<void> {
+    const table = this.currentTimetable;
+    const id = table && EasTimetableImporter.isEasTimetable(table) ? table.id : '';
+    if (this.updateTableId === id) return;
+    this.updateTableId = id;
+    this.pendingTimetableUpdate = undefined;
+    this.updateSettingsExpanded = false;
+    this.updateMode = TimetableUpdateMode.CONFIRM;
+    if (!id) return;
+    const mode = await TimetableUpdateStore.getInstance().loadMode(id);
+    if (this.updateTableId === id && !this.updateModeSaving) this.updateMode = mode;
+  }
+
+  private async setUpdateMode(mode: TimetableUpdateMode): Promise<void> {
+    const id = this.currentTimetable?.id;
+    if (!id || this.updateModeSaving || this.timetableUpdateChecking || this.updateMode === mode) return;
+    this.updateModeSaving = true;
+    try {
+      await TimetableUpdateStore.getInstance().saveMode(id, mode);
+      if (this.currentTimetable?.id !== id) return;
+      this.updateMode = mode;
+      this.pendingTimetableUpdate = undefined;
+    } catch (_) {
+      this.updateToast('课表更新设置保存失败');
       return;
+    } finally {
+      this.updateModeSaving = false;
     }
-    const timetable: EasTimetable | undefined = this.currentTimetable;
-    const now: number = Date.now();
-    if (this.timetableUpdateChecking || this.importing || timetable === undefined ||
-      !EasTimetableImporter.isEasTimetable(timetable) || timetable.endTime < now) {
-      return;
-    }
+    if (mode !== TimetableUpdateMode.MANUAL) void this.checkTimetableUpdate(true);
+  }
+
+  private updateToast(message: string): void {
+    if (!this.pageVisible) return;
+    try { this.getUIContext().getPromptAction().showToast({ message: message }); } catch (_) {}
+  }
+
+  /** 打开或回到首页时按当前课表设置检查，显式点击“检查更新”总是先预览。 */
+  private async checkTimetableUpdate(force: boolean = false, manual: boolean = false): Promise<void> {
+    const timetable = this.currentTimetable;
+    if (this.timetableUpdateChecking || this.timetableUpdatePrompting || this.updateModeSaving || this.importing ||
+      !timetable || !EasTimetableImporter.isEasTimetable(timetable) || (!manual && timetable.endTime < Date.now())) return;
     this.timetableUpdateChecking = true;
     try {
-      const ctx: common.Context = this.getUIContext().getHostContext() as common.Context;
-      const update: EasTimetableUpdate | undefined = await EasTimetableImporter.checkForUpdate(ctx, timetable,
-        force ? 0 : TIMETABLE_UPDATE_INTERVAL_MS);
-      if (update !== undefined) {
-        this.pendingTimetableUpdate = update;
+      const mode = await TimetableUpdateStore.getInstance().loadMode(timetable.id);
+      if (this.currentTimetable?.id !== timetable.id || !this.pageVisible) return;
+      this.updateMode = mode;
+      if (!manual && mode === TimetableUpdateMode.MANUAL) return;
+      if (!manual && this.pendingTimetableUpdate?.timetable.id === timetable.id) {
         this.promptTimetableUpdate();
+        return;
       }
-    } catch (_) {
-      // 过期、离线等情况由教务功能页面各自提示；启动检查不打扰用户。
+      this.pendingTimetableUpdate = undefined;
+      const ctx = this.getUIContext().getHostContext() as common.Context;
+      const update = await EasTimetableImporter.checkForUpdate(ctx, timetable,
+        force || manual ? 0 : TIMETABLE_UPDATE_INTERVAL_MS, manual);
+      if (this.currentTimetable?.id !== timetable.id || this.importing) return;
+      if (!update) {
+        if (manual) this.updateToast('未发现新的课表变动');
+        return;
+      }
+      if (!manual && mode === TimetableUpdateMode.AUTO && update.canAutoApply() && this.canOpenSheet()) {
+        await EasTimetableImporter.applyUpdate(ctx, update);
+        this.updateToast('已自动更新课表，可在历史版本中查看');
+        await this.refreshSummaries(true);
+        return;
+      }
+      this.pendingTimetableUpdate = update;
+      this.promptTimetableUpdate();
+    } catch (error) {
+      if (manual && this.currentTimetable?.id === timetable.id) {
+        this.updateToast(EasUserMessages.fromError(error instanceof Error ? error.message : '', '检查课表失败，请稍后重试'));
+      }
     } finally {
       this.timetableUpdateChecking = false;
     }
@@ -2244,9 +2442,14 @@ struct Home {
     this.timetableUpdateDialog = new CustomDialogController({
       builder: TimetableUpdateDialog({
         changes: update.changes,
-        onApply: async () => {
+        conflicts: update.conflicts,
+        reviewReason: update.reviewReason,
+        title: update.changes.length ? '教务课表有更新' : '核对本地修改',
+        applyLabel: update.changes.length ? '确认更新' : '采用所选',
+        dismissLabel: update.changes.length ? '暂不更新' : '保留本地',
+        onApply: async (selected: string[]) => {
           try {
-            await EasTimetableImporter.applyUpdate(ctx, update);
+            await EasTimetableImporter.applyUpdate(ctx, update, selected);
           } catch (error) {
             if (!EasTimetableImporter.isStaleUpdate(error as Error)) {
               throw error as Error;
@@ -2254,12 +2457,12 @@ struct Home {
             // 检查之后课表又被改过：这份清单作废，按现在的课表重新比较。
             this.timetableUpdatePrompting = false;
             this.getUIContext().getPromptAction().showToast({ message: '课表刚有改动，正在重新比较' });
-            void this.checkTimetableUpdate(true);
+            void this.checkTimetableUpdate(true, true);
             return;
           }
           this.timetableUpdatePrompting = false;
           this.getUIContext().getPromptAction().showToast({ message: '课表已更新' });
-          await this.refreshSummaries();
+          await this.refreshSummaries(true);
         },
         onDismiss: async () => {
           this.timetableUpdatePrompting = false;
@@ -2921,6 +3124,9 @@ struct Home {
 
   /** The complete dock stays centred on phone windows and follows the grip on wide screens. */
   private bottomDockOffset(): number {
+    if (this.hinge && !this.hinge.horizontal && this.currentTab === TAB_TIMETABLE && this.currentTimetable) {
+      return (this.hinge.start - this.homeWidth) / 2 + (this.assistantDockVisible ? 0 : (DOCK_WIDTH - DOCK_NAV_WIDTH) / 2);
+    }
     return this.homeWidth >= DOCK_RAIL_MIN_TABLET_WIDTH ? this.dockOffset() : 0;
   }
 
@@ -3128,6 +3334,7 @@ struct Home {
         // Latch the region at touch-down, before either recognizer starts.
         // Crossing the date row later cannot turn week paging into page paging.
         this.weekGestureActive = this.currentTab === TAB_TIMETABLE && this.currentTimetable !== undefined &&
+          (this.paneSpace() === 0 || event.touches[0].windowX <= this.railGutter() + this.timetableAreaW) &&
           event.touches[0].windowY >= this.timetableDateBottom - TIMETABLE_HEADER_HEIGHT;
       }
       return HitTestMode.Default;
@@ -3238,6 +3445,9 @@ struct Home {
         const scheduleClosed = this.academicPanelOpen && [1, 5, 7, 9].includes(this.academicPanelKind);
         this.academicPanelOpen = false;
         this.academicPanelKind = 0;
+        this.paneTaskEvent = undefined;
+        this.paneTaskSubject = '';
+        this.paneTaskId = '';
         this.friendPanelBack = undefined;
         this.studyPanelBack = undefined;
         this.learningBusy = false;
@@ -3569,8 +3779,14 @@ struct Home {
   @Builder
   private learningPanel(linked: boolean) {
     LearningTasksPanel({
-      initialTaskId: this.pendingLearningTask,
+      initialTaskId: this.pendingLearningTask || this.paneTaskId,
+      timetableId: this.paneTaskEvent?.timetableId ?? '',
+      subjectId: this.paneTaskSubject,
+      examId: this.paneTaskEvent?.type === EasEventType.EXAM ? this.paneTaskEvent.id : '',
+      filterKind: this.paneTaskEvent === undefined ? '' :
+        this.paneTaskEvent.type === EasEventType.EXAM ? 'REVIEW' : 'HOMEWORK',
       onRequestHandled: (id: string) => {
+        if (this.paneTaskId === id) this.paneTaskId = '';
         if (AppStorage.get<string>('hita_learning_open_task') === id) AppStorage.setOrCreate('hita_learning_open_task', '');
       },
       onClose: () => {
@@ -4177,15 +4393,15 @@ struct Home {
   @Builder
   weekDates(side: number) {
     Row() {
-      Text(this.tabletColumns() ? '时间' : this.timetableHeaderMonth(side))
+      Text(this.wideWeekHeader() ? '时间' : this.timetableHeaderMonth(side))
         .width(TIMETABLE_GUTTER_WIDTH)
-        .fontSize(this.tabletColumns() ? HitaDesign.caption : TIMETABLE_HEADER_EMPHASIS_FONT)
+        .fontSize(this.wideWeekHeader() ? HitaDesign.caption : TIMETABLE_HEADER_EMPHASIS_FONT)
         .fontWeight(FontWeight.Medium)
         .fontColor(this.timetableInk('date'))
         .textAlign(TextAlign.Center)
       ForEach(DOW_NAMES, (name: string, dayIndex: number) => {
         Column() {
-          if (this.tabletColumns()) {
+          if (this.wideWeekHeader()) {
             Text('周' + name + '  ' + this.timetableHeaderDate(dayIndex, side))
               .fontSize(HitaDesign.body)
               .minFontSize(HitaDesign.caption)
@@ -4300,6 +4516,74 @@ struct Home {
   }
 
   @Builder
+  private coursePane() {
+    Column() {
+      if (this.paneCourse !== undefined) {
+        TimetableCoursePane({
+          event: this.paneCourse,
+          creaseTop: this.hinge?.horizontal ? this.hinge.start - this.statusBarInset : 0,
+          creaseHeight: this.hinge?.horizontal ? this.hinge.end - this.hinge.start : 0,
+          endTime: this.eventDetailEndTime(this.paneCourse),
+          periodText: Home.coursePeriodText(this.paneCourse),
+          dateText: Home.courseDateText(this.paneCourse.from),
+          progressText: this.courseProgressText(this.paneCourse),
+          revision: this.paneRevision,
+          onMore: (event: EasEventItem) => this.openEventDetail(event.id),
+          onTasks: (event: EasEventItem, subject: string, task: string) => this.openPaneTasks(event, subject, task),
+          onResources: (event: EasEventItem) => { void this.openCourseResources(event, true); }
+        })
+      } else {
+        Text('本周暂无课程或考试')
+          .fontSize(HitaDesign.caption)
+          .fontColor(COLOR_TEXT_SECONDARY)
+          .margin({ top: HitaDesign.spaceLg })
+      }
+    }
+    .width(this.paneWidth())
+    .height('100%')
+    .padding({ top: this.statusBarInset,
+      bottom: this.hinge && !this.hinge.horizontal ? this.navBarInset : this.dockPageInset(),
+      right: this.railMode() ? HitaDesign.spaceXs : HitaDesign.inset, left: HitaDesign.spaceXs })
+    .backgroundColor(COLOR_SURFACE)
+    .position({ x: this.homeWidth - this.railGutter() - this.paneWidth(), y: 0 })
+    .clip(true)
+  }
+
+  @Builder
+  private paneToggle() {
+    Button({ type: ButtonType.Circle }) {
+      SymbolGlyph($r('sys.symbol.rectangle_righthalf_inset_filled'))
+        .fontSize(HitaDesign.iconMd)
+        .fontColor([CompatibleMaterialModifier.foreground(COLOR_PRIMARY)])
+    }
+    .width(HitaDesign.minTouchTarget)
+    .height(HitaDesign.minTouchTarget)
+    .backgroundColor(COLOR_NAV_ACTIVE)
+    .attributeModifier(new CompatibleMaterialModifier(COLOR_NAV_ACTIVE))
+    .margin({ left: HitaDesign.spaceXs })
+    .flexShrink(0)
+    .enabled(!this.timetableAnimating)
+    .accessibilityText(this.paneHidden ? '展开课程侧栏' : '收起课程侧栏')
+    .onClick(() => {
+      if (this.canOpenSheet() && this.timetableDragOffset === 0) this.paneHidden = !this.paneHidden;
+    })
+  }
+
+  @Builder
+  private paneSelection() {
+    ForEach(this.timetableCardSurfaces.filter((card: TimetableCardSurface): boolean =>
+      card.eventIds.includes(this.paneCourse?.id ?? '')), (card: TimetableCardSurface) => {
+      Column()
+        .width(card.width + HitaDesign.space2xs)
+        .height(card.height + HitaDesign.space2xs)
+        .position({ x: card.left - HitaDesign.space2xs / 2, y: card.top - HitaDesign.space2xs / 2 })
+        .borderRadius(card.radius + HitaDesign.space2xs / 2)
+        .border({ width: HitaDesign.space2xs / 2, color: COLOR_PRIMARY })
+        .hitTestBehavior(HitTestMode.None)
+    }, (card: TimetableCardSurface): string => card.renderKey())
+  }
+
+  @Builder
   tabTimetable() {
     Stack({ alignContent: Alignment.Top }) {
       if (this.hasTimetableBackground()) {
@@ -4391,6 +4675,9 @@ struct Home {
                     deleteEffects: this.courseDeleteEffects,
                     onCardClick: (key: string) => this.openCourseCard(key)
                   })
+                  if (this.paneWidth() > 0 && this.paneCourse !== undefined && !this.skippingCourse) {
+                    this.paneSelection()
+                  }
                 }
                 .width('100%')
                 .height(this.timetableCanvasHeight)
@@ -4452,6 +4739,7 @@ struct Home {
         }
         .width(this.railContentWidth())
         .height('100%')
+        .translate({ x: -this.paneSpace() / 2 })
         .backgroundColor(Color.Transparent)
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
         .clip(true)
@@ -4567,6 +4855,9 @@ struct Home {
             .onClick(() => {
               this.onTimetableBackgroundTap();
             })
+            if ((!this.hinge || this.hinge.horizontal) && this.availablePaneWidth() > 0) {
+              this.paneToggle()
+            }
           }
           .width('100%')
           .height(HitaDesign.headerHeight)
@@ -4580,6 +4871,7 @@ struct Home {
         }
       }
       .width(this.railContentWidth())
+      .translate({ x: -this.paneSpace() / 2 })
       .padding({ top: this.statusBarInset })
       .backgroundColor(Color.Transparent)
       .onAreaChange((oldValue: Area, newValue: Area) => {
@@ -4592,6 +4884,10 @@ struct Home {
         }
       })
 
+      if (this.paneWidth() > 0) {
+        this.coursePane()
+      }
+
       TimetableFloatingActions({
         active: this.pageVisible && this.currentTab === TAB_TIMETABLE,
         followGrip: !this.fixedRightRail(),
@@ -4601,7 +4897,7 @@ struct Home {
         interactionBlocked: this.tabTransitionRunning || this.timetableAnimating || this.activeSheetVisible,
         bottomInset: this.dockPageInset(),
         leftInset: this.floatingActionsInGutter() ? 0 : this.railGutter(),
-        rightInset: this.floatingActionsInGutter() ? 0 : this.railGutter(),
+        rightInset: this.floatingActionsInGutter() ? 0 : this.railGutter() + this.paneSpace(),
         edgeMargin: this.floatingActionsInGutter() ? DOCK_GUTTER_ACTION_EDGE : 18,
         onEvening: (): void => { this.timetableScroller.scrollEdge(Edge.Bottom, { velocity: 1200 }); },
         onReturn: (): void => { this.returnToCurrentWeek(); }
@@ -4744,7 +5040,7 @@ struct Home {
               this.openAcademicPanel(3);
             } });
           HitaListRow({ symbol: $r('sys.symbol.magnifyingglass'), title: '空教室',
-            subtitle: '查询可用教室与空闲时段', divider: true, onTap: () => {
+            subtitle: '查询空闲时段与场地借用', divider: true, onTap: () => {
               this.openAcademicPanel(4);
             } });
         }
@@ -4769,6 +5065,12 @@ struct Home {
               (this.sessionInfo?.campus === EasCampus.WEIHAI ? '查询校园卡余额' : '查询余额与消费统计') : '请先登录教务系统',
             onTap: () => {
               this.getUIContext().getRouter().pushUrl({ url: 'pages/CampusCardPage' });
+            } });
+          HitaListRow({ symbol: $r('sys.symbol.wallet'), title: '财务查询',
+            subtitle: (this.sessionInfo?.campus ?? EasCampus.SHENZHEN) === EasCampus.SHENZHEN ?
+              '学宿费、报销与项目经费' : '缴费平台与财务服务', divider: true, onTap: () => {
+              this.getUIContext().getRouter().pushUrl({ url: 'pages/FinancePage',
+                params: { campus: this.sessionInfo?.campus ?? EasCampus.SHENZHEN } });
             } });
           HitaListRow({ symbol: $r('sys.symbol.book'), title: '图书馆',
             subtitle: CampusPortal.library(this.sessionInfo).title,
@@ -4795,6 +5097,7 @@ struct Home {
         this.moreSectionTitle('设置');
         Column() {
           this.classReminderSettings();
+          this.timetableUpdateSettings();
           this.appearanceSettings();
           this.assistantDockSettings();
         }
@@ -4812,6 +5115,16 @@ struct Home {
           HitaListRow({ symbol: $r('sys.symbol.link'), title: '常用入口',
             subtitle: '校园网站与课程攻略', divider: true, onTap: () => {
               this.getUIContext().getRouter().pushUrl({ url: 'pages/PortalsPage' });
+            } });
+          HitaListRow({ symbol: $r('sys.symbol.magnifyingglass'), title: '办事查',
+            subtitle: '校内办事与联系方式', divider: true, onTap: () => {
+              this.getUIContext().getRouter().pushUrl({ url: 'pages/CampusContactsPage',
+                params: { campus: this.sessionInfo?.campus ?? EasCampus.SHENZHEN } });
+            } });
+          HitaListRow({ symbol: $r('sys.symbol.envelope'), title: '校长信箱',
+            subtitle: '向学校反映问题与提出建议', divider: true, onTap: () => {
+              this.getUIContext().getRouter().pushUrl({ url: 'pages/PresidentMailboxPage',
+                params: { campus: this.sessionInfo?.campus ?? EasCampus.SHENZHEN } });
             } });
           HitaListRow({ symbol: $r('sys.symbol.doc_plaintext'), title: '备份与恢复',
             subtitle: '课表、设置与背景', divider: true, onTap: () => this.openBackupSheet() });
@@ -4964,6 +5277,50 @@ struct Home {
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start);
+  }
+
+  @Builder
+  timetableUpdateSettings() {
+    if (this.currentTimetable && EasTimetableImporter.isEasTimetable(this.currentTimetable)) {
+      Column() {
+        HitaListRow({ symbol: $r('sys.symbol.repeat_1'), title: '课表自动更新',
+          subtitle: this.currentTimetable.name, divider: true,
+          accessory: HitaRowAccessory.DISCLOSURE, expanded: this.updateSettingsExpanded, onTap: () => {
+            this.updateSettingsExpanded = !this.updateSettingsExpanded;
+          } })
+        if (this.updateSettingsExpanded) {
+          ImmersiveHeader({ barHeight: 60, materialEnabled: CompatibleSheetMaterial.isEnabled() }) {
+            Row({ space: HitaDesign.spaceXs }) {
+              this.updateOption(TimetableUpdateMode.MANUAL, '手动')
+              this.updateOption(TimetableUpdateMode.CONFIRM, '先确认')
+              this.updateOption(TimetableUpdateMode.AUTO, '自动')
+            }
+            .width('100%')
+            .padding({ left: HitaDesign.inset, right: HitaDesign.inset, top: HitaDesign.space2xs, bottom: HitaDesign.spaceSm })
+          }
+          Row({ space: HitaDesign.spaceXs }) {
+            Text(this.updateMode === TimetableUpdateMode.AUTO ? '调课、删课或有冲突时先确认' :
+              (this.updateMode === TimetableUpdateMode.MANUAL ? '仅手动检查' : '发现变动后先核对'))
+              .fontSize(HitaDesign.caption).fontColor(COLOR_TEXT_SECONDARY).layoutWeight(1)
+            HitaButton({ label: this.timetableUpdateChecking ? '检查中' : '检查更新', fitContent: true,
+              variant: HitaButtonVariant.SECONDARY, buttonHeight: UPDATE_CHECK_HEIGHT,
+              disabled: this.timetableUpdateChecking || this.updateModeSaving || this.importing,
+              onTap: () => { void this.checkTimetableUpdate(true, true); } })
+              .responseRegion({ x: 0, y: (UPDATE_CHECK_HEIGHT - HitaDesign.minTouchTarget) / 2,
+                width: '100%', height: HitaDesign.minTouchTarget })
+          }
+          .width('100%')
+          .padding({ left: HitaDesign.inset, right: HitaDesign.inset, bottom: HitaDesign.spaceSm })
+        }
+      }.width('100%')
+    }
+  }
+
+  @Builder
+  updateOption(mode: TimetableUpdateMode, label: string) {
+    MoreSettingChoice({ group: 'timetable_update', value: mode, label: label, accessibilityLabel: '课表自动更新：' + label,
+      selected: this.updateMode === mode, available: !this.updateModeSaving && !this.timetableUpdateChecking,
+      onSelect: () => { void this.setUpdateMode(mode); } })
   }
 
   @Builder
@@ -5133,9 +5490,14 @@ struct Home {
     })
   }
 
-  private async openCourseResources(event: EasEventItem): Promise<void> {
-    if (!this.activeSheetVisible || this.skippingCourse || event.type !== EasEventType.CLASS) return;
-    await this.closeCourseSheetBeforeSkip();
+  private async openCourseResources(event: EasEventItem, fromPane: boolean = false): Promise<void> {
+    if (this.skippingCourse || event.type !== EasEventType.CLASS) return;
+    if (fromPane) {
+      if (!this.canOpenSheet() || this.paneCourse?.id !== event.id || this.timetableAnimating) return;
+    } else {
+      if (!this.activeSheetVisible) return;
+      await this.closeCourseSheetBeforeSkip();
+    }
     if (!this.pageVisible) return;
     this.getUIContext().getRouter().pushUrl({
       url: 'pages/CourseResourcesPage',
@@ -5608,6 +5970,29 @@ struct Home {
   }
 
   @Builder
+  courseLiveSettings() {
+    Row({ space: HitaDesign.spaceSm }) {
+      Text(CloudLiveReminders.demoAvailable() ? '实况窗调测' : '课程实况窗')
+        .fontSize(HitaDesign.body)
+        .fontColor(CompatibleSheetMaterial.isEnabled() ? CompatibleMaterialModifier.foreground(COLOR_TEXT_PRIMARY) :
+          COLOR_TEXT_PRIMARY).layoutWeight(1)
+      if (CloudLiveReminders.demoAvailable()) {
+        HitaButton({ label: '撤销', fitContent: true, variant: HitaButtonVariant.NEUTRAL,
+          buttonHeight: UPDATE_CHECK_HEIGHT, disabled: this.reminderBusy,
+          onTap: () => { void this.changeCourseLive(false); } })
+      }
+      HitaButton({ label: CloudLiveReminders.demoAvailable() ? '测试' : (this.courseLiveEnabled ? '关闭' : '开启'),
+        fitContent: true, variant: HitaButtonVariant.SECONDARY, buttonHeight: UPDATE_CHECK_HEIGHT,
+        disabled: this.reminderBusy || (!CloudLiveReminders.demoAvailable() && !this.courseLiveEnabled && !this.classReminderEnabled),
+        onTap: () => { void this.changeCourseLive(!this.courseLiveEnabled || CloudLiveReminders.demoAvailable()); } })
+    }.width('100%').constraintSize({ minHeight: 48 }).alignItems(VerticalAlign.Center)
+    if (this.courseLiveStatus) {
+      Text(this.courseLiveStatus).fontSize(HitaDesign.caption).fontColor(COLOR_TEXT_SECONDARY)
+        .width('100%').margin({ bottom: HitaDesign.spaceSm })
+    }
+  }
+
+  @Builder
   classReminderSettings() {
     Column() {
       HitaListRow({ symbol: $r('sys.symbol.bell'), title: '课程与考试提醒',
@@ -5621,7 +6006,10 @@ struct Home {
         } });
       if (this.reminderExpanded) {
         Column() {
-        ImmersiveHeader({ barHeight: this.reminderMaterialHeight, materialEnabled: CompatibleSheetMaterial.isEnabled() }) {
+        ImmersiveHeader({ barHeight: Math.max(this.reminderMaterialHeight, 231 +
+          (CloudLiveReminders.demoAvailable() || (CloudLiveReminders.productionAvailable() &&
+            (this.classReminderEnabled || this.courseLiveEnabled || this.courseLiveStatus.length > 0)) ? 48 : 0) +
+          (this.courseLiveStatus.length > 0 ? 48 : 0)), materialEnabled: CompatibleSheetMaterial.isEnabled() }) {
         Column() {
           Column() {
             Row() {
@@ -5665,6 +6053,10 @@ struct Home {
             .enabled(!this.reminderBusy)
             .accessibilityText('提醒时间，上课前 ' + this.reminderLeadMinutes.toString() + ' 分钟，点击修改')
             .onClick(() => { this.showReminderTimePicker(); });
+            if (CloudLiveReminders.demoAvailable() ||
+              (CloudLiveReminders.productionAvailable() && (this.classReminderEnabled || this.courseLiveEnabled || this.courseLiveStatus.length > 0))) {
+              this.courseLiveSettings()
+            }
             Divider().color($r('app.color.hita_divider')).margin({ top: HitaDesign.space2xs, bottom: HitaDesign.space2xs });
             Row() {
               Text('开启考试提醒')

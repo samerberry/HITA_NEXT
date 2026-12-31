@@ -1,5 +1,6 @@
 import { CreditIdentity, CreditRequirement, CreditGroup, CreditGroupCourse, CreditCourseRecord,
   OfficialCreditProgress } from './CreditModels';
+import { CreditStatus, creditStatus } from './CreditStatus';
 
 // Field aliases and endpoint schemas follow Android ShenzhenCreditProgressParser.
 type JsonRow = Record<string, Object>;
@@ -137,8 +138,11 @@ export class ShenzhenCreditParser {
       if (seen.has(value.id)) continue;
       seen.add(value.id);
       value.required = required;
-      value.completed = numberAt(source, ['ywcxf', 'YWCXF']) ?? 0;
-      value.remaining = numberAt(source, ['wwcxf', 'WWCXF']) ?? Math.max(0, required - value.completed);
+      const completed = numberAt(source, ['ywcxf', 'YWCXF']);
+      const remaining = numberAt(source, ['wwcxf', 'WWCXF']);
+      value.remainingKnown = remaining !== undefined || completed !== undefined;
+      value.completed = completed ?? Math.max(0, required - (remaining ?? required));
+      value.remaining = remaining ?? Math.max(0, required - value.completed);
       value.hours = numberAt(source, ['ywcxs', 'YWCXS']);
       value.creditedMooc = numberAt(source, ['moochdxf', 'MOOCHDXF']) ?? 0;
       value.earnedMooc = numberAt(source, ['moocsjhdxf', 'MOOCSJHDXF']) ?? 0;
@@ -161,19 +165,24 @@ export class ShenzhenCreditParser {
     return result;
   }
 
-  private static visitGroups(rows: Object[], depth: number, result: CreditGroup[], seen: Set<string>): void {
+  private static visitGroups(rows: Object[], depth: number, result: CreditGroup[], seen: Set<string>,
+    parentId: string = ''): void {
     if (depth > 20) return;
     for (const item of rows) {
       const source = row(item);
       const value = new CreditGroup();
       value.id = text(source, ['kzid', 'KZID']);
-      value.parentId = text(source, ['fkzid', 'FKZID']);
+      value.parentId = text(source, ['fkzid', 'FKZID']) || parentId;
       value.name = text(source, ['title', 'TITLE', 'kzmc', 'KZMC']);
       value.depth = depth;
       value.required = numberAt(source, ['yqxdxf', 'YQXDXF']);
-      value.completed = numberAt(source, ['wc_xf', 'WC_XF']) ?? 0;
+      const earned = numberAt(source, ['wc_xf', 'WC_XF']);
+      value.creditsKnown = earned !== undefined;
+      value.completed = earned ?? 0;
       value.requiredCourses = numberAt(source, ['yqxdms', 'YQXDMS']);
-      value.completedCourses = numberAt(source, ['wc_ms', 'WC_MS']) ?? 0;
+      const count = numberAt(source, ['wc_ms', 'WC_MS']);
+      value.countKnown = count !== undefined;
+      value.completedCourses = count ?? 0;
       const passed = text(source, ['sftg', 'SFTG']).toLowerCase();
       value.passed = ['1', 'true', 'yes', '是'].includes(passed) ? true :
         ['0', 'false', 'no', '否'].includes(passed) ? false :
@@ -186,7 +195,7 @@ export class ShenzhenCreditParser {
         seen.add(value.id);
         result.push(value);
       }
-      ShenzhenCreditParser.visitGroups(children, depth + 1, result, seen);
+      ShenzhenCreditParser.visitGroups(children, depth + 1, result, seen, value.id);
     }
   }
 
@@ -207,8 +216,13 @@ export class ShenzhenCreditParser {
       value.credits = numberAt(source, ['xf', 'XF']) ?? 0;
       value.term = text(source, ['tjkkxnxq', 'TJKKXNXQ']);
       value.nature = text(source, ['kcxzmc', 'KCXZMC']);
-      value.completed = text(source, ['sfyxkc', 'SFYXKC']) === '1' ||
-        text(source, ['zpcj', 'ZPCJ', 'xscj', 'XSCJ']).length > 0;
+      const done = text(source, ['sfyxkc', 'SFYXKC']);
+      value.status = creditStatus(text(source, ['zpcj', 'ZPCJ', 'xscj', 'XSCJ']));
+      if (value.status === CreditStatus.UNKNOWN) {
+        if (done === '1') value.status = CreditStatus.PASSED;
+        if (done === '0') value.status = CreditStatus.OPEN;
+      }
+      value.completed = value.status === CreditStatus.PASSED;
       result.push(value);
     }
     return result;

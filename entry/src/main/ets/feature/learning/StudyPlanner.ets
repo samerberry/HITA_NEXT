@@ -63,13 +63,28 @@ export class StudyPlanner {
   /** events 包含所有需要避开的课次、考试和个人日程。截止时间为 0 表示不设限。 */
   static suggest(table: EasTimetable, events: EasEventItem[], now: number, minutes: number = 60,
     period: StudyPeriod = StudyPeriod.ANY, deadline: number = 0): StudySlot[] {
+    return StudyPlanner.scan(table, events, now, minutes, period, deadline, now, DAYS, MAX_SLOTS);
+  }
+
+  /** 从开考日期往前倒推，在复习期内保留各天可选的时段，不受首页推荐条数限制。 */
+  static beforeExam(table: EasTimetable, events: EasEventItem[], now: number, minutes: number,
+    examAt: number, days: number): StudySlot[] {
+    if (!Number.isInteger(days) || days < 1 || days > 30 || !Number.isSafeInteger(examAt) || examAt <= now) return [];
+    const date = new Date(examAt);
+    const start = new Date(date.getFullYear(), date.getMonth(), date.getDate() - days).getTime();
+    return StudyPlanner.scan(table, events, now, minutes, StudyPeriod.ANY, examAt - STUDY_BUFFER,
+      start, days + 1, (days + 1) * 3);
+  }
+
+  private static scan(table: EasTimetable, events: EasEventItem[], now: number, minutes: number,
+    period: StudyPeriod, deadline: number, startDay: number, days: number, limit: number): StudySlot[] {
     if (!Number.isSafeInteger(now) || !Number.isSafeInteger(table.startTime) || table.startTime <= 0 ||
       !Number.isSafeInteger(table.endTime) || table.endTime <= table.startTime ||
       !Number.isSafeInteger(deadline) || deadline < 0 || ![30, 45, 60, 90, 120].includes(minutes)) return [];
     const duration = minutes * MINUTE;
     const first = Math.max(now + STUDY_BUFFER, table.startTime);
-    const today = new Date(now);
-    const after = new Date(today.getFullYear(), today.getMonth(), today.getDate() + DAYS).getTime();
+    const today = new Date(startDay);
+    const after = new Date(today.getFullYear(), today.getMonth(), today.getDate() + days).getTime();
     const last = Math.min(table.endTime, after, deadline || after);
     if (first + duration > last) return [];
 
@@ -83,7 +98,7 @@ export class StudyPlanner {
     ];
     const slots: StudySlot[] = [];
     // 按本地自然日推进，每个时段只给一个时间，避免连续几条仅相差五分钟。
-    for (let offset = 0; offset < DAYS; offset++) {
+    for (let offset = 0; offset < days; offset++) {
       const date = new Date(today.getFullYear(), today.getMonth(), today.getDate() + offset);
       for (const window of windows) {
         if (period !== StudyPeriod.ANY && period !== window.period) continue;
@@ -97,7 +112,7 @@ export class StudyPlanner {
         slot.to = from + duration;
         slot.period = window.period;
         slots.push(slot);
-        if (slots.length === MAX_SLOTS) return slots;
+        if (slots.length === limit) return slots;
       }
     }
     return slots;

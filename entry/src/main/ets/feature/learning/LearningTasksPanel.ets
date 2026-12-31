@@ -1,8 +1,7 @@
 import { common } from '@kit.AbilityKit';
-import { promptAction } from '@kit.ArkUI';
 import { RdbHelper } from '../../common/db/RdbHelper';
 import { LearningContext, LearningTask, LearningTaskKind, LearningTaskRules } from '../../common/model/learning/LearningTask';
-import { EasEventItem, EasTermSubject, newId } from '../../common/model/timetable/TimetableModels';
+import { EasEventItem, EasEventType, EasTermSubject, newId } from '../../common/model/timetable/TimetableModels';
 import { EasTimeTools } from '../../common/util/EasTimeTools';
 import { ScheduleChangeSignal } from '../../common/util/ScheduleChangeSignal';
 import { HitaDesign } from '../../common/theme/HitaDesign';
@@ -17,8 +16,13 @@ import { HitaButton, HitaButtonVariant } from '../../common/components/HitaButto
 import { CourseModeSegment } from '../timetable/views/CourseModeSegment';
 import { LearningTaskEditor } from './LearningTaskEditor';
 import { LearningTaskReminders } from './LearningTaskReminders';
+import { ExamReviewPanel } from './ExamReviewPanel';
+import { ExamReviewPlan } from './ExamReviewPlan';
 import { HitaListRow, HitaRowAccessory } from '../../common/components/HitaListRow';
+import { SelectionSheetList, SelectionSheetOption } from '../../common/components/SelectionSheetList';
+import { SheetContent } from '../../common/components/SheetContent';
 import { HOMEWORK_REMINDER_MINUTES, HomeworkBoard, platformName } from './platform/HomeworkBoard';
+import { HomeworkCourses } from './platform/HomeworkCourses';
 import { HomeworkPlatforms } from './platform/HomeworkPlatforms';
 import { HomeworkManager } from './platform/HomeworkManager';
 import { HomeworkService } from './platform/HomeworkService';
@@ -58,6 +62,12 @@ export struct LearningTasksPanel {
   @State private boards: HomeworkBoard[] = [];
   @State private refreshing: boolean = false;
   @State private refreshError: string = '';
+  @State private courseSheetVisible: boolean = false;
+  @State private courseQuery: string = '';
+  @State private courseOptions: SelectionSheetOption[] = [];
+  private courseSheetDismissing: boolean = false;
+  private courseTask?: LearningTask;
+  private courseChoices?: HomeworkCourses;
   private boardGeneration: number = 0;
   @StorageProp('hita_nav_bar_vp') navBarInset: number = 16;
   private active: boolean = false;
@@ -183,7 +193,7 @@ export struct LearningTasksPanel {
   }
 
   private async openRequestedTask(): Promise<void> {
-    if (this.busy || this.confirmingTaskSwitch || !this.requestedTaskId) return;
+    if (this.busy || this.courseSheetVisible || this.courseSheetDismissing || this.confirmingTaskSwitch || !this.requestedTaskId) return;
     if (this.editing && this.draftDirty && this.draft.id !== this.requestedTaskId &&
       this.tasks.some(item => item.id === this.requestedTaskId)) {
       this.confirmingTaskSwitch = true;
@@ -358,35 +368,73 @@ export struct LearningTasksPanel {
       const name = platformName(task.platform);
       const canOpen = HomeworkService.canOpen(task.platform, task.platformLink);
       const canRemind = task.dueAt > Date.now();
-      const buttons: promptAction.Button[] = [];
-      if (canOpen) buttons.push({ text: '打开' + name, color: $r('app.color.hita_primary') });
-      if (canRemind) buttons.push({ text: task.remindAt ? '更改提醒' : '设置提醒', color: $r('app.color.hita_primary') });
-      const hideIndex = buttons.length;
-      buttons.push({ text: '在本机收起', color: $r('app.color.hita_text_secondary') });
-      if (buttons.length < 3) buttons.push({ text: '关闭', color: $r('app.color.hita_text_secondary') });
+      const buttons: AlertDialogButtonOptions[] = [];
+      const link = task.platformCourseLink;
+      const linked = link ? LearningTaskRules.platformSubject(task, this.data, link.timetableId) : undefined;
+      if (canOpen) buttons.push({ value: '打开' + name, action: () => {
+        if (this.active) void this.getUIContext().getRouter().pushUrl({
+          url: 'pages/WebBrowserPage', params: { title: name, url: task.platformLink }
+        }).catch(() => {});
+      } });
+      if (canRemind) buttons.push({ value: task.remindAt ? '更改提醒' : '设置提醒', action: () => {
+        if (this.active) this.pickPlatformReminder(task);
+      } });
+      if (task.platformCourseId.trim() && (link || this.data.subjects.length)) {
+        buttons.push({ value: link ? '更改关联' : '关联课程', action: () => this.choosePlatformCourse(task) });
+      }
+      buttons.push({ value: '在本机收起', fontColor: $r('app.color.hita_text_secondary'),
+        action: () => { void this.setPlatformHidden([task], true); } });
+      if (buttons.length < 3) buttons.push({ value: '关闭', action: () => {} });
       const checked = task.platformCheckedAt;
-      const answer = await this.getUIContext().getPromptAction().showDialog({
+      this.getUIContext().showAlertDialog({
         title: task.title,
-        message: this.courseLabel(task) + '\n' + this.deadlineText(task) +
+        message: this.courseLabel(task) + (link ? '\n关联课程 · ' + (linked?.name ?? '请重新选择') : '') +
+          '\n' + this.deadlineText(task) +
           (checked ? '\n上次核对 · ' + EasTimeTools.printDate(checked) + ' ' + EasTimeTools.printTime(checked) : '') +
           (reminder && canRemind ? '\n' + reminder + ' · ' + EasTimeTools.printDate(task.remindAt) + ' ' +
             EasTimeTools.printTime(task.remindAt) : ''),
         buttons: buttons
       });
-      if (!this.active || answer.index < 0 || answer.index > hideIndex) return;
-      if (answer.index === hideIndex) {
-        await this.setPlatformHidden([task], true);
-        return;
-      }
-      if (canRemind && answer.index === (canOpen ? 1 : 0)) {
-        this.pickPlatformReminder(task);
-        return;
-      }
-      if (!canOpen) return;
-      await this.getUIContext().getRouter().pushUrl({
-        url: 'pages/WebBrowserPage', params: { title: name, url: task.platformLink }
-      });
     } catch (_) {}
+  }
+
+  private choosePlatformCourse(task: LearningTask): void {
+    if (!this.active || this.busy || this.courseSheetVisible || this.courseSheetDismissing) return;
+    this.courseTask = task;
+    this.courseChoices = new HomeworkCourses(task, this.data);
+    this.courseOptions = this.courseChoices.options;
+    this.courseSheetVisible = true;
+  }
+
+  private filteredCourseOptions(): SelectionSheetOption[] {
+    const query = this.courseQuery.trim().toLowerCase();
+    if (!query) return this.courseOptions;
+    return this.courseOptions.filter(option => !!option.id && (option.title + ' ' + option.subtitle).toLowerCase().includes(query));
+  }
+
+  private async savePlatformCourse(id: string): Promise<void> {
+    const task = this.courseTask;
+    const target = this.courseChoices?.targets.get(id);
+    if (!this.active || this.busy || !task || !this.courseSheetVisible || this.courseSheetDismissing ||
+      (id ? !target : !task.platformCourseLink)) return;
+    this.courseSheetVisible = false;
+    this.setBusy(true);
+    let message = target ? '已关联到“' + target.subjectName + '”' : '已解除关联';
+    try {
+      await HomeworkService.setCourse(task, target);
+    } catch (error) {
+      const reason = HomeworkService.reason(error as Error);
+      message = reason === 'changed' ? '作业已更新，请重新打开' : reason === 'course' ? '课程已变化，请重新选择' :
+        reason === 'busy' ? '正在同步，请稍后重试' : reason === 'auth' ? '请重新连接作业平台' : '关联保存失败，请重试';
+    } finally {
+      this.setBusy(false);
+    }
+    if (this.active) {
+      await Promise.all([this.load(), this.readBoards()]);
+      if (this.active) {
+        try { this.getUIContext().getPromptAction().showToast({ message: message }); } catch (_) {}
+      }
+    }
   }
 
   private async setPlatformHidden(tasks: LearningTask[], hidden: boolean): Promise<boolean> {
@@ -482,8 +530,44 @@ export struct LearningTasksPanel {
 
   private deadlineText(task: LearningTask): string {
     if (task.dueAt === 0) return '未设截止日期';
+    if (task.reviewMinutes && !task.allDay) {
+      const from = task.dueAt - task.reviewMinutes * 60000;
+      return EasTimeTools.printDate(from) + ' · ' + EasTimeTools.printTime(from) + ' – ' + EasTimeTools.printTime(task.dueAt) +
+        (LearningTaskRules.group(task, this.now) === 0 ? ' · 已逾期' : '');
+    }
     return EasTimeTools.printDate(task.dueAt) + (task.allDay ? ' · 全天' : ' ' + EasTimeTools.printTime(task.dueAt)) +
       (LearningTaskRules.group(task, this.now) === 0 ? ' · 已逾期' : '');
+  }
+
+  private upcomingExam(): EasEventItem | undefined {
+    if (!this.examId) return undefined;
+    return this.data.events.find(item => item.type === EasEventType.EXAM && item.id === this.examId &&
+      item.timetableId === this.timetableId && item.from > this.now);
+  }
+
+  private previewReview(examId: string, timetableId: string, days: number, count: number, minutes: number): ExamReviewPlan {
+    const exam = this.data.events.find(item => item.type === EasEventType.EXAM && item.id === examId &&
+      item.timetableId === timetableId);
+    const table = this.data.timetables.find(row => row.id === timetableId);
+    if (table && exam) return ExamReviewPlan.build(table, exam, this.data.events, this.tasks, Date.now(), days, count, minutes);
+    const plan = new ExamReviewPlan();
+    plan.message = '课表或考试已变化，请重新打开';
+    return plan;
+  }
+
+  private async saveReview(plan: ExamReviewPlan, remind: boolean, closeEditor: boolean = false): Promise<void> {
+    if (this.busy || !this.active) throw new Error('请稍后重试');
+    this.setBusy(true);
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      if (remind && !await ClassReminderScheduler.requestNotification(context)) throw new Error('请开启通知权限或关闭提醒');
+      if (!this.active) return;
+      await RdbHelper.getInstance().saveExamReviewPlan(plan, remind);
+      if (this.active && closeEditor && this.editing) this.animatePage(() => { this.editing = false; });
+    } finally {
+      if (this.active) await this.load();
+      this.setBusy(false);
+    }
   }
 
   private changedExam(): EasEventItem | undefined {
@@ -608,13 +692,23 @@ export struct LearningTasksPanel {
           }.width('100%')
         }
       }
+      if (kind === LearningTaskKind.REVIEW && this.upcomingExam() && !this.error && !this.changedExam()) {
+        ListItem() {
+          ExamReviewPanel({
+            onPreview: (days: number, count: number, minutes: number) =>
+              this.previewReview(this.examId, this.timetableId, days, count, minutes),
+            onSave: (plan: ExamReviewPlan, remind: boolean) => this.saveReview(plan, remind)
+          })
+        }
+      }
       if (this.changedExam() !== undefined) {
         ListItem() {
           HitaButton({ label: '考试已改期，调整复习日期', variant: HitaButtonVariant.SECONDARY,
             buttonHeight: HitaDesign.controlHeight, disabled: this.busy, onTap: () => this.confirmShift() })
         }
       }
-      if (this.scoped(kind).length === 0 && this.scoped(kind, this.hiddenTasks).length === 0 && this.error.length === 0) {
+      if (!this.upcomingExam() && this.scoped(kind).length === 0 && this.scoped(kind, this.hiddenTasks).length === 0 &&
+        this.error.length === 0) {
         ListItem() {
           Column({ space: HitaDesign.spaceXs }) {
             SymbolGlyph($r('sys.symbol.doc_text')).fontSize(HitaDesign.iconXl)
@@ -632,7 +726,7 @@ export struct LearningTasksPanel {
             ListItem() { this.taskRow(task) }
               .transition(TransitionEffect.translate({ y: HitaDesign.spaceXs }).combine(TransitionEffect.OPACITY))
           }, (task: LearningTask) => task.id + ':' + task.updatedAt.toString() + ':' + task.remindAt.toString() +
-            ':' + task.platformCheckPending.toString())
+            ':' + task.platformCheckPending.toString() + ':' + (task.platformCourseLink?.subjectId ?? ''))
         }
       }, (group: number) => group.toString())
       if (this.grouped(4, kind).length > 0) {
@@ -726,6 +820,19 @@ export struct LearningTasksPanel {
       .accessibilityLevel(this.editing || this.managingPlatforms || this.managingTasks ? 'no-hide-descendants' : 'auto')
   }
 
+  @Builder
+  private platformCourseSheet() {
+    SheetContent({ fillHeight: true }) {
+      if (this.courseOptions.length > 10) {
+        Search({ value: this.courseQuery, placeholder: '搜索课程、课号或课表' })
+          .onChange((query: string) => { this.courseQuery = query; })
+          .margin({ left: HitaDesign.inset, right: HitaDesign.inset, bottom: HitaDesign.spaceSm })
+      }
+      SelectionSheetList({ title: '关联课表课程', options: this.filteredCourseOptions(),
+        onSelect: (id: string) => { void this.savePlatformCourse(id); } })
+    }
+  }
+
   build() {
     Stack() {
       this.overview()
@@ -744,6 +851,10 @@ export struct LearningTasksPanel {
       } else if (this.editing) {
         ForEach([this.draft], (task: LearningTask) => {
           LearningTaskEditor({ initialTask: task, data: this.data, isNew: this.isNew,
+            onPreviewReview: (exam: EasEventItem, days: number, count: number, minutes: number) =>
+              this.previewReview(exam.id, exam.timetableId, days, count, minutes),
+            onSaveReview: (plan: ExamReviewPlan, remind: boolean, closeEditor: boolean) =>
+              this.saveReview(plan, remind, closeEditor),
             onCancel: () => { void this.returnToList(); },
             onSaved: () => { void this.returnToList(); },
             onBusyChanged: (busy: boolean) => this.setBusy(busy),
@@ -755,5 +866,19 @@ export struct LearningTasksPanel {
       }
     }.width('100%').height('100%').clip(true)
       .backgroundColor(CompatibleSheetMaterial.bodyColor($r('app.color.hita_page_f6f7fa')))
+      .bindSheet($$this.courseSheetVisible, this.platformCourseSheet(), CompatibleSheetMaterial.options({
+        height: SheetSize.MEDIUM, dragBar: true, showClose: false, preferType: SheetType.BOTTOM,
+        backgroundColor: $r('app.color.hita_surface'), maskColor: $r('app.color.hita_sheet_mask'),
+        onWillDisappear: () => { this.courseSheetDismissing = true; },
+        onDisappear: () => {
+          this.courseSheetVisible = false;
+          this.courseSheetDismissing = false;
+          this.courseTask = undefined;
+          this.courseChoices = undefined;
+          this.courseOptions = [];
+          this.courseQuery = '';
+          if (this.active && this.requestedTaskId && !this.busy) void this.openRequestedTask();
+        }
+      }))
   }
 }

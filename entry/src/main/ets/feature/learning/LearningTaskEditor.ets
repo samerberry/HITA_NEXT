@@ -14,6 +14,8 @@ import { SelectionSheetList, SelectionSheetOption } from '../../common/component
 import { SheetContent } from '../../common/components/SheetContent';
 import { ClassReminderScheduler } from '../timetable/data/ClassReminderScheduler';
 import { LearningTaskReminders } from './LearningTaskReminders';
+import { ExamReviewPanel } from './ExamReviewPanel';
+import { ExamReviewPlan } from './ExamReviewPlan';
 import { TaskRecognitionPanel } from './TaskRecognitionPanel';
 
 @Component
@@ -29,6 +31,11 @@ export struct LearningTaskEditor {
   onDelete: () => void = () => {};
   onBusyChanged: (busy: boolean) => void = () => {};
   onDraftChanged: (dirty: boolean) => void = () => {};
+  onPreviewReview: (exam: EasEventItem, days: number, count: number, minutes: number) => ExamReviewPlan =
+    () => new ExamReviewPlan();
+  onSaveReview: (plan: ExamReviewPlan, remind: boolean, closeEditor: boolean) => Promise<void> = async () => {
+    throw new Error('暂时无法添加复习计划');
+  };
   @State draft: LearningTask = new LearningTask();
   @State title: string = '';
   @State note: string = '';
@@ -39,6 +46,8 @@ export struct LearningTaskEditor {
   @State error: string = '';
   @State associationSheetVisible: boolean = false;
   @State associationChoices: SelectionSheetOption[] = [];
+  @State private planExam: EasEventItem | undefined = undefined;
+  private pickingPlanExam: boolean = false;
   @StorageProp('hita_nav_bar_vp') navBarInset: number = 16;
   private active: boolean = false;
   private initialized: boolean = false;
@@ -124,13 +133,46 @@ export struct LearningTaskEditor {
       exam.name + ' · ' + EasTimeTools.printDate(exam.from);
   }
 
-  private chooseAssociation(): void {
+  private reviewNotice(message: string): void {
+    try { this.getUIContext().getPromptAction().showToast({ message: message }); } catch (_) {}
+  }
+
+  private openReviewPlan(): void {
+    if (!this.active || this.saving || !this.isNew || this.waiting.length ||
+      this.draft.kind !== LearningTaskKind.REVIEW) return;
+    const exam = LearningTaskRules.exam(this.draft, this.data);
+    this.error = '';
+    if (exam && exam.from > Date.now()) this.planExam = exam;
+    else this.chooseAssociation(true);
+  }
+
+  private async saveReviewPlan(plan: ExamReviewPlan, remind: boolean): Promise<void> {
+    const exam = this.planExam;
+    if (!this.active || this.saving || !exam || plan.examId !== exam.id || plan.timetableId !== exam.timetableId) {
+      throw new Error('考试已变化，请重新选择');
+    }
+    const keepDraft = !!(this.title || this.note || this.draft.dueAt || this.draft.remindAt || !this.draft.showInToday);
+    this.saving = true;
+    try {
+      await this.onSaveReview(plan, remind, !keepDraft);
+      if (this.active && keepDraft) {
+        this.planExam = undefined;
+        this.reviewNotice('已添加复习计划');
+      }
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  private chooseAssociation(forPlan: boolean = false): void {
     if (!this.active || this.saving || this.associationSheetVisible || this.associationSheetDismissing) return;
     const course: boolean = this.draft.kind !== LearningTaskKind.REVIEW;
+    const now = Date.now();
     const choices: SelectionSheetOption[] = course ?
       this.data.subjects.map((subject: EasTermSubject): SelectionSheetOption => ({
         id: subject.id, title: subject.name, subtitle: this.timetableName(subject.timetableId)
-      })) : this.data.events.filter(event => event.type === EasEventType.EXAM).sort((a, b) => a.from - b.from)
+      })) : this.data.events.filter(event => event.type === EasEventType.EXAM && (!forPlan || event.from > now))
+        .sort((a, b) => a.from - b.from)
         .map((exam: EasEventItem): SelectionSheetOption => ({
           id: exam.id, title: exam.name,
           subtitle: EasTimeTools.printDate(exam.from) + ' · ' + this.timetableName(exam.timetableId)
@@ -139,9 +181,14 @@ export struct LearningTaskEditor {
       choices.unshift({ id: '', title: '不关联课程', subtitle: '存为其他待办' });
     }
     if (choices.length === 0) {
+      if (forPlan) {
+        this.reviewNotice('请先导入或添加未开考的考试');
+        return;
+      }
       this.error = course ? '请先新建或导入课程' : '请先在考试页面导入或添加考试';
       return;
     }
+    this.pickingPlanExam = forPlan;
     this.associationChoices = choices;
     this.associationSheetVisible = true;
   }
@@ -152,6 +199,14 @@ export struct LearningTaskEditor {
 
   private pickAssociation(id: string): void {
     if (!this.active || this.saving || this.associationSheetDismissing || !this.associationSheetVisible) return;
+    if (this.pickingPlanExam) {
+      // 试排时切换考试不改动单项复习草稿。
+      const exam = this.data.events.find(item => item.id === id && item.type === EasEventType.EXAM);
+      this.associationSheetVisible = false;
+      if (exam && exam.from > Date.now()) this.planExam = exam;
+      else this.reviewNotice('考试已变化，请重新选择');
+      return;
+    }
     const next: LearningTask = LearningTaskRules.copy(this.draft);
     let subject: EasTermSubject | undefined;
     if (this.sharedEntry && !id) {
@@ -242,6 +297,7 @@ export struct LearningTaskEditor {
     if (this.saving || !this.active) return;
     const next: LearningTask = LearningTaskRules.copy(this.draft);
     next.title = this.title.trim(); next.note = this.note.trim();
+    if (next.allDay || !next.dueAt || next.kind !== LearningTaskKind.REVIEW) next.reviewMinutes = 0;
     const subject: EasTermSubject | undefined = LearningTaskRules.subject(next, this.data);
     if (next.kind === LearningTaskKind.HOMEWORK && subject === undefined &&
       (this.isNew || next.subjectId !== this.initialTask.subjectId)) { this.error = '请选择关联课程'; return; }
@@ -282,7 +338,7 @@ export struct LearningTaskEditor {
         .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).textAlign(TextAlign.End).constraintSize({ maxWidth: '65%' })
       SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(HitaDesign.iconSm).fontColor([$r('app.color.hita_text_secondary')])
     }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
-      .onClick(action).enabled(!this.saving).accessibilityText(label + '，' + value())
+      .onClick(action).enabled(!this.saving).accessibilityText(value() ? label + '，' + value() : label)
   }
 
   build() {
@@ -298,7 +354,7 @@ export struct LearningTaskEditor {
   }
 
   @Builder
-  private form() {
+  private manualForm() {
     Column() {
       ImmersiveHeader({ barHeight: 60, materialEnabled: CompatibleSheetMaterial.isEnabled() }) {
         Row({ space: HitaDesign.spaceXs }) {
@@ -327,6 +383,10 @@ export struct LearningTaskEditor {
               this.field('关联课程', () => this.subjectText(), () => this.chooseAssociation())
             } else if (this.draft.kind === LearningTaskKind.REVIEW) {
               this.field('关联考试', () => this.examText(), () => this.chooseAssociation())
+              if (this.isNew && !this.waiting.length) {
+                Divider().color($r('app.color.hita_divider')).margin({ left: HitaDesign.inset, right: HitaDesign.inset })
+                this.field('倒排复习计划', () => '', () => this.openReviewPlan())
+              }
             }
           }.width('100%').borderRadius(HitaDesign.cardRadius).backgroundColor(CompatibleSheetMaterial.cardColor($r('app.color.hita_surface')))
 
@@ -392,6 +452,45 @@ export struct LearningTaskEditor {
         }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: this.navBarInset + 24 })
       }.width('100%').layoutWeight(1).scrollBar(BarState.Off).align(Alignment.Top)
     }.width('100%').height('100%')
+  }
+
+  @Builder
+  private planForm(exam: EasEventItem) {
+    ImmersiveHeader({ barHeight: 60, materialEnabled: CompatibleSheetMaterial.isEnabled() }) {
+      Row({ space: HitaDesign.spaceXs }) {
+        HeaderBackButton({ onBack: () => { if (!this.saving) this.planExam = undefined; } }).enabled(!this.saving)
+        Text('倒排复习计划').fontSize(HitaDesign.title).fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.hita_text')).layoutWeight(1)
+      }.width('100%').height(60).padding({ left: HitaDesign.inset, right: HitaDesign.inset })
+    }
+    Scroll() {
+      Column({ space: HitaDesign.spaceMd }) {
+        Column() {
+          this.field('关联考试', () => exam.name + ' · ' + EasTimeTools.printDate(exam.from),
+            () => this.chooseAssociation(true))
+        }.width('100%').borderRadius(HitaDesign.cardRadius)
+          .backgroundColor(CompatibleSheetMaterial.cardColor($r('app.color.hita_surface')))
+        ExamReviewPanel({ standalone: true,
+          onPreview: (days: number, count: number, minutes: number) => this.onPreviewReview(exam, days, count, minutes),
+          onSave: (plan: ExamReviewPlan, remind: boolean) => this.saveReviewPlan(plan, remind)
+        })
+      }.width('100%').padding({ left: HitaDesign.inset, right: HitaDesign.inset, top: HitaDesign.spaceSm,
+        bottom: this.navBarInset + HitaDesign.spaceLg })
+    }.width('100%').layoutWeight(1).scrollBar(BarState.Off).align(Alignment.Top)
+  }
+
+  @Builder
+  private form() {
+    Column() {
+      if (this.planExam) {
+        // 切换考试时同时重建考试标题和时段，避免沿用上一次的预览和回调。
+        ForEach([this.planExam], (item: EasEventItem) => {
+          this.planForm(item)
+        }, (item: EasEventItem) => JSON.stringify([item.timetableId, item.id, item.from]))
+      } else {
+        this.manualForm()
+      }
+    }.width('100%').height('100%')
     .bindSheet($$this.associationSheetVisible, this.associationSheet(), CompatibleSheetMaterial.options({
       height: SheetSize.MEDIUM,
       dragBar: true,
@@ -403,6 +502,7 @@ export struct LearningTaskEditor {
       onDisappear: () => {
         this.associationSheetVisible = false;
         this.associationChoices = [];
+        this.pickingPlanExam = false;
         this.associationSheetDismissing = false;
       }
     }))

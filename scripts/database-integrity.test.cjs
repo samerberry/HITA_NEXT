@@ -906,6 +906,27 @@ test('a merge planned before later local edits is rejected without writing anyth
   } finally { f.sql.close(); }
 });
 
+test('自动新增课程落库前重新核对作息及刚加入的考试和日程', async () => {
+  const f = database();
+  try {
+    await seed(f.db);
+    const expectedTable = await f.db.getTimetableById('a', true);
+    const classes = (await f.db.getEventsOfTimetable('a', true)).filter(row => row.type === EasEventType.CLASS);
+    const apply = (offset, expected = expectedTable) => f.db.applyTimetableMerge('a', [],
+      [event('auto', EasEventType.CLASS, 'a', offset)], [], [], [], classes, undefined,
+      { expectedTable: expected, requireFreeTime: true });
+    await f.db.saveEvent(event('just-added', EasEventType.OTHER, 'a', 3 * day));
+    const before = f.snapshot();
+    await assert.rejects(apply(3 * day), /changed since the update check/);
+    await assert.rejects(apply(28 * day), /changed since the update check/);
+    await assert.rejects(apply(4 * day, { ...expectedTable, scheduleStructure: [] }), /changed since the update check/);
+    await assert.rejects(apply(4 * day, { ...expectedTable, startTime: start + day }), /changed since the update check/);
+    assert.deepEqual(f.snapshot(), before);
+    await apply(3 * day + 2 * 3600000);
+    assert.ok(f.snapshot()[2].some(row => row.id === 'auto'), '前一个日程刚结束即可加入');
+  } finally { f.sql.close(); }
+});
+
 test('single event saves extend the term to reach a later exam', async () => {
   const f = database();
   try {
@@ -1645,6 +1666,48 @@ test('platform batch changes commit together and notify projections only once, a
   } finally { f.sql.close(); }
 });
 
+test('倒排复习按整批保存，复核考试与冲突，旧表、已有手动任务和失败回滚保持可用', async () => {
+  const { ExamReviewPlan } = load('feature/learning/ExamReviewPlan.ets');
+  const f = database();
+  try {
+    await seed(f.db);
+    const midnight = new Date().setHours(0, 0, 0, 0);
+    const t = Object.assign(table('review'), { startTime: midnight - day, endTime: midnight + 12 * day });
+    const exam = Object.assign(event('future-exam', EasEventType.EXAM, t.id), {
+      name: '流体力学', from: midnight + 9 * day + 9 * 3600000, to: midnight + 9 * day + 11 * 3600000
+    });
+    await f.db.saveTimetable(t);
+    await f.db.saveEvent(exam);
+    await f.db.saveLearningTask(learningTask({ id: 'written', kind: 'REVIEW', title: '记公式', timetableId: t.id,
+      subjectId: '', examId: exam.id, examName: exam.name, examAt: exam.from }), true);
+    f.sql.exec('ALTER TABLE learning_task DROP COLUMN reviewMinutes');
+    f.db.store.querySql = async text => rowsResult(f.sql.prepare(text).all());
+    await f.db.ensureReviewMinutesColumn();
+    await f.db.ensureReviewMinutesColumn();
+    const [manual] = await f.db.getLearningTasks();
+    assert.equal(manual.reviewMinutes, 0);
+    const plan = ExamReviewPlan.build(t, exam, [exam], [manual], Date.now(), 7, 3, 60);
+    assert.equal(plan.selected.length, 3);
+    const conflict = Object.assign(event('collision', EasEventType.OTHER, t.id), plan.selected[0]);
+    await f.db.saveEvent(conflict);
+    await assert.rejects(f.db.saveExamReviewPlan(plan, true), /时段已变化/);
+    f.sql.exec("DELETE FROM events WHERE id='collision'");
+    await assert.rejects(f.db.saveExamReviewPlan({ ...plan, examAt: exam.from + 1 }, false), /考试已变化/);
+    f.sql.exec("CREATE TRIGGER fail_review BEFORE INSERT ON learning_task WHEN (SELECT count(*) FROM learning_task) = 2 BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    await assert.rejects(f.db.saveExamReviewPlan(plan, true), /disk full/);
+    assert.deepEqual(await f.db.getLearningTasks(), [manual]);
+    f.sql.exec('DROP TRIGGER fail_review');
+    await f.db.saveExamReviewPlan(plan, true);
+    const after = await f.db.getLearningTasks();
+    assert.equal(after.length, 4);
+    assert.deepEqual(after.find(row => row.id === 'written'), manual);
+    assert.equal(after.filter(row => row.examId === exam.id && row.dueAt - row.remindAt === 3600000 &&
+      row.reviewMinutes === 60).length, 3);
+    await assert.rejects(f.db.saveExamReviewPlan(plan, true), /复习安排已变化/);
+    assert.deepEqual(await f.db.getLearningTasks(), after);
+  } finally { f.sql.close(); }
+});
+
 test('upgraded learning tasks default to Today and support hiding independently of notifications', async () => {
   const f = database();
   try {
@@ -1689,6 +1752,149 @@ function studyTools(f) {
   const request = extra => ({ requestKey: 'homework_request_001', courseName: 'Math', title: 'Exercises', dueDate: '2099-11-10', ...extra });
   return { service, state, request, StudyInputError };
 }
+
+function scheduleTools(f) {
+  return load('feature/assistant/ScheduleAssistant.ets', {
+    '../../common/db/RdbHelper': { RdbHelper: { getInstance: () => f.db } },
+    '../timetable/data/TimetableSelectionStore': { TimetableSelectionStore: { loadForQuery: async () => 'a' } },
+    '../learning/LearningTaskReminders': { LearningTaskReminders: {} }
+  }).ScheduleAssistant;
+}
+
+const scheduleRequest = extra => ({ kind: 'schedule', requestKey: 'appointment_001', date: '明天',
+  startTime: '14:00', endTime: '15:00', title: '组会', place: 'A103', ...extra });
+
+test('小艺按日查个人日程，保留跨日和独立事项，不混入其他课表、课程及私人联系人', async t => {
+  t.mock.method(Date, 'now', () => start);
+  const f = database();
+  try {
+    await seed(f.db);
+    const s = scheduleTools(f);
+    await f.db.saveEvent(Object.assign(event('overnight', EasEventType.OTHER, ''), {
+      from: start - 3600000, to: start + 3600000, teacher: 'private', place: 'H106' }));
+    await f.db.saveEvent(event('other', EasEventType.OTHER, 'b'));
+    const first = await s.query({}, { action: 'schedule', limit: 1 });
+    assert.equal(first.total, 2);
+    assert.equal(first.records[0].name, 'overnight');
+    assert.equal(first.records[0].date, '2026-08-30');
+    assert.equal(first.records[0].endDate, '2026-08-31');
+    assert.doesNotMatch(JSON.stringify(first), /private|teacher|subjectId/);
+    assert.equal((await s.query({}, { action: 'schedule', offset: first.nextOffset })).records[0].name, 'memo');
+    assert.equal((await s.query({}, { action: 'schedule', keyword: 'h106' })).total, 1);
+    await assert.rejects(s.query({}, { action: 'schedule', dueDate: '下周' }));
+    await assert.rejects(s.query({}, { action: 'schedule', limit: -1 }));
+  } finally { f.sql.close(); }
+});
+
+test('小艺个人日程仅在本机确认时写入，复用同一草稿，拦截重复、串用编号和伪造确认', async t => {
+  t.mock.method(Date, 'now', () => start);
+  const f = database();
+  try {
+    await seed(f.db);
+    const s = scheduleTools(f), before = f.snapshot();
+    const preview = await s.prepare({}, scheduleRequest({ confirm: true }));
+    assert.equal(preview.status, 'needs_confirmation');
+    assert.equal(preview.kind, 'create_schedule');
+    assert.equal(preview.event.date, '2026-09-01');
+    assert.equal(preview.task, undefined);
+    assert.equal((await s.prepare({}, scheduleRequest({ requestKey: 'appointment_002' }))).operationId, preview.operationId);
+    const conflict = await s.prepare({}, scheduleRequest({ title: '另一场会议' }));
+    assert.equal(conflict.status, 'request_key_conflict');
+    assert.equal(conflict.operationId, undefined);
+    assert.deepEqual(f.snapshot(), before);
+    const h = studyTools(f);
+    assert.equal((await h.service.finish({}, preview.operationId, true)).status, 'saved');
+    await h.service.finish({}, preview.operationId, true);
+    const saved = await s.query({}, { action: 'schedule', dueDate: '明天' });
+    assert.deepEqual(saved.records, [preview.event]);
+    assert.equal((await s.prepare({}, scheduleRequest({ requestKey: 'appointment_003' }))).status, 'already_exists');
+    assert.equal((await s.prepare({}, scheduleRequest({ title: '新会议', requestKey: 'appointment_004' }))).status, 'conflict');
+    assert.equal((await f.db.getLearningTasks()).length, 0);
+  } finally { f.sql.close(); }
+});
+
+test('小艺自习沿用时间表推荐，避开课次、独立事项、复习和十分钟间隔，确认前再次复核', async t => {
+  t.mock.method(Date, 'now', () => start);
+  const f = database();
+  try {
+    await seed(f.db);
+    const s = scheduleTools(f), service = studyTools(f).service;
+    const slots = await s.query({}, { action: 'study', keyword: '上午', minutes: '45' });
+    assert.equal(slots.total, 1);
+    assert.equal(slots.records[0].period, '上午');
+    assert.equal(slots.records[0].startTime, '10:10');
+    const request = { kind: 'study', minutes: 45, keyword: '上午', requestKey: 'today_study' };
+    const draft = await s.prepare({}, request);
+    assert.equal(draft.kind, 'create_study');
+    assert.equal(draft.event.name, '自习');
+    assert.equal(draft.event.startTime, slots.records[0].startTime);
+    assert.equal(draft.event.endTime, '10:55');
+    await f.db.saveLearningTask(learningTask({ kind: 'REVIEW', examId: 'exam', subjectId: '',
+      title: '复习课件', dueAt: start + 11 * 3600000, allDay: false, reviewMinutes: 60 }), true);
+    await assert.rejects(service.finish({}, draft.operationId, true), /复习课件/);
+    assert.equal((await s.prepare({}, request)).operationId, draft.operationId);
+    assert.equal((await s.prepare({}, { ...request, minutes: 90, requestKey: 'long_study' })).status, 'no_slot');
+    const exact = { ...request, requestKey: 'exact_study', date: '明天', startTime: '10:05', endTime: '11:05' };
+    assert.equal((await s.prepare({}, exact)).status, 'conflict');
+    const another = await s.prepare({}, { ...exact, startTime: '10:10' });
+    await f.db.saveEvent(Object.assign(event('独立考试', EasEventType.EXAM, '', day), {
+      from: start + day + 11 * 3600000 + 10 * 60000, to: start + day + 12 * 3600000 }));
+    await assert.rejects(service.finish({}, another.operationId, true), /间隔不足/);
+    assert.equal((await service.finish({}, another.operationId, false)).status, 'cancelled');
+    assert.equal((await service.finish({}, another.operationId, true)).status, 'cancelled');
+    assert.equal((await s.query({}, { action: 'schedule', dueDate: '明天' })).total, 0);
+    const evening = await s.prepare({}, { ...request, keyword: '晚上', requestKey: 'evening_study' });
+    assert.equal((await service.finish({}, evening.operationId, true)).status, 'saved');
+    assert.equal((await s.query({}, { action: 'schedule', keyword: '自习' })).total, 1);
+  } finally { f.sql.close(); }
+});
+
+test('小艺标注每个候选的时段，仅按明确给出的自习时长推算同日结束时间', async t => {
+  t.mock.method(Date, 'now', () => start);
+  const f = database();
+  try {
+    await seed(f.db);
+    const s = scheduleTools(f);
+    const slots = await s.query({}, { action: 'study', dueDate: '明天', minutes: 45 });
+    assert.deepEqual(slots.records.map(row => row.period), ['上午', '下午', '晚上']);
+    const request = { kind: 'study', requestKey: 'start_and_minutes', date: '明天', startTime: '18:40' };
+    for (const minutes of [undefined, null, '', ' ', 0, 35, 45.5, '45分钟']) {
+      await assert.rejects(s.prepare({}, { ...request, minutes }));
+    }
+    for (const time of ['23:15', '23:50', '25:00']) {
+      await assert.rejects(s.prepare({}, { ...request, startTime: time, minutes: 45 }));
+    }
+    await assert.rejects(s.prepare({}, { ...request, kind: 'schedule', title: '组会', minutes: 45 }));
+    assert.equal(f.sql.prepare('SELECT count(*) n FROM assistant_study_operation').get().n, 0);
+    const draft = await s.prepare({}, { ...request, minutes: 45 });
+    assert.equal(draft.status, 'needs_confirmation');
+    assert.equal(draft.event.endTime, '19:25');
+    assert.equal((await s.prepare({}, { ...request, minutes: '45' })).operationId, draft.operationId);
+    assert.equal((await s.prepare({}, { ...request, endTime: '19:25', minutes: 60 })).operationId, draft.operationId);
+    assert.equal((await s.prepare({}, { ...request, minutes: 60 })).status, 'request_key_conflict');
+  } finally { f.sql.close(); }
+});
+
+test('小艺不接受无效日程，回执失败时回滚事件和学期延长', async t => {
+  t.mock.method(Date, 'now', () => start);
+  const f = database();
+  try {
+    await seed(f.db);
+    const s = scheduleTools(f), service = studyTools(f).service;
+    for (const bad of [{ kind: 'course' }, { date: '' }, { date: '昨天' }, { title: '' }, { endTime: '' },
+      { startTime: '25:00' }, { endTime: '13:00' }, { kind: 'study', startTime: '' }, { requestKey: 'short' }]) {
+      await assert.rejects(s.prepare({}, scheduleRequest(bad)));
+    }
+    await assert.rejects(s.query({}, { action: 'study', minutes: 20 }));
+    assert.equal(f.sql.prepare('SELECT count(*) n FROM assistant_study_operation').get().n, 0);
+    const before = f.snapshot();
+    const draft = await s.prepare({}, scheduleRequest({ date: '2026-10-31' }));
+    f.sql.exec("CREATE TRIGGER fail_operation BEFORE UPDATE ON assistant_study_operation BEGIN SELECT RAISE(ABORT, 'failed'); END");
+    await assert.rejects(service.finish({}, draft.operationId, true), /failed/);
+    assert.equal((await f.db.getStudyOperation(draft.operationId)).status, 'pending');
+    assert.deepEqual(f.snapshot(), before);
+  } finally { f.sql.close(); }
+});
 
 const courseRequest = extra => ({ requestKey: 'course_request_001', courseName: '集成运算放大器的应用电路',
   date: '2026-11-11', startTime: '13:00', endTime: '15:45', place: 'H702', ...extra });
@@ -1913,13 +2119,19 @@ test('study drafts survive reload, cancel/expiry never save, and a failed commit
     const first = await h.service.prepare({}, 'create', h.request());
     const reloaded = studyTools(f);
     assert.equal((await reloaded.service.operation({}, first.operationId)).status, 'pending');
-    assert.equal((await reloaded.service.finish({}, first.operationId, false)).status, 'cancelled');
+    const cancelled = reloaded.service.operationView(await reloaded.service.finish({}, first.operationId, false));
+    assert.equal(cancelled.status, 'cancelled');
+    assert.match(cancelled.message, /已取消/);
+    assert.doesNotMatch(cancelled.message, /过期/);
     assert.equal((await h.service.finish({}, first.operationId, true)).status, 'cancelled');
     const expired = await h.service.prepare({}, 'create', h.request({ requestKey: 'expired_key_001' }));
     const body = JSON.parse(f.sql.prepare('SELECT body FROM assistant_study_operation WHERE id=?').get(expired.operationId).body);
     body.createdAt -= 31 * 60000;
     f.sql.prepare('UPDATE assistant_study_operation SET body=? WHERE id=?').run(JSON.stringify(body), body.id);
-    assert.equal((await h.service.operation({}, body.id)).status, 'expired');
+    const receipt = h.service.operationView(await h.service.operation({}, body.id));
+    assert.equal(receipt.status, 'expired');
+    assert.match(receipt.message, /已过期/);
+    assert.doesNotMatch(receipt.message, /取消/);
     await assert.rejects(h.service.finish({}, body.id, true), /过期/);
     const failed = await h.service.prepare({}, 'create', h.request({ requestKey: 'failed_key_001' }));
     f.rejectCommit();
@@ -1952,6 +2164,36 @@ test('homework confirm rechecks a deleted/renamed course, deadline and duplicate
       assert.equal((await f.db.getLearningTasks()).length, mode === 'duplicate' ? 1 : 0);
     } finally { f.sql.close(); }
   }
+});
+
+test('平台任务手动关联后在课程详情和小艺指向同一门课，重名、跨学期不串课', async () => {
+  const f = database();
+  try {
+    await seed(f.db);
+    const h = studyTools(f);
+    await f.db.saveSubject(subject('math-also'));
+    const link = { courseId: 'C', timetableId: 'a', timetableCode: table().code, subjectId: 'math',
+      subjectName: 'Math', subjectCode: '' };
+    await f.db.storeHomeworkBoard({ platform: 'rain', binding: 'local', updatedAt: Date.now(), parts: 1,
+      courseLinks: [link], items: [{ id: '1', title: '习题', course: '离散-005', courseId: 'C', dueAt: 0, link: '' }] });
+    const [task] = await f.db.getLearningTasks(true);
+    const data = await f.db.getLearningContext();
+    assert.ok(LearningTaskRules.belongsToSubject(task, data, 'a', 'math'));
+    assert.equal(LearningTaskRules.belongsToSubject(task, data, 'a', 'math-also'), false);
+    assert.equal(LearningTaskRules.belongsToSubject(task, data, 'b', 'other-subject'), false);
+    for (const keyword of ['Math', '离散-005']) {
+      const rows = await h.service.query({}, { action: 'tasks', subjectId: 'math', keyword });
+      assert.equal(rows.total, 1);
+      assert.deepEqual([rows.records[0].courseName, rows.records[0].subjectId, rows.records[0].readOnly], ['Math', 'math', true]);
+      assert.ok(!JSON.stringify(rows).includes('platformCourseLink'));
+    }
+    assert.equal((await h.service.query({}, { action: 'tasks', subjectId: 'math-also' })).total, 0);
+    h.state.selected = 'b';
+    assert.equal((await h.service.query({}, { action: 'tasks' })).total, 0);
+    data.timetables.find(t => t.id === 'a').code = 'BENBU:2026-20272';
+    assert.equal(LearningTaskRules.belongsToSubject(task, data, 'a', 'math'), false);
+    assert.equal((await f.db.getLearningTasks(true))[0].courseName, '离散-005');
+  } finally { f.sql.close(); }
 });
 
 test('assistant queries visible platform summaries without links or permission to mark them complete', async () => {

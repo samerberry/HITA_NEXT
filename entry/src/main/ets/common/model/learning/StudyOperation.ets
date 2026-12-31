@@ -1,4 +1,4 @@
-import { LearningTask } from './LearningTask';
+import { LearningTask, LearningTaskRules } from './LearningTask';
 import { EasEventItem, EasEventType, EasTermSubject, EasTimetable, newId } from '../timetable/TimetableModels';
 
 /** One dated class occurrence, kept separate from homework and from other calendar items. */
@@ -7,6 +7,32 @@ export class StudyCourseDraft {
   event: EasEventItem = new EasEventItem();
   newSubject: boolean = true;
   termStart: number = 0;
+}
+
+export class StudyScheduleDraft {
+  event: EasEventItem = new EasEventItem();
+  termStart: number = 0;
+  tableCode: string = '';
+
+  static busy(events: EasEventItem[], tasks: LearningTask[], tableId: string): EasEventItem[] {
+    const rows = events.filter(row => row.type !== EasEventType.TAG && row.to > row.from &&
+      (!row.timetableId || row.timetableId === tableId));
+    for (const task of tasks) {
+      if (task.timetableId && task.timetableId !== tableId) continue;
+      const review = LearningTaskRules.reviewBlock(task);
+      if (review) rows.push(review);
+    }
+    return rows;
+  }
+
+  static conflict(rows: EasEventItem[], event: EasEventItem, gap: number): EasEventItem | undefined {
+    return rows.find(row => row.type !== EasEventType.TAG && row.to + gap > event.from && row.from - gap < event.to);
+  }
+}
+
+export function samePersonalEvent(a: EasEventItem, b: EasEventItem): boolean {
+  return a.type === EasEventType.OTHER && b.type === EasEventType.OTHER && a.timetableId === b.timetableId &&
+    a.name === b.name && a.place === b.place && a.from === b.from && a.to === b.to;
 }
 
 export function normalizedCourseName(value: string): string { return value.replace(/\s+/g, '').toLowerCase(); }
@@ -41,6 +67,7 @@ export class StudyOperation {
   timetableName: string = '';
   task: LearningTask = new LearningTask();
   course: StudyCourseDraft = new StudyCourseDraft();
+  schedule?: StudyScheduleDraft;
 }
 
 export function studyOperationExpired(operation: StudyOperation, now: number): boolean {
@@ -48,6 +75,11 @@ export function studyOperationExpired(operation: StudyOperation, now: number): b
 }
 
 export function sameStudyOperationTarget(a: StudyOperation, b: StudyOperation): boolean {
+  if (a.schedule || b.schedule) {
+    return a.kind === b.kind && a.schedule !== undefined && b.schedule !== undefined &&
+      a.schedule.tableCode === b.schedule.tableCode && a.schedule.termStart === b.schedule.termStart &&
+      samePersonalEvent(a.schedule.event, b.schedule.event);
+  }
   if (a.kind === 'create_course' || b.kind === 'create_course') {
     return a.kind === b.kind && a.course.newSubject === b.course.newSubject &&
       a.course.termStart === b.course.termStart && sameStudyCourse(a.course.event, b.course.event) &&

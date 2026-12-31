@@ -692,6 +692,17 @@ export struct ScorePage {
 
   private number(value: number): string { return value < 0 ? '—' : Number(value.toFixed(2)).toString(); }
 
+  private openTeachingEvaluation(): void {
+    if (this.demoMode || this.webBridgeActive) return;
+    const ui = this.getUIContext();
+    const router = ui.getRouter();
+    const campus = CAMPUSES[this.campusIndex];
+    const studentType = this.session?.campus === campus ? this.session.getStudentType() : '1';
+    if (this.presentedAsSheet) this.onClose();
+    router.pushUrl({ url: 'pages/TeachingEvaluationPage', params: { campus: campus, studentType: studentType } })
+      .catch(() => { ui.getPromptAction().showToast({ message: '暂时无法打开教学评价' }); });
+  }
+
   @Builder
   metric(label: string, value: string) {
     Column({ space: HitaDesign.space2xs }) {
@@ -957,19 +968,23 @@ export struct ScorePage {
 
       ImmersiveHeader({ barHeight: HEADER_HEIGHT, materialEnabled: !this.presentedAsSheet ||
         CompatibleSheetMaterial.isEnabled() }) {
-        Row({ space: 12 }) {
+        Row({ space: HitaDesign.spaceXs }) {
           HeaderBackButton({ onBack: () => {
             if (this.webBridgeActive) this.closeWebBridge();
             else if (this.presentedAsSheet) this.onClose();
             else this.getUIContext().getRouter().back();
           } })
           Text(this.webBridgeActive ? '网页通道读取成绩' : '成绩与统计').fontSize(HitaDesign.title).fontWeight(FontWeight.Medium).fontColor($r('app.color.hita_text'))
+            .minFontSize(HitaDesign.body).maxFontSize(HitaDesign.title)
             .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           if (this.webBridgeActive) {
             HeaderActionButton({ label: '立即读取', disabled: false,
               materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(),
               onTap: () => this.triggerManualGradeRead() })
           } else {
+            HeaderActionButton({ label: '教学评价', disabled: this.demoMode,
+              materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(),
+              onTap: () => this.openTeachingEvaluation() })
             HeaderActionButton({ label: '刷新', disabled: this.loading,
               materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(),
               onTap: () => this.loadTerms() })

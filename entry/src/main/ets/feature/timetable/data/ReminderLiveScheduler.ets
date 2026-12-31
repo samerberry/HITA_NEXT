@@ -5,7 +5,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EasEventItem } from '../../../common/model/timetable/TimetableModels';
 import { ClassReminderStore } from './ClassReminderStore';
 import { CalendarReminderOptions } from './CalendarSyncStore';
-import { ReminderLivePlan } from './ReminderLivePlan';
+import { EXAM_LIVE_ENABLED, ReminderLivePlan } from './ReminderLivePlan';
 import { COURSE_LIVE_ID, EXAM_LIVE_ID, ReminderLiveView } from './ReminderLiveView';
 import { selectedReminderBlocks } from './SelectedReminderBlocks';
 import { CloudLiveReminders } from './CloudLiveReminders';
@@ -43,6 +43,9 @@ export class ReminderLiveScheduler {
   }
 
   static sync(context: common.Context, blocks: EasEventItem[], options: CalendarReminderOptions): Promise<void> {
+    // Only the complete reminder snapshot can revoke existing cloud appointments. A deferred
+    // local wake may have no data at all when the local live view switch is off.
+    CloudLiveReminders.schedule(context, blocks, options);
     return ReminderLiveScheduler.enqueue(() => ReminderLiveScheduler.apply(context, blocks, options, 0));
   }
 
@@ -53,7 +56,8 @@ export class ReminderLiveScheduler {
       const store = ClassReminderStore.getInstance();
       await store.init(context);
       const options = await store.options();
-      const blocks: EasEventItem[] = options.liveViews && (options.classes || options.exams) ?
+      const localCourses = options.classes && !CloudLiveReminders.productionAvailable();
+      const blocks: EasEventItem[] = options.liveViews && (localCourses || (EXAM_LIVE_ENABLED && options.exams)) ?
         await selectedReminderBlocks(context) : [];
       await ReminderLiveScheduler.apply(context, blocks, options, runningId);
     });
@@ -91,10 +95,8 @@ export class ReminderLiveScheduler {
 
   private static async apply(context: common.Context, blocks: EasEventItem[], options: CalendarReminderOptions,
     runningId: number): Promise<void> {
-    await CloudLiveReminders.restore(context).catch((e: Error) => ReminderLiveScheduler.report('cloud', e));
     const now = Date.now();
-    const plan = ReminderLivePlan.at(blocks, options, now);
-    CloudLiveReminders.schedule(context, blocks, options, (): void => { void ReminderLiveScheduler.refresh(context); });
+    const plan = ReminderLivePlan.at(blocks, options, now, !CloudLiveReminders.productionAvailable());
     clearTimeout(ReminderLiveScheduler.timer);
     if (ReminderLiveScheduler.appAttached && plan.next > 0) {
       let next = plan.next;
@@ -112,11 +114,9 @@ export class ReminderLiveScheduler {
       ReminderLiveScheduler.watchClock(context, Boolean(plan.course || plan.exam))
         .catch((e: Error) => ReminderLiveScheduler.report('clock', e)),
       ReminderLiveScheduler.setWake(context, plan.next, runningId).catch((e: Error) => ReminderLiveScheduler.report('work', e)),
-      ReminderLiveView.reconcile(context, COURSE_LIVE_ID,
-        CloudLiveReminders.owns(plan.course, options.classMinutes) ? undefined : plan.course)
+      ReminderLiveView.reconcile(context, COURSE_LIVE_ID, plan.course)
         .catch((e: Error) => ReminderLiveScheduler.report('course', e)),
-      ReminderLiveView.reconcile(context, EXAM_LIVE_ID,
-        CloudLiveReminders.owns(plan.exam, options.examMinutes) ? undefined : plan.exam)
+      ReminderLiveView.reconcile(context, EXAM_LIVE_ID, plan.exam)
         .catch((e: Error) => ReminderLiveScheduler.report('exam', e))
     ]);
   }

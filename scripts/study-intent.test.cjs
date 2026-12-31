@@ -82,6 +82,27 @@ test('background tools only read/prepare and cannot open or commit a confirmatio
   assert.equal((await h.executor.onExecuteInUIAbilityForegroundMode('PrepareCourse', {}, {})).code, 4);
 });
 
+test('personal events and study drafts show the correct confirmation and do not request homework permissions', async () => {
+  for (const [kind, message] of [['create_schedule', '已添加日程'], ['create_study', '已安排自习']]) {
+    const h = harness();
+    h.state.operation.kind = kind;
+    h.state.operation.schedule = { event: { name: 'test', place: '' } };
+    h.state.permission = false;
+    h.state.operation.task.remindAt = 10000;
+    const response = await h.executor.onExecuteInUIAbilityForegroundMode('ConfirmLearningOperation',
+      { operationId: 'operation' }, {});
+    assert.equal(h.data(response).status, 'needs_confirmation');
+    assert.deepEqual(h.state.opened, ['operation']);
+    assert.equal(h.state.writes, 0);
+    const page = h.page();
+    await page.finish(true);
+    assert.equal(h.state.writes, 1);
+    assert.equal(page.message, message);
+    const receipt = await h.executor.onExecuteInUIAbilityBackgroundMode('LearningOperation', { operationId: 'operation' });
+    assert.equal(h.data(receipt).status, 'saved');
+  }
+});
+
 test('course intent prepares the course kind and shares native confirmation without homework permission handling', async () => {
   const h = harness();
   const prepared = h.data(await h.executor.onExecuteInUIAbilityBackgroundMode('PrepareCourse', {

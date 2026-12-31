@@ -71,6 +71,69 @@ function setup(sharedText, { sharedError = '', initialTask, subjects = [course],
   return { editor, open, db, writes, busy, changes, counts: () => [reads, cancelled, saved] };
 }
 
+test('添加复习任务可直接试排，将未开考的考试按时间排序，切换时不改手填草稿', async () => {
+  const { editor, writes } = setup('', { initialTask: { kind: 'REVIEW' } });
+  const now = Date.now();
+  const exam = { type: 'EXAM', id: 'exam1', name: '期末', timetableId: 'term', from: now + 86400000 };
+  const later = { ...exam, id: 'exam2', timetableId: 'other', from: now + 172800000 };
+  editor.data.events = [later, { ...exam, id: 'past', from: now - 60000 }, exam, { ...exam, type: 'CLASS', id: 'class' }];
+  editor.title = '手填的复习任务';
+  editor.openReviewPlan();
+  assert.equal(editor.associationSheetVisible, true);
+  assert.deepEqual(editor.associationChoices.map(item => item.id), ['exam1', 'exam2']);
+  editor.pickAssociation('exam1');
+  assert.equal(editor.planExam.id, exam.id);
+  editor.chooseAssociation(true);
+  editor.pickAssociation('exam2');
+  assert.equal(editor.planExam.id, later.id);
+  assert.equal(editor.draft.examId, '');
+  const saves = [];
+  editor.onSaveReview = async (...args) => saves.push(args);
+  await assert.rejects(editor.saveReviewPlan({ examId: exam.id, timetableId: exam.timetableId }, false), /考试已变化/);
+  const plan = { examId: later.id, timetableId: later.timetableId };
+  await editor.saveReviewPlan(plan, true);
+  assert.deepEqual(saves, [[plan, true, false]]);
+  assert.equal(editor.planExam, undefined);
+  assert.equal(editor.title, '手填的复习任务');
+  assert.equal(writes.length, 0);
+});
+
+test('已关联考试直接预览，保存失败保留计划，成功只保存一次并退出空白编辑页', async () => {
+  const initialTask = { kind: 'REVIEW', examId: 'exam', timetableId: 'term' };
+  const { editor, writes } = setup('', { initialTask });
+  editor.data.events = [{ type: 'EXAM', id: 'exam', name: '期末', timetableId: 'term', from: Date.now() + 86400000 }];
+  editor.openReviewPlan();
+  assert.equal(editor.associationSheetVisible, false);
+  assert.equal(editor.planExam.id, 'exam');
+  editor.onSaveReview = async () => { throw new Error('考试已改期'); };
+  await assert.rejects(editor.saveReviewPlan(initialTask, true), /考试已改期/);
+  assert.equal(editor.planExam.id, 'exam');
+  assert.equal(editor.saving, false);
+  let saves = 0;
+  editor.onSaveReview = async (_plan, remind, close) => { saves++; assert.equal(close, true); assert.equal(remind, false); };
+  const saving = editor.saveReviewPlan(initialTask, false);
+  await assert.rejects(editor.saveReviewPlan(initialTask, false));
+  await saving;
+  assert.equal(saves, 1);
+  assert.equal(writes.length, 0);
+});
+
+test('没有可选考试时保留手动表单，非复习和编辑旧任务不启动倒排', () => {
+  const { editor } = setup('', { initialTask: { kind: 'REVIEW' } });
+  const notices = [];
+  editor.reviewNotice = message => notices.push(message);
+  editor.openReviewPlan();
+  assert.equal(editor.associationSheetVisible, false);
+  assert.match(notices[0], /未开考/);
+  editor.isNew = false;
+  editor.openReviewPlan();
+  editor.isNew = true;
+  editor.draft.kind = 'HOMEWORK';
+  editor.openReviewPlan();
+  assert.equal(notices.length, 1);
+  assert.equal(editor.planExam, undefined);
+});
+
 test('作业通知只选择一个草稿，预览和填入都不会提交，截止时间不作为考试开场时间', async () => {
   const date = new Date(Date.now() + 86400000);
   const { editor, open, writes } = setup('【离散数学作业通知】\n请完成第三章课后习题第2、4题。\n截止时间：明天 23:59\n逾期不\n予补交。');

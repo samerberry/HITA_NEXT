@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { StudyOperation } from '../common/model/learning/StudyOperation';
+import { EasEventItem } from '../common/model/timetable/TimetableModels';
 import { StudyAssistantService } from '../feature/assistant/StudyAssistantService';
 import { HitaDesign } from '../common/theme/HitaDesign';
 import { HitaColors } from '../common/theme/HitaColors';
@@ -41,6 +42,7 @@ struct StudyOperationConfirmPage {
   }
 
   private statusMessage(operation: StudyOperation): string {
+    if (operation.status === 'saved' && operation.schedule) return operation.kind === 'create_study' ? '已安排自习' : '已添加日程';
     return operation.status === 'saved' ? (operation.kind === 'create_course' ? '已添加到课表' :
       operation.kind === 'complete' ? '已标记完成' : '已添加到学习待办') :
       operation.status === 'cancelled' ? '已取消' : operation.status === 'expired' ? '操作已过期，请重新发起' : '';
@@ -79,12 +81,25 @@ struct StudyOperationConfirmPage {
     }.width('100%').alignItems(VerticalAlign.Top)
   }
 
+  @Builder
+  private eventPreview(event: EasEventItem, table: string) {
+    Text(event.name).fontSize(HitaDesign.title).fontWeight(FontWeight.Medium).fontColor(HitaColors.onSurface)
+    this.detail('课表', table)
+    this.detail('日期', StudyAssistantService.date(event.from))
+    this.detail('时间', StudyAssistantService.time(event.from) + '—' + StudyAssistantService.time(event.to))
+    this.detail('地点', event.place || '未设置')
+    if (event.teacher.length > 0) {
+      this.detail('教师', event.teacher)
+    }
+  }
+
   build() {
     Column() {
       ImmersiveHeader({ barHeight: HitaDesign.headerHeight }) {
         Row({ space: HitaDesign.gap }) {
           HeaderBackButton({ onBack: () => { if (!this.busy) this.close(); } })
-          Text(this.operation?.kind === 'create_course' ? '确认添加课程' :
+          Text(this.operation?.kind === 'create_schedule' ? '确认添加日程' :
+            this.operation?.kind === 'create_study' ? '确认安排自习' : this.operation?.kind === 'create_course' ? '确认添加课程' :
             this.operation?.kind === 'complete' ? '确认完成作业' : '确认添加作业')
             .fontSize(HitaDesign.title).fontWeight(FontWeight.Medium)
             .fontColor(CompatibleMaterialModifier.foreground(HitaColors.onSurface))
@@ -94,15 +109,10 @@ struct StudyOperationConfirmPage {
         Column({ space: HitaDesign.sectionGap }) {
           if (this.operation !== undefined) {
             Column({ space: HitaDesign.spaceLg }) {
-              if (this.operation.kind === 'create_course') {
-                Text(this.operation.course.event.name).fontSize(HitaDesign.title).fontWeight(FontWeight.Medium).fontColor(HitaColors.onSurface)
-                this.detail('课表', this.operation.timetableName)
-                this.detail('日期', StudyAssistantService.date(this.operation.course.event.from))
-                this.detail('时间', StudyAssistantService.time(this.operation.course.event.from) + '—' + StudyAssistantService.time(this.operation.course.event.to))
-                this.detail('地点', this.operation.course.event.place || '未设置')
-                if (this.operation.course.event.teacher.length > 0) {
-                  this.detail('教师', this.operation.course.event.teacher)
-                }
+              if (this.operation.schedule) {
+                this.eventPreview(this.operation.schedule.event, this.operation.timetableName)
+              } else if (this.operation.kind === 'create_course') {
+                this.eventPreview(this.operation.course.event, this.operation.timetableName)
               } else {
                 Text(this.operation.task.title).fontSize(HitaDesign.title).fontWeight(FontWeight.Medium).fontColor(HitaColors.onSurface)
                 this.detail('课程', this.operation.task.courseName)

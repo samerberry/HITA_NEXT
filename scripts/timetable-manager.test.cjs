@@ -95,7 +95,8 @@ function summaryHarness() {
   new Function('exports', ts.transpileModule(resolver, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
   }).outputText)(module.exports);
-  const code = `class Home {
+  const code = `const TAB_TIMETABLE = 1;
+  class Home {
     summaryRequestGeneration = 0; skippingCourse = false; nowTick = Date.now();
     courseDeleteEffects = { resume() {} };
     getUIContext() { return { getHostContext: () => ({}), setKeyboardAvoidMode() {} }; }

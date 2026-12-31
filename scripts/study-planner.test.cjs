@@ -20,6 +20,7 @@ function load(file) {
 }
 
 const { StudyPlanner, StudyPeriod: P } = load('feature/learning/StudyPlanner');
+const { ExamReviewPlan } = load('feature/learning/ExamReviewPlan');
 const { EasTimetable, EasEventType: E } = load('common/model/timetable/TimetableModels');
 const minute = 60000;
 const time = (day, hour = 0, min = 0) => new Date(2026, 11, 29 + day, hour, min).getTime();
@@ -27,6 +28,57 @@ const table = (periods = EasTimetable.getWeihaiTimeStructure()) =>
   Object.assign(new EasTimetable(), { startTime: time(-10), endTime: time(20), scheduleStructure: periods });
 const event = (type, from, to) => Object.freeze({ type, from, to });
 const suggest = StudyPlanner.suggest;
+
+test('考试倒排从考前范围取空档并分散阶段，不受普通推荐最多六条的限制，换时段保持顺序', () => {
+  const sheet = table();
+  const exam = { id: 'mid', name: '工程数学', timetableId: sheet.id, ...event(E.EXAM, time(16, 10), time(16, 12)) };
+  const events = [exam, { timetableId: sheet.id, ...event(E.OTHER, time(9), time(10)) },
+    { timetableId: 'other', ...event(E.CLASS, time(10), time(16)) }];
+  const tasks = [{ kind: 'REVIEW', title: '期末复习', timetableId: sheet.id, examId: 'other', dueAt: time(10, 9),
+    reviewMinutes: 60, completedAt: 0 }];
+  const build = () => ExamReviewPlan.build(sheet, exam, events, tasks, time(0), 7, 3, 60);
+  const plan = build();
+  assert.equal(plan.selected.length, 3);
+  assert.ok(plan.candidates.length > 6);
+  assert.deepEqual(plan.selected.map(slot => new Date(slot.from).getDate()), [10, 13, 15].map(i => new Date(time(i)).getDate()));
+  assert.equal(plan.selected[0].from, time(10, 9, 10));
+  assert.ok(plan.candidates.every(slot => slot.from >= time(9) && slot.to <= time(16, 9, 50)));
+  const options = plan.options(1);
+  assert.ok(options.every(slot => slot.from > plan.selected[0].to && slot.to < plan.selected[2].from));
+  plan.selected[1] = options.at(-1);
+  const reviews = build().confirm(plan, true);
+  assert.equal(new Set(reviews.map(task => task.title)).size, 3);
+  assert.ok(reviews.every(row => row.kind === 'REVIEW' && row.examId === exam.id && row.examAt === exam.from &&
+    row.dueAt - row.remindAt === 60 * minute && row.reviewMinutes === 60));
+  assert.equal(reviews[1].remindAt, plan.selected[1].from);
+  plan.selected[1] = plan.selected[2];
+  assert.throws(() => build().confirm(plan, false), /变化/);
+});
+
+test('倒排计划跳过已安排阶段，拒绝重复、过期、改期和没有空档的预览', () => {
+  const sheet = table();
+  const exam = { id: 'same', name: '线性代数', timetableId: sheet.id, ...event(E.EXAM, time(5, 10), time(5, 12)) };
+  const tasks = [];
+  const build = (count = 3, now = time(0), extra = []) =>
+    ExamReviewPlan.build(sheet, exam, [exam, ...extra], tasks, now, 7, count, 45);
+  assert.match(build(3, time(5, 10)).message, /已开始/);
+  const occupied = { timetableId: sheet.id, ...event(E.CLASS, time(0), exam.from) };
+  assert.match(build(3, time(0), [occupied]).message, /暂无合适/);
+  assert.match(build(3, time(5, 7)).message, /仅有 1 个/);
+  const preview = build();
+  const first = build().confirm(preview, false);
+  assert.ok(first.every(task => task.remindAt === 0));
+  first[0].completedAt = time(0, 12);
+  tasks.push(...first);
+  assert.throws(() => build().confirm(preview, false), /变化/);
+  assert.equal(build().selected.length, 0);
+  const extra = build(5);
+  assert.equal(extra.selected.length, 2);
+  const all = [...first, ...build(5).confirm(extra, false)];
+  assert.equal(new Set(all.map(task => task.title)).size, 5);
+  exam.from += 60 * minute;
+  assert.match(build(5).message, /考试已改期/);
+});
 
 test('三校区按当前课表作息取首个可用时间，每天上下午和晚上各一项', () => {
   for (const [periods, expected] of [

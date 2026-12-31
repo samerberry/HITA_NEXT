@@ -10,10 +10,11 @@ import { LearningTaskReminders } from '../learning/LearningTaskReminders';
 
 export class StudyInputError extends Error {}
 
-class StudyScope {
+export class StudyScope {
   table: EasTimetable = new EasTimetable();
   subjects: EasTermSubject[] = [];
   events: EasEventItem[] = [];
+  standalone: EasEventItem[] = [];
 }
 
 /** Device-side study tools. No model-generated field can bypass the on-device confirmation. */
@@ -27,7 +28,7 @@ export class StudyAssistantService {
 
   private static normalized(value: string): string { return value.replace(/\s+/g, '').toLowerCase(); }
 
-  private static async scope(context: common.Context): Promise<StudyScope> {
+  static async scope(context: common.Context): Promise<StudyScope> {
     const db: RdbHelper = RdbHelper.getInstance();
     await db.init(context);
     const data: LearningContext = await db.getLearningContext();
@@ -40,6 +41,7 @@ export class StudyAssistantService {
     scope.table = table;
     scope.subjects = data.subjects.filter(item => item.timetableId === table.id);
     scope.events = data.events.filter(item => item.timetableId === table.id);
+    scope.standalone = data.events.filter(item => !item.timetableId);
     return scope;
   }
 
@@ -98,7 +100,7 @@ export class StudyAssistantService {
     catch (_) { throw new StudyInputError('请提供明确日期，例如11月10日、2026-11-10、明天或下周一'); }
   }
 
-  private static at(day: number, time: string): number {
+  static at(day: number, time: string): number {
     if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new StudyInputError('时间需要 HH:mm 格式');
     const date: Date = new Date(day);
     date.setHours(Number(time.slice(0, 2)), Number(time.slice(3, 5)), 0, 0);
@@ -106,7 +108,7 @@ export class StudyAssistantService {
     return date.getTime();
   }
 
-  private static pagination(parameters: Record<string, Object>, key: string, fallback: number, max: number): number {
+  static pagination(parameters: Record<string, Object>, key: string, fallback: number, max: number): number {
     const raw: Object | undefined = parameters[key];
     if (raw === undefined || raw === null || raw === '') return fallback;
     const value: number = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : typeof raw === 'number' ? raw : -1;
@@ -131,14 +133,27 @@ export class StudyAssistantService {
       const day: number = date.length > 0 ? StudyAssistantService.day(date) : 0;
       const key: string = StudyAssistantService.normalized(keyword);
       const courses = new LearningContext();
+      courses.timetables = [scope.table];
       courses.subjects = scope.subjects;
-      // 只读平台摘要，按科目查询时与待办面板使用同一条唯一同名匹配规则。
-      const tasks: LearningTask[] = (await RdbHelper.getInstance().getLearningTasks(true)).filter(item =>
-        item.kind === LearningTaskKind.HOMEWORK && (!!item.platform || item.timetableId === scope.table.id) &&
-        (subjectId.length === 0 || LearningTaskRules.belongsToSubject(item, courses, scope.table.id, subjectId)) &&
-        (status === 'all' || (status === 'completed' ? item.completedAt > 0 : item.completedAt === 0)) &&
-        (key.length === 0 || StudyAssistantService.normalized(item.title + item.courseName).includes(key)) &&
-        (day === 0 || (item.dueAt > 0 && LearningTaskRules.dayStart(item.dueAt) === day)));
+      // 已关联的作业只在目标课表可查，既可搜平台原名也可搜本地课程名。
+      const tasks: LearningTask[] = [];
+      for (const item of await RdbHelper.getInstance().getLearningTasks(true)) {
+        if (item.kind !== LearningTaskKind.HOMEWORK || (!item.platform && item.timetableId !== scope.table.id) ||
+          (status !== 'all' && (status === 'completed' ? item.completedAt <= 0 : item.completedAt !== 0)) ||
+          (day !== 0 && (!item.dueAt || LearningTaskRules.dayStart(item.dueAt) !== day))) continue;
+        const linked = item.platformCourseLink ? LearningTaskRules.platformSubject(item, courses, scope.table.id) : undefined;
+        if (item.platformCourseLink && !linked) continue;
+        if (subjectId && !LearningTaskRules.belongsToSubject(item, courses, scope.table.id, subjectId)) continue;
+        if (key && !StudyAssistantService.normalized(item.title + item.courseName).includes(key) &&
+          (!linked || !StudyAssistantService.normalized(linked.name + linked.code).includes(key))) continue;
+        if (linked) {
+          item.timetableId = linked.timetableId;
+          item.subjectId = linked.id;
+          item.courseName = linked.name;
+          item.courseCode = linked.code;
+        }
+        tasks.push(item);
+      }
       records = LearningTaskRules.sort(tasks, Date.now()).map(StudyAssistantService.taskView);
     }
     const page: Record<string, Object>[] = records.slice(offset, offset + limit);
@@ -153,17 +168,27 @@ export class StudyAssistantService {
       'operationId': operation.id, 'kind': operation.kind, 'timetableName': operation.timetableName,
       'expiresAt': operation.createdAt + 30 * 60000,
       'message': operation.status === 'pending' ? '草稿尚未保存。调用 ConfirmLearningOperation 打开 HITA 确认页，再查询操作结果。' :
-        operation.status === 'saved' ? '操作已保存' : '操作已取消或过期，未执行新的写入' };
-    if (operation.kind === 'create_course') result['course'] = StudyAssistantService.classView(operation.course.event);
+        operation.status === 'saved' ? '操作已保存' : operation.status === 'cancelled' ? '操作已取消，未保存' :
+        operation.status === 'expired' ? '草稿已过期，未保存' : '暂时无法确认操作结果' };
+    if (operation.schedule) result['event'] = StudyAssistantService.eventView(operation.schedule.event);
+    else if (operation.kind === 'create_course') result['course'] = StudyAssistantService.classView(operation.course.event);
     else result['task'] = StudyAssistantService.taskView(operation.task);
     return result;
   }
 
+  static eventView(event: EasEventItem): Record<string, Object> {
+    return { 'name': event.name, 'type': event.type, 'date': StudyAssistantService.date(event.from),
+      'endDate': StudyAssistantService.date(event.to), 'startTime': StudyAssistantService.time(event.from),
+      'endTime': StudyAssistantService.time(event.to), 'place': event.place };
+  }
+
   private static classView(event: EasEventItem): Record<string, Object> {
-    return { 'eventId': event.id, 'subjectId': event.subjectId, 'timetableId': event.timetableId,
-      'name': event.name, 'type': event.type, 'date': StudyAssistantService.date(event.from),
-      'startTime': StudyAssistantService.time(event.from), 'endTime': StudyAssistantService.time(event.to),
-      'place': event.place, 'teacher': event.teacher };
+    const result = StudyAssistantService.eventView(event);
+    result['eventId'] = event.id;
+    result['subjectId'] = event.subjectId;
+    result['timetableId'] = event.timetableId;
+    result['teacher'] = event.teacher;
+    return result;
   }
 
   private static async prepareCourse(context: common.Context, parameters: Record<string, Object>): Promise<Record<string, Object>> {

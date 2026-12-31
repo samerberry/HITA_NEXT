@@ -598,3 +598,145 @@ test('Weihai dynamic major and blank pageNo use the selected pager, with no page
   assert.deepEqual(calls,[[1,'000123',null],[1,'000123','2'],[2,'000123',null],[2,'000123','2']]);
   assert.deepEqual(plan.years.map(y=>y.courses.length),[2,2]);
 });
+
+const { CreditAdvice } = load('feature/credit/CreditAdvice.ets');
+const { CreditStatus } = load('feature/credit/CreditStatus.ets');
+const { WeihaiStudyPlan, PlanYear } = load('feature/credit/WeihaiStudyPlan.ets');
+const { EasCourseScoreItem } = load('feature/eas/model/EasModels.ets');
+const schoolGrade = (code, score, credits = 2) => Object.assign(new EasCourseScoreItem(), {
+  courseName: '课程' + code, courseCode: code, credits, finalScoresText: score
+});
+
+function advicePlan() {
+  const plan = new WeihaiStudyPlan();
+  const year = new PlanYear();
+  year.title = '第一学年';
+  year.courses = ['必修', '专业必修课', '选修', '非必修', '限选', '', '必修', '必修', '必修'].map((property, index) => ({
+    name: '课程' + index, code: 'A' + index, property, category: '基础课', credit: 2.5, termText: '1|春'
+  }));
+  plan.years = [year];
+  plan.readDetails(whTable([['课组名称', '要求学分'], ['基础课', '6'], ['方向课', '2']]), false);
+  return plan;
+}
+
+test('威海补缺按实际认领的学分核算，必修、选修、在修和待出分分开，试算和撤销互不污染', () => {
+  const plan = advicePlan();
+  plan.target = 15;
+  plan.reconcile([schoolGrade('A0', '不及格'), schoolGrade('A0', '合格'), schoolGrade('A1', '54'),
+    schoolGrade('A7', '在修'), schoolGrade('A8', '缓考'), schoolGrade('X', '通过', 1.5)]);
+  const before = CreditAdvice.weihai(plan, 200);
+  assert.equal(before.remaining, 13);
+  assert.deepEqual(before.candidates.filter(c => c.missingRequired()).map(c => c.code), ['A1', 'A6']);
+  const linked = plan.withClaimChange('X', 'course:A6');
+  const report = CreditAdvice.weihai(linked, 200);
+  assert.equal(report.remaining, 11.5);
+  assert.equal(report.requiredCount, 1);
+  assert.equal(report.studyingCount, 1);
+  assert.deepEqual(report.gaps.map(g => g.credits), [2.5, 2]);
+  assert.equal(report.candidates[0].status, CreditStatus.FAILED);
+  assert.ok(!report.candidates.some(c => ['A0', 'A6'].includes(c.code)));
+  const trial = report.trial(['A0', 'A1', 'A1', 'A6', 'A7', 'A8']);
+  assert.equal(trial.count, 2);
+  assert.equal(trial.credits, 5);
+  assert.equal(trial.remaining, 6.5);
+  assert.deepEqual(trial.gaps.map(g => g.credits), [0, 2]);
+  assert.deepEqual(report.trial([]).gaps.map(g => g.credits), [2.5, 2]);
+  assert.equal(linked.matched, 3.5);
+  assert.equal(linked.earned, plan.earned);
+  assert.equal(CreditAdvice.weihai(linked.withClaimChange('X', ''), 0).requiredCount, 2);
+  const byGroup = CreditAdvice.weihai(plan.withClaimChange('X', 'group:方向课'), 0);
+  assert.equal(byGroup.requiredCount, 2);
+  assert.equal(byGroup.gaps[1].credits, 0.5);
+});
+
+test('威海成绩、毕业目标或组别要求缺失时不伪造缺口，手动目标单独生效', () => {
+  const plan = advicePlan();
+  const empty = CreditAdvice.weihai(plan, 120);
+  assert.equal(empty.remaining, undefined);
+  assert.equal(empty.candidates.length, 0);
+  assert.match(empty.notices.join(''), /暂无完整/);
+  plan.readDetails(whTable([['课组名称', '要求学分'], ['方向课', '4']]), false);
+  plan.readDetails(whTable([['专业方向名称', '课组名称', '要求学分'], ['甲', '方向A', '5']]), false);
+  plan.readDetails(whTable([['课程类别', '学分'], ['选修', '30']]), false);
+  plan.reconcile([schoolGrade('A0', '通过')]);
+  const report = CreditAdvice.weihai(plan, 0);
+  assert.deepEqual(report.gaps.map(g => g.label), ['基础课']);
+  assert.equal(report.trial(['A1']).remaining, undefined);
+  assert.equal(CreditAdvice.weihai(plan, 130).remaining, 128);
+});
+
+test('深圳补缺按成绩、课组状态和明确的性质核对，类别和课组不相加，重复课号不重复抵扣', () => {
+  const progress = P.summary(json(summary));
+  progress.categories = P.categories(json({ content: { xflbyq: requirements.concat({ kclbmc: '未知', yqwcxf: 20 }) } }));
+  progress.groups = P.groups(json({ content: [
+    { kzid: 'A', title: '课组甲', yqxdxf: 8, wc_xf: 5, yqxdms: 3, wc_ms: 1, sftg: '0' },
+    { kzid: 'B', title: '课组乙', yqxdxf: 5, wc_xf: 2, sftg: '0' },
+    { kzid: 'C', title: '达标上级', sftg: '1', children: [{ kzid: 'D', title: '另一可选方向', sftg: '0' }] },
+    { kzid: 'E', title: '无进度', yqxdxf: 50 }
+  ] }));
+  const course = (id, status, nature = '必修', xf = 2) => ({ kcdm: id, kcmc: '课程' + id,
+    kcxzmc: nature, xf, sfyxkc: '0', xscj: status });
+  const read = list => P.groupCourses(json({ content: { list } }));
+  progress.groups[0].courses = read([course('X', '缓考'), course('R', '50'), course('E', '', '限选'),
+    course('Y', '在修'), course('P', '未通过'), course('G', '通过'), course('A', '', '选修', 1.5),
+    course('U', '', '必修', '未知'), course('V', '', '任选', 2)]);
+  progress.groups[1].courses = read([course('a', '', '选修', 1.5), course('V', '', '任选', 1)]);
+  progress.records = P.records(json({ content: { list: [course('P', '90')] } }));
+  const report = CreditAdvice.shenzhen(progress);
+  assert.deepEqual(CreditAdvice.openGroups(progress).map(g => g.id), ['A', 'B', 'E']);
+  assert.deepEqual(report.gaps.map(g => g.credits), [6, 3, 3]);
+  assert.equal(report.requiredCount, 2);
+  assert.equal(report.studyingCount, 1);
+  assert.equal(report.candidates[0].code, 'R');
+  assert.ok(!report.candidates.some(c => c.code === 'P' || c.code === 'G'));
+  const trial = report.trial(['R', 'P', 'X', 'U', 'A', 'A', 'V']);
+  assert.equal(trial.credits, 3.5);
+  assert.equal(trial.remaining, 69.5);
+  assert.deepEqual(trial.gaps.map(g => [g.credits, g.count]), [[6, 0], [1, 1], [3, 0]]);
+  assert.equal(progress.remaining, 73);
+  progress.term = '2026-20271';
+  progress.currentTerm = '2026-20272';
+  const historical = CreditAdvice.shenzhen(progress.snapshot());
+  assert.deepEqual(historical.candidates, []);
+  assert.deepEqual(historical.gaps, []);
+  assert.match(historical.notices.join(''), /当前学期/);
+});
+
+test('深圳补缺仅在展开后读取未完成课组，复用明细，失败可重试，切换学期丢弃旧结果', async () => {
+  const { CreditPage } = load('pages/CreditPage.ets');
+  const page = new CreditPage();
+  page.official = true;
+  page.session = session();
+  page.loading = false;
+  page.progress.groups = P.groups(json({ content: [
+    { kzid: 'passed', title: '已完成', sftg: 1 }, { kzid: 'loaded', title: '已有' },
+    { kzid: 'read', title: '待核对' }, { kzid: 'retry', title: '稍后重试' }
+  ] }));
+  page.groupLoaded = ['loaded'];
+  const calls = [];
+  page.service = { groupCourses: async (_s, _ctx, group) => {
+    calls.push(group.id);
+    if (calls.length === 2) throw Error('network');
+    return P.groupCourses(json({ content: { list: [{ kcdm: group.id, kcxzmc: '必修', sfyxkc: '0', xf: 3 }] } }));
+  } };
+  await page.readAdviceGroups();
+  assert.equal(calls.length, 0);
+  await page.toggleAdvice();
+  assert.deepEqual(calls, ['read', 'retry']);
+  assert.equal(page.advice.requiredCount, 1);
+  assert.equal(page.unreadGroups().length, 1);
+  await page.readAdviceGroups();
+  assert.deepEqual(calls, ['read', 'retry', 'retry']);
+  assert.equal(page.advice.requiredCount, 2);
+  page.groupLoaded = [];
+  const late = deferred();
+  page.service = { groupCourses: () => late.promise };
+  const stale = page.readAdviceGroups();
+  page.generation++;
+  page.reset();
+  late.resolve([]);
+  await stale;
+  assert.equal(page.adviceOpen, false);
+  assert.deepEqual(page.groupLoaded, []);
+  assert.deepEqual(page.advice.candidates, []);
+});

@@ -1,5 +1,5 @@
 import { RdbHelper } from '../../../common/db/RdbHelper';
-import { LearningTask, LearningTaskRules } from '../../../common/model/learning/LearningTask';
+import { LearningTask, LearningTaskRules, PlatformCourseLink } from '../../../common/model/learning/LearningTask';
 import { newId } from '../../../common/model/timetable/TimetableModels';
 import { GeniusTa } from './GeniusTa';
 import { Grader } from './Grader';
@@ -100,7 +100,7 @@ export class HomeworkService {
     const snapshot = await HomeworkService.read(auth, active);
     if (!active()) throw new HomeworkFailure('cancel');
     auth.accountId = snapshot.accountId;
-    // 仅核实为同一账号时才沿用本机收起、提醒及上次核对记录。
+    // 仅核实为同一账号时才沿用课程关联、本机收起、提醒及上次核对记录。
     let same = false;
     if (previous) {
       try {
@@ -163,6 +163,34 @@ export class HomeworkService {
       if (minutes !== undefined && (!HOMEWORK_REMINDER_MINUTES.includes(minutes) ||
         item.dueAt - minutes * 60000 <= Date.now())) throw new HomeworkFailure('time');
       item.reminderMinutes = minutes;
+      await RdbHelper.getInstance().storeHomeworkBoard(board);
+    });
+  }
+
+  static async setCourse(task: LearningTask, target?: PlatformCourseLink): Promise<void> {
+    await HomeworkService.run(task.platform, async () => {
+      const board = await HomeworkService.current(task.platform);
+      if (!board || !task.platformCourseId.trim()) throw new HomeworkFailure('changed');
+      const item = board.items.find(row => HomeworkBoard.taskId(board, row) === task.id);
+      const links = board.courseLinks ?? [];
+      const current = links.find(link => link.courseId === task.platformCourseId);
+      const before = task.platformCourseLink;
+      if (!item || item.hidden || item.courseId !== task.platformCourseId || item.dueAt !== task.dueAt ||
+        (item.assessment ?? '') !== task.platformKind || item.title !== task.title ||
+        current?.subjectId !== before?.subjectId || current?.timetableId !== before?.timetableId ||
+        current?.timetableCode !== before?.timetableCode) throw new HomeworkFailure('changed');
+      const next = links.filter(link => link.courseId !== item.courseId);
+      if (target) {
+        if (board.warning === 'auth') throw new HomeworkFailure('auth');
+        const data = await RdbHelper.getInstance().getLearningContext();
+        if (target.courseId !== item.courseId ||
+          !data.timetables.some(table => table.id === target.timetableId && table.code === target.timetableCode) ||
+          !data.subjects.some(subject => subject.timetableId === target.timetableId && subject.id === target.subjectId &&
+            subject.code === target.subjectCode && subject.name === target.subjectName)) throw new HomeworkFailure('course');
+        next.push(target);
+      }
+      if (LearningTaskRules.platformExpired(task, Date.now())) throw new HomeworkFailure('changed');
+      board.courseLinks = next;
       await RdbHelper.getInstance().storeHomeworkBoard(board);
     });
   }

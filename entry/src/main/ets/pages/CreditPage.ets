@@ -1,6 +1,9 @@
 import { AppliedClaim, PlanYear, WeihaiStudyPlan, WeihaiPlanService } from '../feature/credit/WeihaiStudyPlan';
 import { CreditClaimDialog } from '../feature/credit/CreditClaimDialog';
-import { HitaListRow } from '../common/components/HitaListRow';
+import { HitaListRow, HitaRowAccessory } from '../common/components/HitaListRow';
+import { CreditAdvice } from '../feature/credit/CreditAdvice';
+import { CreditAdviceCard } from '../feature/credit/CreditAdviceCard';
+import { creditStatusText } from '../feature/credit/CreditStatus';
 import { TimetableHistoryAccount } from '../feature/timetable/data/TimetableHistoryAccount';
 import { LegacyCourseAttributes } from '../feature/eas/data/EasLegacyCourseCatalogParser';
 import { HitaDesign } from '../common/theme/HitaDesign';
@@ -57,6 +60,9 @@ export struct CreditPage {
   @State groupLoading: string[] = [];
   @State groupLoaded: string[] = [];
   @State groupErrors: Map<string, string> = new Map<string, string>();
+  @State private advice: CreditAdvice = new CreditAdvice();
+  @State private adviceOpen: boolean = false;
+  @State private adviceLoading: boolean = false;
   @State visibleRecords: number = 10;
   @StorageProp('hita_status_bar_vp') statusBarInset: number = STATUS_BAR_INSET_FALLBACK;
   @StorageProp('hita_nav_bar_vp') navBarInset: number = NAV_BAR_INSET_FALLBACK;
@@ -94,6 +100,9 @@ export struct CreditPage {
     this.groupLoading = [];
     this.groupLoaded = [];
     this.groupErrors = new Map<string, string>();
+    this.adviceOpen = false;
+    this.adviceLoading = false;
+    this.advice = new CreditAdvice();
     this.visibleRecords = 10;
   }
 
@@ -264,7 +273,50 @@ export struct CreditPage {
         this.groupErrors = next;
       }
     } finally {
-      if (generation === this.generation) this.groupLoading = this.groupLoading.filter((id: string) => id !== group.id);
+      if (generation === this.generation) {
+        this.groupLoading = this.groupLoading.filter((id: string) => id !== group.id);
+        if (!this.adviceLoading) this.refreshAdvice();
+      }
+    }
+  }
+
+  private refreshAdvice(): void {
+    if (!this.adviceOpen) return;
+    this.advice = this.plan ? CreditAdvice.weihai(this.plan, this.manualTarget) : CreditAdvice.shenzhen(this.progress);
+  }
+
+  private unreadGroups(): CreditGroup[] {
+    if (!this.official || this.plan) return [];
+    return CreditAdvice.openGroups(this.progress).filter((row: CreditGroup) =>
+      !this.groupLoaded.includes(row.id) && !this.groupLoading.includes(row.id));
+  }
+
+  private async toggleAdvice(): Promise<void> {
+    if (this.loading) return;
+    this.adviceOpen = !this.adviceOpen;
+    if (this.adviceOpen) {
+      this.refreshAdvice();
+      await this.readAdviceGroups();
+    }
+  }
+
+  /** 仅展开后串行读取未达标的叶子课组，复用原有明细，不在收起后发起新请求。 */
+  private async readAdviceGroups(): Promise<void> {
+    if (this.adviceLoading || !this.adviceOpen || !this.official || this.plan) return;
+    const generation = this.generation;
+    const unread = this.unreadGroups();
+    const fresh = unread.filter((row: CreditGroup) => !this.groupErrors.has(row.id));
+    this.adviceLoading = true;
+    try {
+      for (const row of (fresh.length ? fresh : unread).slice(0, 8)) {
+        if (generation !== this.generation || !this.adviceOpen || this.session?.loginExpired) break;
+        if (!this.groupLoaded.includes(row.id)) await this.loadGroup(row);
+      }
+    } finally {
+      if (generation === this.generation) {
+        this.adviceLoading = false;
+        this.refreshAdvice();
+      }
     }
   }
 
@@ -287,6 +339,7 @@ export struct CreditPage {
       if (generation === this.generation) {
         this.plan = next;
         this.claimRevision++;
+        this.refreshAdvice();
       }
     } finally {
       if (generation === this.generation) this.savingClaim = false;
@@ -339,7 +392,10 @@ export struct CreditPage {
         onSave: async (value: number) => {
           if (generation !== this.generation) return;
           await this.goalStore.savePlanTarget(key, value);
-          if (generation === this.generation) this.manualTarget = value;
+          if (generation === this.generation) {
+            this.manualTarget = value;
+            this.refreshAdvice();
+          }
         }
       }),
       customStyle: true,
@@ -374,8 +430,10 @@ export struct CreditPage {
 
   private groupDetail(group: CreditGroup): string {
     const parts: string[] = [];
-    if (group.required !== undefined) parts.push(creditNumber(group.completed) + ' / ' + creditNumber(group.required) + ' 学分');
-    if (group.requiredCourses !== undefined) parts.push(group.completedCourses + ' / ' + group.requiredCourses + ' 门');
+    if (group.required !== undefined) parts.push(creditNumber(group.creditsKnown ? group.completed : undefined) +
+      ' / ' + creditNumber(group.required) + ' 学分');
+    if (group.requiredCourses !== undefined) parts.push((group.countKnown ? group.completedCourses.toString() : '—') +
+      ' / ' + group.requiredCourses + ' 门');
     return parts.join(' · ');
   }
 
@@ -438,19 +496,45 @@ export struct CreditPage {
   }
 
   @Builder
+  private adviceSection() {
+    Column() {
+      HitaListRow({ title: '补缺建议', showIcon: false, expanded: this.adviceOpen,
+        accessory: HitaRowAccessory.DISCLOSURE, onTap: () => { void this.toggleAdvice(); } })
+      if (this.adviceOpen) {
+        Divider().color($r('app.color.hita_divider'))
+        if (this.adviceLoading || this.groupLoading.length) {
+          Row({ space: HitaDesign.spaceXs }) {
+            LoadingProgress().width(HitaDesign.iconMd).height(HitaDesign.iconMd)
+            Text('正在核对课组课程…').fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary'))
+          }.width('100%').padding(HitaDesign.inset)
+        } else if (this.unreadGroups().length) {
+          HitaListRow({ title: this.session?.loginExpired ? '教务登录已过期' : '继续核对课组',
+            subtitle: '还有 ' + this.unreadGroups().length + ' 个课组未计入建议', showIcon: false,
+            disabled: !!this.session?.loginExpired, onTap: () => { void this.readAdviceGroups(); } })
+        } else if (!this.advice.candidates.length && !this.advice.notices.length) {
+          Text('已读取的方案中暂无待核对课程').fontSize(HitaDesign.caption).width('100%')
+            .fontColor($r('app.color.hita_text_secondary')).padding({ left: HitaDesign.inset, top: HitaDesign.spaceSm })
+        }
+        CreditAdviceCard({ advice: this.advice })
+      }
+    }.width('100%').backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.cardRadius)
+  }
+
+  @Builder
   private requirementCard(item: CreditRequirement) {
     Column({ space: 12 }) {
       Row({ space: 12 }) {
         Text(item.name).fontSize(HitaDesign.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.hita_text')).layoutWeight(1)
-        Text(item.passed ? '已完成要求' : '还需 ' + creditNumber(item.remaining) + ' 学分').fontSize(HitaDesign.label)
+        Text(!item.remainingKnown ? '进度待核对' : item.passed ? '已完成要求' : '还需 ' + creditNumber(item.remaining) + ' 学分')
+          .fontSize(HitaDesign.label)
           .fontColor(item.passed ? $r('app.color.hita_primary') : $r('app.color.hita_text_secondary')).constraintSize({ maxWidth: 128 })
       }.width('100%')
       Text(['方向：' + (item.direction || '无'), item.language, item.nature].filter((value: string) => value.length > 0).join(' · '))
         .fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).width('100%')
       Row({ space: 8 }) {
         this.metric('要求学分', creditNumber(item.required))
-        this.metric('完成学分', creditNumber(item.completed))
-        this.metric('剩余学分', creditNumber(item.remaining))
+        this.metric('完成学分', creditNumber(item.remainingKnown ? item.completed : undefined))
+        this.metric('剩余学分', creditNumber(item.remainingKnown ? item.remaining : undefined))
       }.width('100%')
       if (item.hours !== undefined) {
         Text('完成学时 ' + item.hours).fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).width('100%')
@@ -499,7 +583,7 @@ export struct CreditPage {
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
             Column({ space: HitaDesign.space2xs }) {
               Text(creditNumber(course.credits) + ' 学分').fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text'))
-              Text(course.completed ? '已修' : '未修').fontSize(HitaDesign.label)
+              Text(creditStatusText(course.status)).fontSize(HitaDesign.label)
                 .fontColor(course.completed ? $r('app.color.hita_primary') : $r('app.color.hita_text_secondary'))
             }.alignItems(HorizontalAlign.End)
           }.width('100%').padding(16)
@@ -656,6 +740,7 @@ export struct CreditPage {
         Text(notice).fontSize(HitaDesign.caption).fontColor($r('app.color.hita_error')).width('100%')
       })
     }.width('100%').padding(HitaDesign.inset).backgroundColor($r('app.color.hita_surface')).borderRadius(HitaDesign.cardRadius)
+    this.adviceSection()
     this.planLines('分类已获学分', plan.categories)
     this.planLines('毕业学分要求', plan.requirements)
     this.planLines('方案备注', plan.notes)
@@ -697,6 +782,9 @@ export struct CreditPage {
         Text(this.termNotice).fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).width('100%')
       }
       this.officialSummary()
+      if (!this.loading) {
+        this.adviceSection()
+      }
       ForEach(this.progress.notices, (notice: string) => {
         Text(notice).fontSize(HitaDesign.caption).fontColor($r('app.color.hita_text_secondary')).width('100%')
       })

@@ -50,6 +50,7 @@ function harness() {
     }
   };
   const db = {
+    async getLearningContext() { return state.context; },
     async getHomeworkBoards() {
       const { HomeworkBoard } = load(path.join(root, 'HomeworkBoard.ets'));
       return Array.from(state.boards.values(), raw => HomeworkBoard.decode(raw)).filter(Boolean);
@@ -434,6 +435,72 @@ test('local hiding suspends reminders, survives a verified reconnect, and resets
   state.remote = auth => new HomeworkSnapshot(auth.accountId, []);
   await HomeworkService.refresh('genius');
   assert.equal(await current(true), undefined, 'submitted assignments disappear from both lists');
+});
+
+test('手动关联按平台账号和课号隔离，保留到下次发布，换号或断开清除', async () => {
+  const { state, HomeworkService: service, HomeworkBoard, HomeworkSnapshot, HomeworkItem, HomeworkAuth } = harness();
+  const target = { courseId: 'ID', timetableId: 't', timetableCode: 'term', subjectId: 's',
+    subjectName: '数学', subjectCode: 'M' };
+  state.context = { timetables: [{ id: 't', code: 'term' }], subjects: [{ id: 's', name: '数学', code: 'M', timetableId: 't' }] };
+  const row = (id, course = 'ID') => new HomeworkItem(id, id, '数学-005', state.now + 3600000, course);
+  let items = [row('A'), row('B'), row('C', 'other')];
+  state.remote = auth => new HomeworkSnapshot(auth.accountId || 'grader', items);
+  const connect = id => service.connectGenius(id, 'fixture', () => true);
+  const tasks = async (platform = 'genius', hidden = false) =>
+    HomeworkBoard.tasks(await service.boards(), state.now, hidden).filter(task => task.platform === platform);
+  await connect('first');
+  await service.connectWeb(new HomeworkAuth('grader', 'https://grader.hitsz.edu.cn', 'sessionid=x', ''), () => true);
+  const [original] = await tasks();
+  await service.setReminder('genius', original.id, original.dueAt, 15);
+  const reads = state.reads;
+  for (const diff of [{ subjectName: '其他课程' }, { subjectId: 'deleted' }, { timetableCode: 'newTerm' }, { courseId: 'other' }]) {
+    await assert.rejects(service.setCourse(original, { ...target, ...diff }), { reason: 'course' });
+  }
+  state.failCommit = true;
+  await assert.rejects(service.setCourse(original, target), /failed commit/);
+  state.failCommit = false;
+  await service.setCourse(original, target);
+  assert.equal(state.reads, reads);
+  assert.deepEqual((await tasks()).map(t => t.platformCourseLink), [target, target, undefined]);
+  assert.ok((await tasks('grader')).every(t => !t.platformCourseLink));
+  assert.equal((await tasks())[0].remindAt, original.dueAt - 900000);
+  await assert.rejects(service.setCourse(original), { reason: 'changed' });
+  await service.setHidden((await tasks())[0], true);
+  assert.deepEqual((await tasks('genius', true))[0].platformCourseLink, target);
+  items = [];
+  await service.refresh('genius');
+  items = [row('new')];
+  await connect('first');
+  const [next] = await tasks();
+  assert.deepEqual(next.platformCourseLink, target);
+  await service.setCourse(next);
+  assert.equal((await tasks())[0].platformCourseLink, undefined);
+  await service.setCourse((await tasks())[0], target);
+  await connect('second');
+  assert.equal((await tasks())[0].platformCourseLink, undefined);
+  await assert.rejects(service.setCourse(next), { reason: 'changed' });
+  await service.setCourse((await tasks())[0], target);
+  await service.disconnect('genius');
+  await connect('second');
+  assert.equal((await tasks())[0].platformCourseLink, undefined);
+});
+
+test('试卷过期和平台登录失效时不写入新关联', async () => {
+  const { state, HomeworkService, HomeworkBoard, HomeworkSnapshot, HomeworkItem, HomeworkAuth } = harness();
+  const target = { courseId: 'ID', timetableId: 't', timetableCode: 'term', subjectId: 's',
+    subjectName: '数学', subjectCode: 'M' };
+  state.context = { timetables: [{ id: 't', code: 'term' }], subjects: [{ id: 's', name: '数学', code: 'M', timetableId: 't' }] };
+  const item = Object.assign(new HomeworkItem('A', '测验', '数学-1', state.now + 60000, 'ID'), { assessment: '测验' });
+  state.remote = () => new HomeworkSnapshot('first', [item]);
+  await HomeworkService.connectWeb(new HomeworkAuth('rain', 'https://www.yuketang.cn', 'sessionid=x', ''), () => true);
+  const [task] = HomeworkBoard.tasks(await HomeworkService.boards(), state.now);
+  const initial = state.boards.get('rain');
+  state.boards.set('rain', JSON.stringify({ ...JSON.parse(initial), warning: 'auth' }));
+  await assert.rejects(HomeworkService.setCourse(task, target), { reason: 'auth' });
+  state.boards.set('rain', initial);
+  state.now = task.dueAt;
+  await assert.rejects(HomeworkService.setCourse(task, target), { reason: 'changed' });
+  assert.equal(state.boards.get('rain'), initial);
 });
 
 test('batch hide and restore across platforms changes local visibility in one write and only restores future reminders', async () => {

@@ -157,7 +157,7 @@ test('wiring: the rail replaces the bottom dock and every surface keeps clear of
   assert.equal(home.split('.width(this.railContentWidth())').length - 1, 3);
   assert.ok(!/\.margin\(\{ left: this\.rail/.test(home));
   assert.equal(home.split('.tabPage(0, COLOR_SURFACE, this.railGutter(), this.railGutter())').length - 1, 2);
-  assert.match(home, /TimetableFloatingActions\(\{[\s\S]*?leftInset: this\.floatingActionsInGutter\(\) \? 0 : this\.railGutter\(\),\s*rightInset: this\.floatingActionsInGutter\(\) \? 0 : this\.railGutter\(\),/);
+  assert.match(home, /TimetableFloatingActions\(\{[\s\S]*?leftInset: this\.floatingActionsInGutter\(\) \? 0 : this\.railGutter\(\),\s*rightInset: this\.floatingActionsInGutter\(\) \? 0 : this\.railGutter\(\) \+ this\.paneSpace\(\),/);
   // The rail keeps hold-to-slide and the API 26 light, laid out along its height.
   const rail = home.slice(home.indexOf('  dockRail() {'), home.indexOf('  activeSheet() {'));
   assert.match(rail, /this\.updateDockBounds\(area, 4, true\)/);

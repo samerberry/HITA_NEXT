@@ -148,8 +148,10 @@ test('reserved task alerts do not repeat in the fallback loop after the OS notif
   assert.deepEqual(await h.store.reservations(), []);
 });
 
-test('live views start at the reserved agent time for both custom leads and follow the occurrence to its end', async t => {
+test('course reminders include an illustration and disappear five minutes after class starts', async t => {
   const h = await setup(t, true);
+  // Explicitly exercise the separate, disabled-by-default exam path as well.
+  h.load('feature/timetable/data/ReminderLivePlan.ets').EXAM_LIVE_ENABLED = true;
   const { COURSE_LIVE_ID: course, EXAM_LIVE_ID: exam } = h.load('feature/timetable/data/ReminderLiveView.ets');
   await h.store.saveEnabled(true); await h.store.saveExamEnabled(true);
   await h.store.saveLeadMinutes(4); await h.store.saveExamLeadMinutes(9);
@@ -170,30 +172,263 @@ test('live views start at the reserved agent time for both custom leads and foll
     assert.equal(view.liveViewData.capsule.isCountdown, true);
     assert.equal(view.liveViewData.capsule.time, minutes * minute);
     assert.deepEqual(view.timer.capsuleCountdownPreset, id === course ?
-      { presetTitle: '上课中', presetContent: '08:00 下课' } : { presetTitle: '考试中', presetContent: '08:05 结束' });
+      { presetTitle: '上课中', presetContent: 'A101' } : { presetTitle: '考试中', presetContent: '08:05 结束' });
     if (id === course) {
       assert.equal(view.timer.time, minutes * minute);
       assert.equal(view.timer.isCountdown, true);
-      assert.match(view.liveViewData.primary.content.map(part => part.text).join(''), /^距上课 \$\{placeholder\.timer\} · /);
+      assert.deepEqual(view.liveViewData.primary.content, [{ text: 'A101 · 07:15 上课' }]);
+      assert.deepEqual(view.liveViewData.primary.extensionData, { type: 3, pic: 'course_live_picture.png' });
     }
     assert.equal(view.liveViewData.primary.keepTime, 0);
-    assert.equal(view.liveViewData.primary.aliveTime, (minutes + 45) * 60);
+    assert.equal(view.liveViewData.primary.aliveTime, (minutes + (id === course ? 5 : 45)) * 60);
   }
   await at(75);
   const ongoing = h.state.live.get(course);
   assert.equal(ongoing.liveViewData.capsule.type, 1);
   assert.equal(ongoing.liveViewData.capsule.title, '上课中');
-  assert.equal(ongoing.liveViewData.capsule.content, '08:00 下课');
+  assert.equal(ongoing.liveViewData.capsule.content, 'A101');
+  assert.equal(ongoing.liveViewData.primary.aliveTime, 300);
+  assert.deepEqual(ongoing.liveViewData.primary.content, [{ text: 'A101' }]);
+  assert.deepEqual(ongoing.liveViewData.primary.extensionData, { type: 3, pic: 'course_live_picture.png' });
+  assert.doesNotMatch(JSON.stringify(ongoing), /下课/);
   assert.equal(ongoing.timer, undefined);
   assert.doesNotMatch(ongoing.liveViewData.primary.content[0].text, /剩余|距上课|placeholder/);
-  await at(80);
+  await at(79);
   assert.equal(h.state.live.get(course), ongoing);
+  await at(80);
+  assert.equal(h.state.live.has(course), false);
   const inExam = h.state.live.get(exam);
   assert.equal(inExam.liveViewData.capsule.backgroundColor, '#ff000000');
   assert.equal(inExam.liveViewData.capsule.title, '考试中');
   assert.equal(inExam.liveViewData.primary.clickAction.wants[0].parameters.hitaReminderEventId, 'exam');
   await at(120); assert.equal(h.state.live.has(course), false); assert.ok(h.state.live.has(exam));
   await at(125); assert.equal(h.state.live.size, 0); assert.equal(h.state.jobs.size, 0);
+});
+
+const demoUrl = 'https://demo.example.org/live/sync';
+const productionUrl = 'https://api.example.org/live/sync';
+function cloudFixture(h, debug, production = '', demo = '') {
+  h.state.debug = debug;
+  const mod = h.load('feature/timetable/data/CloudLiveReminders.ets');
+  mod.LIVE_SYNC_URL = production;
+  mod.LIVE_DEMO_SYNC_URL = demo;
+  return mod.CloudLiveReminders;
+}
+
+test('cloud endpoints fail closed, including legacy grants, redirects and accidentally shared URLs', async t => {
+  const h = await setup(t);
+  await h.store.saveEnabled(true);
+  h.state.events = [h.event('real', 45)];
+  h.prefs.get('hitanext_store').set('cloud_live_reminder_allowed', true);
+  assert.equal(await h.store.cloudAllowed(), false);
+  const cloud = cloudFixture(h, false, productionUrl);
+  await h.sync(); await cloud.queue;
+  assert.equal(h.state.tokenCalls, 0);
+  assert.equal(cloud.lastStatus(), '');
+  await h.store.saveCloudAllowed(true);
+  for (const args of [[false, '', demoUrl], [true, productionUrl, ''], [true, demoUrl, demoUrl],
+    [false, 'http://api.example.org/sync'], [true, '', demoUrl + '?redirect=x'], [false, 'https://bad@api.example.org/sync']]) {
+    cloudFixture(h, ...args);
+    cloud.listen(ctx, () => {});
+    assert.equal(cloud.demoAvailable() || cloud.productionAvailable(), false);
+    assert.match(await cloud.startDemo(ctx), /未配置/);
+    await h.sync(); await cloud.queue;
+    assert.equal(cloud.lastStatus(), '');
+  }
+  assert.equal(h.state.pushCallback, undefined);
+  assert.equal(h.state.tokenCalls, 0);
+  assert.equal(h.state.liveRequests.length, 0);
+  assert.equal(h.agentRows.size, 1);
+});
+
+test('debug enrollment challenge only creates synthetic lessons, and revocation survives a late challenge', async t => {
+  const h = await setup(t);
+  const cloud = cloudFixture(h, true, '', demoUrl);
+  await h.store.saveEnabled(true); await h.store.saveExamEnabled(true);
+  await h.store.saveCloudAllowed(true);
+  h.state.events = [h.event('real', 40), h.event('exam', 80, { type: 'EXAM' })];
+  let refresh;
+  cloud.listen(ctx, () => { refresh = h.sync(); });
+  h.state.liveReply = data => data.action === 'enroll' ? 'awaiting_device' : data.action ? 'registered' : 'saved';
+  await h.sync(); await cloud.queue;
+  assert.equal(h.state.tokenCalls, 0);
+  assert.equal(cloud.lastStatus(), '');
+  assert.match(await cloud.startDemo(ctx), /等待设备验证/);
+  assert.match(cloud.lastStatus(), /等待设备验证/);
+  const challenge = () => h.state.pushCallback({ data: JSON.stringify({ data: JSON.stringify({
+    type: 'hita-enrollment', issuedAt: Date.now(), proof: 'a'.repeat(64) }) }) });
+  challenge(); await refresh; await cloud.queue;
+  assert.equal(cloud.lastStatus(), '已预约虚构课程');
+  assert.deepEqual(h.state.liveRequests.map(r => r.data.action || r.data.kind), ['enroll', 'confirm', 'course']);
+  const lesson = h.state.liveRequests[2].data;
+  assert.equal(lesson.name, '实况窗测试课程');
+  assert.equal(lesson.place, '示例教室');
+  assert.equal(lesson.start, h.start + 3 * minute);
+  assert.equal(lesson.end, h.start + 6 * minute);
+  assert.equal(lesson.leadMinutes, 2);
+  assert.match(await cloud.cancelDemo(ctx), /已取消/);
+  assert.equal(cloud.lastStatus(), '已取消调测预约');
+  challenge(); await refresh; await cloud.queue;
+  assert.equal(cloud.lastStatus(), '');
+  assert.equal(h.state.liveRequests.length, 4);
+  assert.deepEqual(h.state.liveRequests[3].data, { ...lesson, enabled: false });
+  assert.ok(h.state.liveRequests.every(r => r.url === demoUrl && r.redirects === 0));
+  assert.equal(h.state.live.size, 0);
+  assert.equal(h.agentRows.size, 2);
+});
+
+test('production only sends near-term courses, cancels replaced slots before adding and never uploads exam data', async t => {
+  const h = await setup(t);
+  const cloud = cloudFixture(h, false, productionUrl, demoUrl);
+  await h.store.saveEnabled(true); await h.store.saveExamEnabled(true);
+  await h.store.saveCloudAllowed(true);
+  const course = h.event('a', 9);
+  h.state.events = [course, h.event('later', 8 * 1440), h.event('exam', 20, { type: 'EXAM', name: '考试机密' })];
+  await h.sync(); await cloud.queue;
+  const requests = h.state.liveRequests;
+  assert.equal(requests.length, 2);
+  assert.equal(cloud.lastStatus(), '已同步 1 个课程预约');
+  const lesson = requests[1].data;
+  assert.equal(lesson.kind, 'course');
+  assert.equal(lesson.name, course.name);
+  assert.equal(lesson.start, course.from);
+  assert.equal(h.state.live.size, 0);
+  await h.load('feature/timetable/data/ReminderLiveScheduler.ets').ReminderLiveScheduler.refresh(ctx);
+  await h.sync(); await cloud.queue;
+  assert.equal(requests.length, 2);
+  course.place = '新教室';
+  await h.sync(); await cloud.queue;
+  assert.deepEqual(requests[2].data, { ...lesson, enabled: false });
+  const moved = requests[3].data;
+  assert.notEqual(moved.activityId, lesson.activityId);
+  assert.equal(moved.place, course.place);
+  await h.store.saveCloudAllowed(false);
+  const calls = h.state.tokenCalls;
+  await h.sync(); await cloud.queue;
+  assert.deepEqual(requests[4].data, { ...moved, enabled: false });
+  assert.equal(cloud.lastStatus(), '');
+  assert.equal(h.state.tokenCalls, calls);
+  assert.ok(requests.every(r => r.url === productionUrl));
+  assert.doesNotMatch(JSON.stringify(requests), /考试机密|张老师|term-a/);
+});
+
+test('after a lost server response a demo can still be revoked, and a failed cancellation retries the same ID', async t => {
+  const h = await setup(t);
+  const cloud = cloudFixture(h, true, '', demoUrl);
+  h.state.liveReply = data => {
+    if (data.action) return 'registered';
+    throw new Error('response lost');
+  };
+  assert.match(await cloud.startDemo(ctx), /同步失败/);
+  assert.match(cloud.lastStatus(), /同步失败/);
+  const plan = h.state.liveRequests[1].data;
+  assert.match(await cloud.cancelDemo(ctx), /撤销待同步/);
+  assert.match(cloud.lastStatus(), /撤销待同步/);
+  h.state.liveReply = undefined;
+  await h.sync(); await cloud.queue;
+  assert.equal(cloud.lastStatus(), '已取消调测预约');
+  await h.sync(); await cloud.queue;
+  assert.equal(cloud.lastStatus(), '');
+  assert.deepEqual(h.state.liveRequests.slice(2).map(r => r.data),
+    [{ ...plan, enabled: false }, { ...plan, enabled: false }]);
+  assert.equal(h.state.tokenCalls, 1);
+});
+
+test('disabling every reminder retries cloud cancellations without registering again or claiming success', async t => {
+  const h = await setup(t);
+  const cloud = cloudFixture(h, false, productionUrl);
+  await h.store.saveEnabled(true);
+  await h.store.saveCloudAllowed(true);
+  h.state.events = [h.event('a', 45)];
+  h.state.liveReply = data => data.action ? 'registered' : 'scene_unavailable';
+  await h.sync(); await cloud.queue;
+  assert.equal(cloud.lastStatus(), '课程实况窗服务尚未开放');
+  h.state.liveReply = undefined;
+  await h.sync(); await cloud.queue;
+  assert.equal(cloud.lastStatus(), '已同步 1 个课程预约');
+  const plan = h.state.liveRequests.at(-1).data;
+  await h.store.saveEnabled(false);
+  await h.store.saveExamEnabled(false);
+  h.state.liveReply = () => { throw new Error('service unavailable'); };
+  await h.sync(); await cloud.queue;
+  assert.equal(h.agentRows.size, 0);
+  assert.match(cloud.lastStatus(), /撤销待同步/);
+  assert.deepEqual(h.state.liveRequests.at(-1).data, { ...plan, enabled: false });
+  h.state.liveReply = undefined;
+  await h.sync(); await cloud.queue;
+  assert.equal(cloud.lastStatus(), '');
+  assert.equal(h.state.tokenCalls, 1);
+  assert.deepEqual(h.state.liveRequests.at(-1).data, { ...plan, enabled: false });
+});
+
+test('course-only access leaves exam notifications alone and clears a short lesson at its own end', async t => {
+  const h = await setup(t, true);
+  await h.store.saveEnabled(true);
+  await h.store.saveExamEnabled(true);
+  const { COURSE_LIVE_ID: course, EXAM_LIVE_ID: exam } = h.load('feature/timetable/data/ReminderLiveView.ets');
+  await h.store.saveLeadMinutes(2);
+  await h.store.saveExamLeadMinutes(3);
+  h.state.events = [h.event('lesson', 3, { place: '哈尔滨工业大学（威海校区） · 正心楼 A305', to: h.start + 5 * minute }),
+    h.event('paper', 4, { type: 'EXAM' })];
+  await h.sync();
+  assert.equal(h.agentRows.size, 2);
+  h.clock.mock.mockImplementation(() => h.start + minute);
+  await h.sync();
+  assert.equal(h.state.live.has(exam), false);
+  assert.equal(h.state.live.get(course).liveViewData.capsule.content, '正心楼A305');
+  assert.equal(h.state.live.get(course).liveViewData.primary.aliveTime, 240);
+  h.clock.mock.mockImplementation(() => h.start + 4 * minute);
+  await h.sync();
+  assert.equal(h.state.live.size, 1);
+  assert.equal(h.state.live.get(course).liveViewData.primary.aliveTime, 60);
+  h.clock.mock.mockImplementation(() => h.start + 5 * minute);
+  await h.sync();
+  assert.equal(h.state.live.size, 0);
+});
+
+test('a delayed wake cannot start a card with under 15 seconds left or revive it after cutoff', async t => {
+  const h = await setup(t, true);
+  await h.store.saveEnabled(true);
+  h.state.events = [h.event('late', 10)];
+  for (const ms of [15 * minute - 14999, 15 * minute, 20 * minute, 55 * minute]) {
+    h.clock.mock.mockImplementation(() => h.start + ms);
+    await h.sync();
+    assert.equal(h.state.live.size, 0);
+  }
+});
+
+test('cloud does not enroll or publish after the first five minutes of an ongoing course', async t => {
+  const h = await setup(t);
+  const cloud = cloudFixture(h, false, productionUrl);
+  await h.store.saveEnabled(true);
+  await h.store.saveCloudAllowed(true);
+  h.state.events = [h.event('ongoing', 10)];
+  h.clock.mock.mockImplementation(() => h.start + 15 * minute);
+  await h.sync(); await cloud.queue;
+  assert.equal(h.state.tokenCalls, 0);
+  assert.equal(h.state.liveRequests.length, 0);
+});
+
+test('cloud rejects courses beyond eight hours but preserves ordinary reminders', async t => {
+  const h = await setup(t);
+  const cloud = cloudFixture(h, false, productionUrl);
+  await h.store.saveEnabled(true);
+  await h.store.saveCloudAllowed(true);
+  await h.store.saveLeadMinutes(120);
+  h.state.events = [h.event('long', 125, { to: h.start + 606 * minute }),
+    h.event('overlong', 700, { to: h.start + 1200 * minute })];
+  await h.sync(); await cloud.queue;
+  assert.equal(cloud.lastStatus(), '近 7 天暂无可预约的课程');
+  assert.equal(h.agentRows.size, 2);
+  assert.equal(h.state.tokenCalls, 0);
+  const allowed = h.event('boundary', 1250, { to: h.start + 1730 * minute });
+  h.state.events.push(allowed);
+  await h.sync(); await cloud.queue;
+  assert.equal(h.state.liveRequests.length, 2);
+  assert.equal(h.state.liveRequests[1].data.start, allowed.from);
+  assert.equal(h.state.liveRequests[1].data.leadMinutes, 120);
+  assert.equal(cloud.lastStatus(), '已同步 1 个课程预约');
+  assert.equal(h.agentRows.size, 3);
 });
 
 test('automatic live views stay disabled even with an old saved switch value', async t => {
@@ -209,6 +444,7 @@ test('automatic live views stay disabled even with an old saved switch value', a
 
 test('the system capsule counts to the start; ongoing capsules show the end time as expanded minutes change', async t => {
   const h = await setup(t, true);
+  h.load('feature/timetable/data/ReminderLivePlan.ets').EXAM_LIVE_ENABLED = true;
   const { ReminderLiveScheduler: scheduler } = h.load('feature/timetable/data/ReminderLiveScheduler.ets');
   const { EXAM_LIVE_ID: id } = h.load('feature/timetable/data/ReminderLiveView.ets');
   await h.store.saveExamEnabled(true);
@@ -240,13 +476,14 @@ test('the system capsule counts to the start; ongoing capsules show the end time
 
 test('a delayed system wake reads the latest timetable and switches and never revives an ended exam', async t => {
   const h = await setup(t, true);
+  h.load('feature/timetable/data/ReminderLivePlan.ets').EXAM_LIVE_ENABLED = true;
   const { ReminderLiveScheduler: scheduler } = h.load('feature/timetable/data/ReminderLiveScheduler.ets');
   const { COURSE_LIVE_ID: course, EXAM_LIVE_ID: exam } = h.load('feature/timetable/data/ReminderLiveView.ets');
   await h.store.saveExamEnabled(true); await h.store.saveEnabled(true);
   h.state.events = [h.event('a', 75), h.event('b', 75, { type: 'EXAM' })];
   await h.sync();
   const job = [...h.state.jobs.values()][0];
-  h.clock.mock.mockImplementation(() => h.start + 80 * minute);
+  h.clock.mock.mockImplementation(() => h.start + 79 * minute);
   await scheduler.refresh(ctx, job.workId);
   h.state.jobs.delete(job.workId);
   assert.equal(h.state.live.get(exam).liveViewData.capsule.title, '考试中');

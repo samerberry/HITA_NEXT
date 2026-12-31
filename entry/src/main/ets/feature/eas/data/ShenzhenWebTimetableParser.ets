@@ -295,6 +295,7 @@ export function parseShenzhenWebTerms(body: string): EasTermItem[] {
 
 export class ShenzhenSelectedCourse {
   key: string = '';
+  section: string = '';
   name: string = '';
   code: string = '';
   teacher: string = '';
@@ -322,6 +323,7 @@ export function parseShenzhenSelection(body: string): ShenzhenSelectedCourse[] {
     if (!course.key || !course.name || seen.has(course.key)) continue;
     seen.add(course.key);
     course.code = textValue(row, ['kcdm', 'KCDM']);
+    course.section = textValue(row, ['bjh', 'BJH', 'rwbh', 'RWBH', 'jxbh', 'JXBH', 'dgbjmc', 'DGBJMC']);
     course.teacher = textValue(row, ['dgjsmc', 'DGJSMC', 'jsmc', 'JSMC']);
     const credits = numberValue(row, ['xf', 'XF', 'credits']) ?? 0;
     course.credits = Number.isFinite(credits) && credits > 0 ? credits : 0;

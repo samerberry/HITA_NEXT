@@ -130,6 +130,81 @@ function setup() {
 
 const range = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
 
+function updateHome(mode) {
+  const home = fs.readFileSync(path.join(root, 'pages/Home.ets'), 'utf8');
+  const method = home.slice(home.indexOf('  private async checkTimetableUpdate('),
+    home.indexOf('  private promptTimetableUpdate('));
+  const code = ts.transpileModule('class Home {\n' + method + '\n}', {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 }
+  }).outputText;
+  const calls = [];
+  const importer = {
+    isEasTimetable: () => true,
+    checkForUpdate: async (_ctx, t, interval, manual) => {
+      calls.push([t.id, interval, manual]);
+      return { timetable: t, canAutoApply: () => true };
+    },
+    applyUpdate: async () => calls.push('apply')
+  };
+  const instance = new Function('EasTimetableImporter', 'TimetableUpdateStore', 'TimetableUpdateMode',
+    'TIMETABLE_UPDATE_INTERVAL_MS', code + '; return new Home();')(importer,
+    { getInstance: () => ({ loadMode: async () => mode }) }, { MANUAL: 'manual', AUTO: 'auto' }, 3600000);
+  Object.assign(instance, {
+    currentTimetable: { id: 'a', endTime: Date.now() + WEEK }, pageVisible: true,
+    canOpenSheet: () => true, getUIContext: () => ({ getHostContext: () => ({}) }),
+    refreshSummaries: async () => calls.push('refresh'), updateToast: () => {},
+    promptTimetableUpdate: () => calls.push('preview')
+  });
+  return { instance, calls, importer };
+}
+
+test('首页遵守课表更新偏好，点击“检查更新”在自动模式下仍只预览', async () => {
+  for (const [mode, expected] of [['manual', []], ['confirm', [['a', 3600000, false], 'preview']],
+    ['auto', [['a', 3600000, false], 'apply', 'refresh']]]) {
+    const { instance, calls } = updateHome(mode);
+    await instance.checkTimetableUpdate();
+    assert.deepEqual(calls, expected);
+    calls.length = 0;
+    await instance.checkTimetableUpdate(true, true);
+    assert.deepEqual(calls, [['a', 0, true], 'preview']);
+    assert.equal(instance.timetableUpdateChecking, false);
+  }
+});
+
+test('检查更新按钮保持最小触控区，连续点击仅发起一次检查', async () => {
+  const home = fs.readFileSync(path.join(root, 'pages/Home.ets'), 'utf8');
+  const settings = home.slice(home.indexOf('  timetableUpdateSettings() {'), home.indexOf('  updateOption(mode:'));
+  assert.match(settings, /HitaButton\(\{ label: this\.timetableUpdateChecking \? '检查中' : '检查更新'/);
+  assert.match(home, /UPDATE_CHECK_HEIGHT: number = HitaDesign\.compactControlHeight - HitaDesign\.space2xs/);
+  assert.match(settings, /buttonHeight: UPDATE_CHECK_HEIGHT[\s\S]+?\.responseRegion\([\s\S]+?height: HitaDesign\.minTouchTarget/);
+  assert.match(settings, /disabled: this\.timetableUpdateChecking \|\| this\.updateModeSaving \|\| this\.importing/);
+  const { instance, calls } = updateHome('manual');
+  await Promise.all([instance.checkTimetableUpdate(true, true), instance.checkTimetableUpdate(true, true)]);
+  assert.deepEqual(calls, [['a', 0, true], 'preview']);
+  assert.equal(instance.timetableUpdateChecking, false);
+});
+
+test('自动检查期间切换课表、遇到冲突或打开其他弹层均不会静默写入', async () => {
+  for (const reason of ['switch', 'conflict', 'sheet']) {
+    const { instance, calls, importer } = updateHome('auto');
+    importer.checkForUpdate = async (_ctx, timetable) => {
+      if (reason === 'switch') instance.currentTimetable = { id: 'b' };
+      if (reason === 'sheet') instance.canOpenSheet = () => false;
+      return { timetable, canAutoApply: () => reason !== 'conflict' };
+    };
+    await instance.checkTimetableUpdate();
+    assert.deepEqual(calls, reason === 'switch' ? [] : ['preview']);
+    assert.equal(instance.timetableUpdateChecking, false);
+  }
+});
+
+test('课表自动更新收起时不在右侧重复显示模式', () => {
+  const home = fs.readFileSync(path.join(root, 'pages/Home.ets'), 'utf8');
+  const row = home.slice(home.indexOf('  timetableUpdateSettings() {'), home.indexOf('        if (this.updateSettingsExpanded)'));
+  assert.match(row, /title: '课表自动更新'/);
+  assert.doesNotMatch(row, /先确认|\bvalue:/);
+});
+
 test('a school change is applied only to untouched classes; skipped, edited and added classes stay as they are', async () => {
   const h = setup();
   await h.login();
@@ -226,21 +301,108 @@ test('re-importing a term keeps added and skipped classes and asks before replac
   h.state.courses[0].classroom = 'B202';
   const asked = [];
   const keep = {
-    updateEdited: async changes => { asked.push(changes.map(change => h.TimetableUpdateDiff.describe(change))); return false; },
+    updateEdited: async groups => {
+      asked.push(groups.map(g => [g.name, g.weeks, g.field, g.localText, g.remoteText]));
+      return [];
+    },
     replaceAll: async () => assert.fail('a recorded base never needs a full rebuild')
   };
   const kept = await h.EasTimetableImporter.importCurrent({}, undefined, undefined, undefined, undefined, keep);
   assert.equal(kept.success, true, kept.message);
   assert.equal(h.state.saves.length, 1, 're-import never replaces the whole timetable');
-  assert.deepEqual(asked, [['变更 大学物理 周四 1-2节 第2周 · 地点 我的教室 → A201']]);
+  assert.deepEqual(asked, [[['大学物理', [2], '地点', '我的教室', 'A201']]]);
   assert.equal(h.find('高等数学', 1).length, 0, 'a skipped class stays skipped');
   assert.equal(h.find('高等数学', 3)[0].place, 'B202', 'untouched classes follow the school');
   assert.equal(h.find('大学物理', 2)[0].place, '我的教室', 'the edit is kept when the user says so');
   assert.ok(h.state.events.some(event => event.id === 'own'), 'added classes stay');
-  const update = { updateEdited: async () => true, replaceAll: async () => false };
+  const update = { updateEdited: async groups => groups.map(g => g.id), replaceAll: async () => false };
   await h.EasTimetableImporter.importCurrent({}, undefined, undefined, undefined, undefined, update);
   assert.equal(h.find('大学物理', 2)[0].place, 'A201', 'the edit follows the school once accepted');
   assert.ok(h.state.events.some(event => event.id === 'own'));
+});
+
+test('教务只改了本地改过的课程也需要核对；可只收下新教室并保留自定义教师', async () => {
+  const h = setup();
+  await h.login();
+  h.state.courses = [h.course('数学', 1, 1, [1, 2, 3])];
+  await h.EasTimetableImporter.importCurrent({});
+  h.find('数学', 1)[0].teacher = '本地教师';
+  h.find('数学', 2)[0].teacher = '本地教师';
+  h.state.courses = [h.course('数学', 1, 1, [1, 2], '新教室', '新教师'), h.course('数学', 1, 1, [3])];
+  const update = await h.EasTimetableImporter.checkForUpdate({}, h.timetable);
+  assert.deepEqual(update.changes, []);
+  assert.deepEqual(update.conflicts.map(item => item.field).sort(), ['地点', '教师'].sort());
+  assert.equal(update.canAutoApply(), false);
+  const ids = [update.conflicts.find(item => item.field === '地点').id];
+  await h.EasTimetableImporter.applyUpdate({}, update, ids);
+  assert.equal(h.state.merges.length, 1);
+  assert.equal(h.state.merges[0].updates.length, 2);
+  assert.equal(h.find('数学', 1)[0].teacher, '本地教师');
+  assert.equal(h.find('数学', 2)[0].place, '新教室');
+  assert.equal(h.find('数学', 3)[0].place, 'A101');
+  assert.equal(await h.EasTimetableImporter.checkForUpdate({}, h.timetable, 0, true), undefined);
+});
+
+test('自动更新只处理无冲突新增和普通字段调整，调课、删课及考试冲突必须核对', async () => {
+  const h = setup();
+  await h.login();
+  h.state.courses = [h.course('数学', 1, 1, [1, 2])];
+  await h.EasTimetableImporter.importCurrent({});
+  const check = async courses => {
+    h.state.courses = courses;
+    const update = await h.EasTimetableImporter.checkForUpdate({}, h.timetable);
+    assert.ok(update);
+    assert.equal(update.canAutoApply(), false, '匿名课表只预览');
+    update.plan.owner = 'synthetic-owner';
+    return update;
+  };
+  const room = await check([h.course('数学', 1, 1, [1, 2], 'B302')]);
+  assert.equal(room.canAutoApply(), true);
+  await h.EasTimetableImporter.dismissUpdate({}, room);
+  assert.equal(await h.EasTimetableImporter.checkForUpdate({}, h.timetable), undefined);
+  assert.ok(await h.EasTimetableImporter.checkForUpdate({}, h.timetable, 0, true), '主动检查仍可看到暂不更新的版本');
+  for (const [place, teacher] of [['', '张老师'], ['A101', '  ']]) {
+    const blank = await check([h.course('数学', 1, 1, [1, 2], place, teacher)]);
+    assert.equal(blank.canAutoApply(), false);
+    assert.match(blank.reviewReason, /空白/);
+  }
+  const multiple = await check([h.course('数学', 1, 1, [1, 2]),
+    { ...h.course('英语', 2, 3, [1]), code: 'EN1' }, { ...h.course('英语', 4, 3, [1]), code: 'EN2' }]);
+  assert.equal(multiple.canAutoApply(), false);
+  assert.match(multiple.reviewReason, /英语.*课号/);
+  assert.equal((await check([h.course('数学', 1, 1, [1])])).canAutoApply(), false);
+  assert.equal((await check([h.course('数学', 3, 1, [1, 2])])).canAutoApply(), false);
+  const add = [h.course('数学', 1, 1, [1, 2]), h.course('英语', 2, 3, [1])];
+  const next = await check(add);
+  assert.equal(next.canAutoApply(), true);
+  h.state.events.push(Object.assign(new h.models.EasEventItem(), next.merge.inserts[0],
+    { type: h.models.EasEventType.EXAM, id: 'exam', name: '期末' }));
+  const clash = await check(add);
+  assert.equal(clash.canAutoApply(), false);
+  assert.match(clash.reviewReason, /英语.*期末.*重叠/);
+});
+
+test('课表的更新偏好独立保留，手动检查区分无登录、未完整读取和无更新', async () => {
+  const h = setup();
+  let store = h.TimetableUpdateStore.getInstance();
+  await store.init({});
+  assert.equal(await store.loadMode('a'), 'confirm');
+  await store.saveMode('a', 'auto');
+  await store.saveMode('b', 'manual');
+  h.TimetableUpdateStore.instance = undefined;
+  store = h.TimetableUpdateStore.getInstance();
+  await store.init({});
+  assert.equal(await store.loadMode('b'), 'manual');
+  assert.equal(await store.loadMode('a'), 'auto');
+  assert.equal(await store.loadMode('c'), 'confirm');
+  const check = () => h.EasTimetableImporter.checkForUpdate({}, h.timetable, 0, true);
+  await assert.rejects(check(), /请登录/);
+  await h.login();
+  await assert.rejects(check(), /未完整读取/);
+  h.state.courses = [h.course('数学', 1, 1, [1, 2])];
+  h.state.warnings = ['缺少实验'];
+  await assert.rejects(check(), /未完整读取/);
+  assert.equal(h.state.base.length, 0);
 });
 
 test('a term without a recorded base is rebuilt only after the user agrees', async () => {
@@ -249,7 +411,7 @@ test('a term without a recorded base is rebuilt only after the user agrees', asy
   h.state.courses = [h.course('英语', 3, 5, range(1, 4))];
   await h.EasTimetableImporter.importCurrent({});
   h.state.base = [];
-  const answer = value => ({ updateEdited: async () => false, replaceAll: async () => value });
+  const answer = value => ({ updateEdited: async () => [], replaceAll: async () => value });
   const declined = await h.EasTimetableImporter.importCurrent({}, undefined, undefined, undefined, undefined, answer(false));
   assert.equal(declined.cancelled, true);
   assert.equal(h.state.saves.length, 1);

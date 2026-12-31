@@ -3,12 +3,29 @@
 const crypto = require('crypto');
 const DAY = 86400000;
 const LEASE = 30000;
+const AFTER_START = 5 * 60000;
+// A delayed timer can still remove the stale card after an outage. Live View Kit
+// clears an inactive live view after four hours without an update.
+const STOP_GRACE = 4 * 3600000;
 const CHALLENGE_INTERVAL = 31 * 60000;
 const PHASES = ['upcoming', 'ongoing', 'stopped'];
+
+// Never persist a provider's raw message, job, request headers or push token.
+function receiptCode(value) {
+  if (typeof value === 'string' && /^push_[0-9]{8}$/.test(value)) return value;
+  return ['dispatch_token_missing', 'dispatch_unauthorized', 'dispatch_forbidden', 'dispatch_unavailable',
+    'invalid_job', 'forbidden', 'body_too_large', 'outside_phase', 'schedule_status_unconfigured',
+    'push_credentials_missing', 'push_invalid_response', 'push_connection_failed', 'push_timeout',
+    'device_unavailable', 'internal_error'].includes(value) ? value : 'delivery_unknown';
+}
 
 function latestPlan(text) {
   try { return JSON.parse(text); }
   catch (_) { return JSON.parse(text.trimEnd().split('\n').pop()); }
+}
+
+function closesAt(job) {
+  return Math.min(job.end, job.start + AFTER_START);
 }
 
 function desired(job, now) {
@@ -17,34 +34,77 @@ function desired(job, now) {
       !Number.isInteger(job.leadMinutes) || job.leadMinutes < 1 || job.leadMinutes > 120) {
     throw new Error('invalid reservation');
   }
-  if (!job.enabled || now >= job.end) return 'stopped';
+  if (!job.enabled || now >= closesAt(job)) return 'stopped';
   if (now < job.start - job.leadMinutes * 60000) return null;
   return now < job.start ? 'upcoming' : 'ongoing';
 }
 
 // Private reservation objects are retained on cancellation with enabled=false so a visible card can be stopped.
-async function reconcile(store, key, dispatch, clock = Date.now) {
+async function reconcile(store, key, dispatch, clock = Date.now, ready = true) {
   const job = latestPlan(await store.read(key));
-  const phase = desired(job, clock());
-  if (phase === null) return;
+  if (job.kind !== 'course') return;
+  const now = clock();
+  const phase = ready ? desired(job, now) : 'stopped';
+  if (phase === null || now >= closesAt(job) + STOP_GRACE) return;
+  if (phase !== 'stopped' && (phase === 'upcoming' ? job.start : closesAt(job)) - now < 1000) return;
   const journal = key.replace(/^plans\//, 'receipts/');
   const log = await store.read(journal, true);
   const rows = log.trimEnd().split('\n').filter(Boolean).map(row => JSON.parse(row));
-  const accepted = rows.filter(row => row.accepted).pop();
-  if (accepted && PHASES.indexOf(accepted.phase) >= PHASES.indexOf(phase)) return;
+  // A response or receipt may be lost after Push Kit accepts a request. Never repeat
+  // a possibly delivered create. A later stage can only advance the same activityId.
+  const attempted = new Set();
+  const accepted = new Set();
+  for (const row of rows) {
+    if (!PHASES.includes(row.phase)) throw new Error('invalid receipt');
+    if (row.accepted) accepted.add(row.phase);
+    else if (row.rejected) attempted.delete(row.phase);
+    else if (row.until) attempted.add(row.phase);
+  }
+  const prior = PHASES.filter(p => accepted.has(p) || attempted.has(p));
+  // Only a stop can be safely retried after an ambiguous transport failure
+  // or a lost receipt. Never retry an accepted stop or revive the activity.
+  const retryStop = phase === 'stopped' && attempted.has('stopped') && !accepted.has('stopped') &&
+    rows.filter(row => row.phase === 'stopped' && row.until && !row.code).length < 3;
+  if (!retryStop && prior.some(p => PHASES.indexOf(p) >= PHASES.indexOf(phase))) return;
   const last = rows[rows.length - 1];
-  if (last && !last.accepted && last.until > clock()) return;
-  // A timed-out create may have reached the handset even when its response was lost.
-  if (phase === 'stopped' && !rows.length) return;
-  const action = phase === 'stopped' ? 'stop' : (accepted ? 'update' : 'create');
-  const claim = JSON.stringify({ phase, until: clock() + LEASE }) + '\n';
+  if (last && last.until > clock()) return;
+  if (last?.phase === phase && last.retryAt > clock()) return;
+  if (phase === 'stopped' && !prior.length) return;
+  const action = phase === 'stopped' ? 'stop' : (prior.length ? 'update' : 'create');
+  const until = clock() + LEASE;
+  const claim = JSON.stringify({ phase, until }) + '\n';
   const offset = Buffer.byteLength(log);
   if (!await store.append(journal, offset, claim)) return;
-  const latest = latestPlan(await store.read(key));
-  if (desired(latest, clock()) !== phase) return;
-  await dispatch({ ...latest, action });
-  if (!await store.append(journal, offset + Buffer.byteLength(claim),
-    JSON.stringify({ phase, accepted: true }) + '\n')) throw new Error('dispatch receipt conflict');
+  async function finish(result) {
+    if (!await store.append(journal, offset + Buffer.byteLength(claim),
+      JSON.stringify({ phase, ...result }) + '\n')) throw new Error('dispatch receipt conflict');
+  }
+  let started = false;
+  let requestId;
+  try {
+    const latest = latestPlan(await store.read(key));
+    if (clock() >= until || latest.kind !== 'course' || (ready && desired(latest, clock()) !== phase)) {
+      return finish({ rejected: true });
+    }
+    started = true;
+    requestId = await dispatch({ ...latest, action, phase });
+  } catch (error) {
+    // A definite rejection is safe to retry. A transport timeout is ambiguous.
+    const code = receiptCode(error?.dispatchCode);
+    if (!started || error.notSent === true) {
+      const retries = rows.filter(row => row.phase === phase && row.retryAt).length;
+      const delay = Math.min(300000, 30000 * 2 ** Math.min(retries, 4));
+      await finish({ rejected: true, retryAt: clock() + delay, code });
+    } else {
+      await finish({ code, until });
+    }
+    throw error;
+  }
+  const acceptedReceipt = { accepted: true };
+  if (typeof requestId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(requestId) && requestId !== job.token) {
+    acceptedReceipt.requestId = requestId;
+  }
+  await finish(acceptedReceipt);
 }
 
 function obsStore(context, config) {
@@ -87,27 +147,53 @@ function obsStore(context, config) {
   };
 }
 
+const FG_HOST = 'functiongraph.cn-north-4.myhuaweicloud.com';
+
+function dispatchFailure(code, description, notSent = true) {
+  return Object.assign(new Error(description), { dispatchCode: code, notSent });
+}
+
+// FunctionGraph's documented Node.js context does not provide the running
+// function's region/URN. Require an operator-selected endpoint, never an event field.
+function senderTarget(url) {
+  const invalid = () => dispatchFailure('dispatch_unconfigured', 'missing or invalid LIVE_DISPATCH_URL');
+  let target;
+  try { target = new URL(url); } catch (_) { throw invalid(); }
+  if (target.protocol !== 'https:' || target.username || target.password || target.hash) throw invalid();
+  if (target.hostname === FG_HOST) {
+    const path = /^\/v2\/([0-9a-f]{32})\/fgs\/functions\/urn:fss:cn-north-4:\1:function:default:hitanext:latest\/invocations$/;
+    let decoded;
+    try { decoded = decodeURIComponent(target.pathname); } catch (_) { throw invalid(); }
+    if (!path.test(decoded) || target.port || target.search) throw invalid();
+  } else if (target.hostname.startsWith('functiongraph.')) {
+    throw invalid();
+  }
+  return target;
+}
+
 async function callSender(context, url, secret, job) {
-  const target = new URL(url);
-  if (target.protocol !== 'https:') throw new Error('HTTPS sender required');
+  const target = senderTarget(url);
   const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + secret };
   const body = JSON.stringify(job);
   const options = { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000) };
-  if (target.hostname !== 'functiongraph.cn-north-4.myhuaweicloud.com') {
+  if (target.hostname !== FG_HOST) {
     const res = await fetch(target, { ...options, headers, body });
     return { status: res.status, data: await res.json() };
   }
-  const path = /^\/v2\/([0-9a-f]{32})\/fgs\/functions\/urn:fss:cn-north-4:\1:function:default:hitanext:latest\/invocations$/;
-  if (!path.test(decodeURIComponent(target.pathname)) || target.port || target.search || target.username || target.password) {
-    throw new Error('invalid FunctionGraph sender URL');
+  let token;
+  try { token = context.getToken(); } catch (_) {}
+  if (typeof token !== 'string' || !token.trim()) {
+    throw dispatchFailure('dispatch_token_missing', 'missing FunctionGraph execution token');
   }
-  const token = context.getToken();
-  if (!token) throw new Error('missing FunctionGraph execution token');
   const res = await fetch(target, { ...options,
     headers: { 'Content-Type': 'application/json', 'X-Auth-Token': token },
     body: JSON.stringify({ httpMethod: 'POST', path: '/dispatch', headers, body, isBase64Encoded: false })
   });
-  if (!res.ok) throw new Error('FunctionGraph invocation HTTP ' + res.status);
+  if (!res.ok) {
+    const code = res.status === 403 ? 'dispatch_forbidden' :
+      res.status === 401 ? 'dispatch_unauthorized' : 'dispatch_unavailable';
+    throw dispatchFailure(code, 'FunctionGraph invocation HTTP ' + res.status, [401, 403, 404].includes(res.status));
+  }
   const reply = await res.json();
   if (typeof reply.body !== 'string' || !Number.isInteger(reply.statusCode)) throw new Error('invalid sender response');
   return { status: reply.statusCode, data: JSON.parse(reply.isBase64Encoded ?
@@ -122,18 +208,30 @@ async function handler(event, context) {
   const endpoint = value('LIVE_OBS_ENDPOINT');
   const url = value('LIVE_DISPATCH_URL');
   const secret = value('LIVE_DISPATCH_SECRET');
-  if (!bucket || !endpoint || !url || !secret || secret.length < 32 ||
-      new URL(url).protocol !== 'https:' || new URL(endpoint).protocol !== 'https:') {
+  senderTarget(url);
+  if (!bucket || !endpoint || !secret || secret.length < 32 || new URL(endpoint).protocol !== 'https:') {
     throw new Error('timer configuration incomplete');
   }
   const store = obsStore(context, { bucket, endpoint });
   let failures = 0;
   const now = Date.now();
+  const ready = value('LIVE_COURSE_READY') === 'true';
   async function dispatch(job) {
-    const token = job.device ? (await binding(store, job.device)).token : job.token;
-    if (!token) throw new Error('device enrollment missing');
+    let token;
+    try {
+      token = job.device ? (await binding(store, job.device)).token : job.token;
+      if (!token) throw new Error('device enrollment missing');
+    } catch (error) {
+      throw dispatchFailure('device_unavailable', 'device enrollment unavailable');
+    }
     const result = await callSender(context, url, secret, { ...job, token });
-    if (result.status !== 200 || result.data.accepted !== true) throw new Error('dispatch rejected');
+    if (result.status !== 200 || result.data.accepted !== true) {
+      // Only authenticated sender validation failures are known to precede Push.
+      const notSent = ['invalid_job', 'forbidden', 'body_too_large', 'outside_phase',
+        'schedule_status_unconfigured', 'push_credentials_missing'].includes(result.data?.code);
+      throw dispatchFailure(receiptCode(result.data?.code), 'dispatch rejected', notSent);
+    }
+    if (result.data.requestId !== token) return result.data.requestId;
   }
   try {
     if (check) {
@@ -141,13 +239,17 @@ async function handler(event, context) {
       await store.keys('plans/' + new Date(now).toISOString().slice(0, 10) + '/').next();
       const result = await callSender(context, url, secret, {});
       if (result.status !== 400 || result.data.code !== 'invalid_job') throw new Error('sender check HTTP ' + result.status);
-      return { storage: 'ok', sender: 'ok' };
+      return { storage: 'ok', sender: 'ok', courseReady: ready };
     }
     for (const delta of [0, -DAY, DAY]) {
+      // Plans use the UTC start date. Reminders end within 5 min of the start.
+      const utcTime = now % DAY;
+      if ((delta < 0 && utcTime >= AFTER_START + STOP_GRACE) ||
+          (delta > 0 && utcTime < DAY - 120 * 60000)) continue;
       const date = new Date(now + delta).toISOString().slice(0, 10);
       let batch = [];
       for await (const key of store.keys('plans/' + date + '/')) {
-        batch.push(reconcile(store, key, dispatch).catch(() => { failures++; }));
+        batch.push(reconcile(store, key, dispatch, Date.now, ready).catch(() => { failures++; }));
         if (batch.length >= 8) { await Promise.all(batch); batch = []; }
       }
       await Promise.all(batch);
@@ -203,9 +305,22 @@ async function enroll(store, device, data, now, secret, send) {
   // One journal per token keeps the cooldown across UTC midnight and across concurrent installs.
   const key = 'challenges/' + digest + '.json';
   const log = await store.read(key, true);
-  if (log && now - latestPlan(log).at < CHALLENGE_INTERVAL) return 'awaiting_device';
-  if (await store.append(key, Buffer.byteLength(log), JSON.stringify({ at: now }) + '\n')) {
-    await send({ action: 'verify-installation', token: data.token, proof: proof(now), issuedAt: now });
+  if (log) {
+    const last = latestPlan(log);
+    if (now - last.at < (last.notSent ? 60000 : CHALLENGE_INTERVAL)) return 'awaiting_device';
+  }
+  const claim = JSON.stringify({ at: now }) + '\n';
+  if (await store.append(key, Buffer.byteLength(log), claim)) {
+    try {
+      await send({ action: 'verify-installation', token: data.token, proof: proof(now), issuedAt: now });
+    } catch (error) {
+      // An IAM denial cannot have reached Push Kit. Retry after one minute;
+      // preserve the normal per-token cooldown on ambiguous transport failures.
+      if (error.notSent === true) {
+        await store.append(key, Buffer.byteLength(log + claim), JSON.stringify({ at: now, notSent: true }) + '\n');
+      }
+      throw error;
+    }
   }
   return 'awaiting_device';
 }
@@ -216,7 +331,8 @@ async function writePlan(store, authorization, data, now) {
   if (!token && data && data.enabled === false) return;
   if (typeof token !== 'string' || !token) throw httpError(403, 'forbidden');
   if (!data || typeof data !== 'object' || !Number.isInteger(data.activityId) ||
-      data.activityId < 1 || data.activityId > 2147483647 || !['course', 'exam'].includes(data.kind) ||
+      data.activityId < 1 || data.activityId > 2147483647 ||
+      !(data.kind === 'course' || (data.kind === 'exam' && data.enabled === false)) ||
       !Number.isSafeInteger(data.start) || data.start < now - DAY || data.start > now + 365 * DAY ||
       !Number.isSafeInteger(data.end) || data.end <= data.start || data.end - data.start > 8 * 3600000 ||
       !Number.isInteger(data.leadMinutes) || data.leadMinutes < 1 || data.leadMinutes > 120 ||
@@ -270,20 +386,30 @@ async function sync(event, context) {
     if (data && (data.action === 'enroll' || data.action === 'confirm')) {
       const secret = context.getUserData('LIVE_DISPATCH_SECRET') || process.env.LIVE_DISPATCH_SECRET;
       const url = context.getUserData('LIVE_DISPATCH_URL') || process.env.LIVE_DISPATCH_URL;
-      const code = await enroll(store, deviceId(auth), data, Date.now(), secret, async job => {
-        if (!url || new URL(url).protocol !== 'https:') throw httpError(503, 'dispatch_unconfigured');
-        const result = await callSender(context, url, secret, job);
-        if (result.status !== 200 || result.data.accepted !== true) throw httpError(503, 'dispatch_unavailable');
+      const device = deviceId(auth);
+      if (data.action === 'enroll') senderTarget(url);
+      const code = await enroll(store, device, data, Date.now(), secret, async job => {
+        let result;
+        try { result = await callSender(context, url, secret, job); }
+        catch (error) {
+          if (error.dispatchCode) throw error;
+          throw dispatchFailure('dispatch_unavailable', 'sender unavailable', false);
+        }
+        if (result.status === 403 && result.data?.code === 'forbidden') {
+          throw dispatchFailure('dispatch_secret_mismatch', 'sender check HTTP 403');
+        }
+        if (result.status !== 200 || result.data?.accepted !== true) throw httpError(503, 'dispatch_unavailable');
       });
       return reply(code === 'registered' ? 200 : 202, code);
     }
-    if (data && data.enabled === true && ['course', 'exam'].includes(data.kind)) {
-      const flag = data.kind === 'course' ? 'LIVE_COURSE_READY' : 'LIVE_EXAM_READY';
-      if ((context.getUserData(flag) || process.env[flag]) !== 'true') return reply(422, 'scene_unavailable');
+    if (data && data.enabled === true && (data.kind !== 'course' ||
+        (context.getUserData('LIVE_COURSE_READY') || process.env.LIVE_COURSE_READY) !== 'true')) {
+      return reply(422, 'scene_unavailable');
     }
     await writePlan(store, auth, data, Date.now());
     return reply(200, 'saved');
   } catch (error) {
+    if (error.dispatchCode) return reply(503, error.dispatchCode);
     return reply(error.status || 503, error.status ? error.message : 'storage_unavailable');
   } finally { store.close(); }
 }

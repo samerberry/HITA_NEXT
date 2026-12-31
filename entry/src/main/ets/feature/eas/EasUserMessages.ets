@@ -2,6 +2,10 @@
 export class EasUserMessages {
   static fromError(message: string, fallback: string): string {
     switch (message.trim()) {
+      case '请登录此课表对应的教务账号':
+      case '存在同名同时段的重复课次，请先在课表中核对':
+      case '课表未完整读取，已保留原课表':
+        return message.trim();
       case '请切换至此课表的教务账号':
         return '请切换至此课表的教务账号';
       case '教务会话已失效，请重新登录':

@@ -2,7 +2,7 @@
  * TimetableUpdateDiff.ets — 教务课表更新：与上次导入的教务版本三方合并，生成要落库的改动和
  * 供用户确认的变化清单。
  *
- * 只处理课程（CLASS）；考试等其他日程不受影响。用户翘过、改过、添加的课保持不变。
+ * 只处理课程（CLASS）；考试等其他日程不受影响。用户改过的课只有明确选择的字段才跟随教务。
  * 同一门课、同一时段、同一处改动的多周变化合并为一组，例如“第1-16周 地点 A101 → B202”。
  */
 import {
@@ -33,8 +33,40 @@ export class TimetableChangeGroup {
   weeks: number[] = [];
 }
 
+enum ConflictField {
+  PLACE = '地点',
+  TEACHER = '教师',
+  SECTIONS = '节次',
+  REMOVED = '课次'
+}
+
+class ConflictRow {
+  local: EasEventItem;
+  remote: EasEventItem | undefined;
+
+  constructor(local: EasEventItem, remote: EasEventItem | undefined) {
+    this.local = local;
+    this.remote = remote;
+  }
+}
+
+/** 同一课同一时段的相同字段变化按周合并，每一组可独立选择。 */
+export class TimetableConflict {
+  id: string = '';
+  name: string = '';
+  slot: string = '';
+  weeks: number[] = [];
+  field: string = '';
+  localText: string = '';
+  remoteText: string = '';
+  removed: boolean = false;
+  rows: ConflictRow[] = [];
+}
+
 /** 一次合并要落库的改动，以及合并后应记录的教务版本。 */
 export class TimetableMergePlan {
+  /** 同一课次无法唯一定位，未处理的部分须留到下次核对。 */
+  ambiguous: boolean = false;
   /** 教务新增、本地没有的课。 */
   inserts: EasEventItem[] = [];
   /** 用户没改过、教务改了地点/教师/节次的课（沿用本地 id）。 */
@@ -53,10 +85,10 @@ const KIND_ORDER: TimetableChangeKind[] = [TimetableChangeKind.ADDED, TimetableC
   TimetableChangeKind.DETAILS, TimetableChangeKind.REMOVED];
 
 export class TimetableUpdateDiff {
-  /** 教务课程内容的版本指纹：与课次 id、顺序无关，任一课次的名称、时间、地点或教师变化都会改变。 */
+  /** 教务课程内容的版本指纹：与课次 id、顺序无关，节次单独变化也需要重新核对。 */
   static fingerprint(events: EasEventItem[]): string {
     const lines: string[] = TimetableUpdateDiff.classes(events).map((event: EasEventItem): string =>
-      [event.name, event.from.toString(), event.to.toString(), event.place, event.teacher].join('\u0001'));
+      [event.name, event.from.toString(), event.to.toString(), TimetableUpdateDiff.signatureOf(event)].join('\u0001'));
     lines.sort();
     const text: string = lines.join('\u0002');
     let hash: number = 0x811c9dc5;
@@ -64,6 +96,22 @@ export class TimetableUpdateDiff {
       hash = Math.imul(hash ^ text.charCodeAt(i), 16777619) >>> 0;
     }
     return lines.length.toString() + ':' + hash.toString(16);
+  }
+
+  /** 两种合并共用同一个定位规则。数据库写入还依赖本地 id，重复 id 同样不能使用。 */
+  private static indexClasses(events: EasEventItem[], ambiguous: Set<string>, local: boolean): Map<string, EasEventItem> {
+    const idCounts = new Map<string, number>();
+    if (local) {
+      for (const event of events) idCounts.set(event.id, (idCounts.get(event.id) ?? 0) + 1);
+    }
+    const byKey = new Map<string, EasEventItem>();
+    for (const event of events) {
+      if (event.type !== EasEventType.CLASS) continue;
+      const key = TimetableUpdateDiff.keyOf(event);
+      if (byKey.has(key) || (local && (!event.id || idCounts.get(event.id) !== 1))) ambiguous.add(key);
+      byKey.set(key, event);
+    }
+    return byKey;
   }
 
   /**
@@ -75,72 +123,53 @@ export class TimetableUpdateDiff {
     remote: EasEventItem[]): TimetableMergePlan {
     const plan: TimetableMergePlan = new TimetableMergePlan();
     plan.local = TimetableUpdateDiff.classes(local);
-    const remoteClasses: EasEventItem[] = TimetableUpdateDiff.classes(remote);
-    const remoteKeys: Set<string> = new Set<string>();
-    for (const event of remoteClasses) {
-      const key: string = TimetableUpdateDiff.keyOf(event);
-      if (!remoteKeys.has(key)) {
-        remoteKeys.add(key);
-        plan.base.push(new EasImportBaseEntry(event.name, event.from, event.to, TimetableUpdateDiff.signatureOf(event)));
-      }
-    }
-    const known: Map<string, string> = base !== undefined ? base : TimetableUpdateDiff.baseMap(plan.base);
-    const localByKey: Map<string, EasEventItem[]> = new Map<string, EasEventItem[]>();
-    for (const event of TimetableUpdateDiff.classes(local)) {
-      const key: string = TimetableUpdateDiff.keyOf(event);
-      const list: EasEventItem[] | undefined = localByKey.get(key);
-      if (list === undefined) {
-        localByKey.set(key, [event]);
-      } else {
-        list.push(event);
-      }
-    }
+    const ambiguous = new Set<string>();
+    const localByKey = TimetableUpdateDiff.indexClasses(local, ambiguous, true);
+    const remoteByKey = TimetableUpdateDiff.indexClasses(remote, ambiguous, false);
+    const skipAmbiguous = (key: string, event: EasEventItem): boolean => {
+      if (!ambiguous.has(key)) return false;
+      plan.ambiguous = true;
+      // 保留旧基准，否则歧义解除后，本次未处理的变化会被当作已接受。
+      const previous = base?.get(key);
+      if (previous !== undefined) plan.base.push(new EasImportBaseEntry(event.name, event.from, event.to, previous));
+      return true;
+    };
 
     const added: EasEventItem[] = [];
     const removed: EasEventItem[] = [];
     const detailPairs: EasEventItem[][] = [];
-    const handled: Set<string> = new Set<string>();
-    for (const event of remoteClasses) {
-      const key: string = TimetableUpdateDiff.keyOf(event);
-      if (handled.has(key)) {
-        continue;
-      }
-      handled.add(key);
-      const locals: EasEventItem[] | undefined = localByKey.get(key);
-      const before: EasEventItem | undefined = locals === undefined ? undefined : locals[0];
-      const baseSignature: string | undefined = known.get(key);
+    remoteByKey.forEach((event: EasEventItem, key: string) => {
+      if (skipAmbiguous(key, event)) return;
+      const remoteSignature = TimetableUpdateDiff.signatureOf(event);
+      plan.base.push(new EasImportBaseEntry(event.name, event.from, event.to, remoteSignature));
+      if (base === undefined) return;
+      const before = localByKey.get(key);
+      const baseSignature = base.get(key);
       if (baseSignature === undefined) {
         // 教务新增的课；本地已有同一课次（用户自己加过）就不重复添加。
         if (before === undefined) {
           plan.inserts.push(event);
           added.push(event);
         }
-        continue;
+        return;
       }
       // 本地没有：用户翘掉或删掉了。本地改过：保留用户版本。教务没变：无需处理。
-      const remoteSignature: string = TimetableUpdateDiff.signatureOf(event);
       if (before === undefined || TimetableUpdateDiff.signatureOf(before) !== baseSignature ||
         remoteSignature === baseSignature) {
-        continue;
+        return;
       }
       const updated: EasEventItem = TimetableUpdateDiff.withDetails(before, event);
       plan.updates.push(updated);
       detailPairs.push([before, updated]);
-    }
-    known.forEach((baseSignature: string, key: string) => {
-      if (remoteKeys.has(key)) {
-        return;
-      }
+    });
+    base?.forEach((baseSignature: string, key: string) => {
+      if (remoteByKey.has(key)) return;
       // 教务取消的课：只删除用户没改过的那一节。
-      const locals: EasEventItem[] | undefined = localByKey.get(key);
-      if (locals === undefined) {
-        return;
-      }
-      for (const event of locals) {
-        if (TimetableUpdateDiff.signatureOf(event) === baseSignature) {
-          plan.deletes.push(event);
-          removed.push(event);
-        }
+      const event = localByKey.get(key);
+      if (!event || skipAmbiguous(key, event)) return;
+      if (TimetableUpdateDiff.signatureOf(event) === baseSignature) {
+        plan.deletes.push(event);
+        removed.push(event);
       }
     });
     plan.changes = TimetableUpdateDiff.group(startTime, added, removed, detailPairs);
@@ -148,34 +177,96 @@ export class TimetableUpdateDiff {
   }
 
   /**
-   * 用户改过、又和教务现版本不同的课，重新导入时问用户要不要换成教务版本。只比较同一课次（名称和
-   * 起止时间相同）的地点、教师和节次；改过时间的课对不上原课次，按用户添加的课保留。
+   * 自动检查仅提示教务新改的字段；手动重导可逐项重置本地编辑，但不建议删除。
+   * 不跨时段推断课次对应关系。任一端同一时段有多条同名课时，无法识别具体课次，整组跳过。
    */
-  static userEdits(startTime: number, local: EasEventItem[], base: Map<string, string>,
-    remote: EasEventItem[]): TimetableMergePlan {
-    const plan: TimetableMergePlan = new TimetableMergePlan();
-    const remoteByKey: Map<string, EasEventItem> = new Map<string, EasEventItem>();
-    for (const event of TimetableUpdateDiff.classes(remote)) {
-      const key: string = TimetableUpdateDiff.keyOf(event);
-      if (!remoteByKey.has(key)) {
-        remoteByKey.set(key, event);
+  static conflicts(startTime: number, local: EasEventItem[], base: Map<string, string>,
+    remote: EasEventItem[], reimport: boolean = false): TimetableConflict[] {
+    const ambiguous = new Set<string>();
+    const localByKey = TimetableUpdateDiff.indexClasses(local, ambiguous, true);
+    const remoteByKey = TimetableUpdateDiff.indexClasses(remote, ambiguous, false);
+    const groups = new Map<string, TimetableConflict>();
+
+    localByKey.forEach((before: EasEventItem, key: string) => {
+      const original = base.get(key);
+      if (original === undefined || ambiguous.has(key)) return;
+      const signature = TimetableUpdateDiff.signatureOf(before);
+      if (original === signature) return;
+      const baseline = original.split('\u0001');
+      if (baseline.length !== 4) return;
+      const after = remoteByKey.get(key);
+      const record = (field: ConflictField, localText: string, remoteText: string): void => {
+        const slot = WEEKDAYS[new Date(before.from).getDay()] + ' ' +
+          TimetableUpdateDiff.clock(before.from) + '-' + TimetableUpdateDiff.clock(before.to);
+        const groupKey = JSON.stringify([before.timetableId, before.subjectId, before.name, slot, field, localText, remoteText]);
+        let group = groups.get(groupKey);
+        if (!group) {
+          group = new TimetableConflict();
+          group.id = groups.size.toString();
+          group.name = before.name;
+          group.slot = slot;
+          group.field = field;
+          group.removed = field === ConflictField.REMOVED;
+          group.localText = TimetableUpdateDiff.orNone(localText);
+          group.remoteText = TimetableUpdateDiff.orNone(remoteText);
+          groups.set(groupKey, group);
+        }
+        group.weeks.push(TimetableUpdateDiff.weekOf(startTime, before.from));
+        group.rows.push(new ConflictRow(before, after));
+      };
+      if (!after) {
+        if (!reimport) {
+          const details = [normalizeHtmlSpaces(before.place), before.teacher].filter((value: string) => !!value);
+          if (before.fromNumber > 0) details.push(TimetableUpdateDiff.sections(before) + '节');
+          record(ConflictField.REMOVED, details.join(' · ') || '保留本次课', '已移除该时段');
+        }
+        return;
+      }
+      const localPlace = normalizeHtmlSpaces(before.place);
+      const remotePlace = normalizeHtmlSpaces(after.place);
+      if (localPlace !== remotePlace && (reimport || baseline[0] !== remotePlace)) {
+        record(ConflictField.PLACE, localPlace, remotePlace);
+      }
+      if (before.teacher !== after.teacher && (reimport || baseline[1] !== after.teacher)) {
+        record(ConflictField.TEACHER, before.teacher, after.teacher);
+      }
+      if ((before.fromNumber !== after.fromNumber || before.lastNumber !== after.lastNumber) &&
+        (reimport || baseline[2] !== after.fromNumber.toString() || baseline[3] !== after.lastNumber.toString())) {
+        record(ConflictField.SECTIONS, TimetableUpdateDiff.sections(before), TimetableUpdateDiff.sections(after));
+      }
+    });
+    const result = Array.from(groups.values());
+    for (const group of result) group.weeks.sort((a: number, b: number) => a - b);
+    return result.sort((a: TimetableConflict, b: TimetableConflict) => a.weeks[0] - b.weeks[0]);
+  }
+
+  /** 仅返回追加到常规合并计划的改动。一节课的多个选择写入同一份本地副本。 */
+  static resolveConflicts(conflicts: TimetableConflict[], selected: string[]): TimetableMergePlan {
+    const chosen = new Set<string>(selected);
+    const updates = new Map<string, EasEventItem>();
+    const plan = new TimetableMergePlan();
+    for (const group of conflicts) {
+      if (!chosen.has(group.id)) continue;
+      for (const row of group.rows) {
+        const before = row.local;
+        const after = row.remote;
+        if (!after) {
+          if (group.removed) plan.deletes.push(TimetableUpdateDiff.withDetails(before, before));
+          continue;
+        }
+        const edit = updates.get(before.id) ?? TimetableUpdateDiff.withDetails(before, before);
+        if (group.field === ConflictField.PLACE) {
+          edit.place = after.place;
+        } else if (group.field === ConflictField.TEACHER) {
+          edit.teacher = after.teacher;
+        } else if (group.field === ConflictField.SECTIONS) {
+          edit.fromNumber = after.fromNumber;
+          edit.lastNumber = after.lastNumber;
+        }
+        updates.set(before.id, edit);
       }
     }
-    const pairs: EasEventItem[][] = [];
-    for (const event of TimetableUpdateDiff.classes(local)) {
-      const key: string = TimetableUpdateDiff.keyOf(event);
-      const baseSignature: string | undefined = base.get(key);
-      const remoteEvent: EasEventItem | undefined = remoteByKey.get(key);
-      const signature: string = TimetableUpdateDiff.signatureOf(event);
-      if (baseSignature === undefined || remoteEvent === undefined || signature === baseSignature ||
-        signature === TimetableUpdateDiff.signatureOf(remoteEvent)) {
-        continue;
-      }
-      const updated: EasEventItem = TimetableUpdateDiff.withDetails(event, remoteEvent);
-      plan.updates.push(updated);
-      pairs.push([event, updated]);
-    }
-    plan.changes = TimetableUpdateDiff.group(startTime, [], [], pairs);
+    plan.updates = Array.from(updates.values());
     return plan;
   }
 
@@ -274,6 +365,9 @@ export class TimetableUpdateDiff {
     out.to = local.to;
     out.createdAt = local.createdAt;
     out.color = local.color;
+    out.examSource = local.examSource;
+    if (local.displayParts !== undefined) out.displayParts = local.displayParts.slice();
+    if (local.personalReminderMinutes !== undefined) out.personalReminderMinutes = local.personalReminderMinutes;
     out.place = remote.place;
     out.teacher = remote.teacher;
     out.fromNumber = remote.fromNumber;

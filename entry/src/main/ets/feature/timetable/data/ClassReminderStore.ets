@@ -8,6 +8,8 @@ const ENABLED_KEY: string = 'class_reminder_enabled';
 const LEAD_MINUTES_KEY: string = 'class_reminder_lead_minutes';
 const NOTIFIED_KEY: string = 'class_reminder_notified';
 const RESERVATIONS_KEY: string = 'timetable_agent_reservations';
+// A new, explicit grant. Never infer cloud consent from the old live view or reminder switches.
+const CLOUD_COURSE_KEY: string = 'course_live_cloud_consent_v1';
 
 export interface AgentReservation {
   key: string;
@@ -72,7 +74,14 @@ export class ClassReminderStore {
   }
 
   async cloudAllowed(): Promise<boolean> {
-    return this.store !== undefined && Boolean(await this.store.get('cloud_live_reminder_allowed', false));
+    return this.store !== undefined && (await this.store.get(CLOUD_COURSE_KEY, false)) === true;
+  }
+
+  async saveCloudAllowed(on: boolean): Promise<void> {
+    if (this.store === undefined) throw new Error('课程实况窗设置暂时无法保存');
+    await this.store.put(CLOUD_COURSE_KEY, on);
+    await this.store.flush();
+    ScheduleChangeSignal.notify();
   }
 
   async loadLeadMinutes(strict: boolean = false): Promise<number> {

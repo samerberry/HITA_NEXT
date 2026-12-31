@@ -793,8 +793,9 @@ test('only the viewed week widens the axis, and normal or empty weeks restore th
   // Home must use the same week selection for both axis calculation and drawing.
   const home = fs.readFileSync(path.join(root, 'pages/Home.ets'), 'utf8');
   assert.match(home, /const weekEvents: EasEventItem\[\] = eventsOfWeek\(this\.currentTimetable,\s*this\.timetableEvents, this\.timetableWeek\)/);
-  assert.match(home, /TimetableAxis\.forEvents\(this\.currentTimetable, weekEvents,\s*deviceInfo\.deviceType === 'tablet' \? this\.timetableAreaW : 0\)/);
-  assert.match(home, /TimetableAxis\.forEvents\(table, events,\s*deviceInfo\.deviceType === 'tablet' \? this\.timetableAreaW : 0\)/);
+  assert.match(home, /TimetableAxis\.forEvents\(this\.currentTimetable, weekEvents, this\.adaptiveGridWidth\(\)\)/);
+  assert.match(home, /TimetableAxis\.forEvents\(table, events, this\.adaptiveGridWidth\(\)\)/);
+  assert.match(home, /return deviceInfo\.deviceType === 'tablet' \|\| this\.paneWidth\(\) > 0 \? this\.timetableAreaW : 0;/);
 });
 
 test('first and last courses fit at their actual times on compact and tall canvases', () => {

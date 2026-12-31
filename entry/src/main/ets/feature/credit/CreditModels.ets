@@ -1,4 +1,5 @@
 import { EasSubjectType, EasTermSubject } from '../../common/model/timetable/TimetableModels';
+import { CreditStatus } from './CreditStatus';
 
 export class CreditField {
   name: string = '';
@@ -41,6 +42,7 @@ export class CreditRequirement {
   required: number = 0;
   completed: number = 0;
   remaining: number = 0;
+  remainingKnown: boolean = true;
   hours: number | undefined = undefined;
   creditedMooc: number = 0;
   earnedMooc: number = 0;
@@ -54,6 +56,7 @@ export class CreditGroupCourse {
   term: string = '';
   nature: string = '';
   completed: boolean = false;
+  status: CreditStatus = CreditStatus.UNKNOWN;
 }
 
 export class CreditGroup {
@@ -65,6 +68,8 @@ export class CreditGroup {
   completed: number = 0;
   requiredCourses: number | undefined = undefined;
   completedCourses: number = 0;
+  creditsKnown: boolean = true;
+  countKnown: boolean = true;
   passed: boolean = false;
   courses: CreditGroupCourse[] = [];
   hasChildren: boolean = false;
@@ -94,6 +99,7 @@ export class OfficialCreditProgress {
   rank: number | undefined = undefined;
   cohortSize: number | undefined = undefined;
   term: string = '';
+  currentTerm: string = '';
   categories: CreditRequirement[] = [];
   groups: CreditGroup[] = [];
   records: CreditCourseRecord[] = [];
@@ -112,6 +118,7 @@ export class OfficialCreditProgress {
     result.rank = this.rank;
     result.cohortSize = this.cohortSize;
     result.term = this.term;
+    result.currentTerm = this.currentTerm;
     result.categories = this.categories.slice();
     result.groups = this.groups.slice();
     result.records = this.records.slice();

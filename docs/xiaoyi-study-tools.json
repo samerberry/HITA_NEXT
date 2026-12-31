@@ -1,24 +1,39 @@
 {
-  "description": "小艺端插件手动配置对照表，不是平台一键导入文件。所有工具均需启用 result.data 的融合生成。",
+  "description": "HITA NEXT 小艺端插件的 9 个工具配置对照表。输出启用 code、result 和 result.data 的融合生成。小艺自动生成请求标识并从工具结果提取 ID，未提供的可选值可省略。",
   "bundleName": "cn.berry.hitanext",
   "abilityName": "EntryAbility",
   "domain": "hita",
   "intentVersion": "0.1.0",
   "output": {
-    "code": { "type": "Double", "description": "0执行成功；2参数错误；3执行失败；4工具或模式不支持。code=0仍需检查data中的status。" },
+    "code": { "type": "Double", "description": "0 表示执行成功，1 表示 Timetable 无可用本地课表，2 表示参数错误，3 表示执行失败，4 表示工具或执行模式不支持。写入还需核对回执。" },
     "result": { "type": "Object", "children": {
-      "data": { "type": "String", "required": true, "description": "完整JSON文本，解析后读取status、records、operationId、course或task等字段；needs_confirmation不代表保存。" }
+      "data": { "type": "String", "required": true, "description": "解析 JSON 文本。Timetable 读取 courses，StudyQuery 和 CampusQuery 读取 status 和 records。核对作业来源 platform、只读标记 readOnly 及教务结果的 scope、summary。查询检查 hasMore 和 nextOffset。写入读取 status、operationId、course、task 或 event，只有 saved 表示已保存。" }
     } }
   },
   "tools": [
     {
+      "intentName": "Timetable",
+      "executeMode": "background",
+      "description": "按日期、教学周或当前时间查询手机本地课表、课程地点和考试。按用户意图选择查询范围，无需用户填写参数。按 result.data 中的 courses 回答，并检查分页结果。",
+      "inputs": {
+        "startDate": { "type": "String", "description": "开始日期 YYYY-MM-DD，单独提供时查当天。也可单独传“明天”等明确相对日期，与 relativeDate、teachingWeek 互斥。" },
+        "endDate": { "type": "String", "description": "结束日期 YYYY-MM-DD，包含当天。只提供一个日期即查当天。与 relativeDate、teachingWeek 互斥。" },
+        "relativeDate": { "type": "String", "description": "由 HITA 按手机日历计算。支持今天、明天、下周一等，也支持 today、tomorrow、dayAfterTomorrow、yesterday、thisWeek、nextWeek、lastWeek 和 this/next/last 加 Monday 至 Sunday。与日期范围、教学周互斥。" },
+        "teachingWeek": { "type": "Double", "description": "教学周为 1 至 1000 的整数，由 HITA 按当前课表计算日期。可配合 dayOfWeek，省略星期查整周。与日期条件互斥。" },
+        "dayOfWeek": { "type": "Double", "description": "按星期筛选，周一为 1，周日为 7，须为整数。与明确相对日期的星期一致。" },
+        "queryMode": { "type": "String", "enum": ["range", "firstClass", "nextClass", "currentClass", "upcomingExams"], "default": "range", "description": "range 查指定范围，firstClass 查指定范围的第一节课。nextClass 查从现在起的下一节课，currentClass 查正在上的课，upcomingExams 查尚未结束的考试，后三种不传日期、教学周或星期。" },
+        "offset": { "type": "Double", "default": 0, "description": "分页偏移，非负整数。hasMore 为 true 时用上页返回的 nextOffset 继续查询。" },
+        "limit": { "type": "Double", "default": 10, "description": "每页 1 至 500 条的整数。小艺按 10 条分页，仅取元数据时传 1。" }
+      }
+    },
+    {
       "intentName": "StudyQuery",
       "executeMode": "background",
-      "description": "搜索当前选中课表的课程，或查询实际课程作业。返回真实ID；任务失败不能当作没有作业。",
+      "description": "搜索当前课表的课程，查询本地课程作业和本机已同步的平台作业摘要。readOnly 为 true 或 platform 非空时标明来源，提示仅可在原平台完成。查询失败需说明，不能当作没有作业。",
       "inputs": {
         "action": { "type": "String", "required": true, "enum": ["courses", "tasks"], "description": "courses搜索课程；tasks查询作业。" },
         "keyword": { "type": "String", "description": "课程名/课程代码关键词；tasks时匹配作业标题或课程名。" },
-        "subjectId": { "type": "String", "description": "tasks可选，按实际课程ID精确筛选。" },
+        "subjectId": { "type": "String", "description": "tasks 可选，从 StudyQuery 的 courses 搜索结果自动取实际课程 ID 精确筛选。同名时请用户按课程信息选择，无需输入 ID。" },
         "status": { "type": "String", "enum": ["pending", "completed", "all"], "default": "pending", "description": "作业状态；默认未完成，包括逾期。" },
         "dueDate": { "type": "String", "description": "tasks可选，按截止日期查询，例如2026-11-10、11月10日、明天。" },
         "offset": { "type": "Double", "default": 0, "description": "非负整数；分页偏移。" },
@@ -26,28 +41,45 @@
       }
     },
     {
+      "intentName": "CampusQuery",
+      "executeMode": "background",
+      "description": "只读查询个人日程、自习空档、本人成绩、学分进度或空教室。只传与所选查询有关的参数。按实际范围回答，遇 needs_selection 让用户从 candidates 中选择。登录失效、排课未知或查询失败时不能推断没有记录或教室空闲。",
+      "inputs": {
+        "action": { "type": "String", "required": true, "enum": ["schedule", "study", "grades", "credits", "rooms"], "description": "schedule 查个人日程，study 推荐自习空档，grades 查成绩，credits 查学分进度，rooms 查空教室。" },
+        "keyword": { "type": "String", "description": "日程按标题或地点，自习按上午、下午或晚上，成绩按课程名或代码，学分按类别，空教室按楼名或楼名加教室号。没有筛选条件就省略。" },
+        "dueDate": { "type": "String", "description": "仅日程、自习和空教室使用，省略查今天。指定一天时传明天、下周一、11月10日或 YYYY-MM-DD。" },
+        "status": { "type": "String", "enum": ["final", "midterm"], "description": "仅 grades 可用，期中传 midterm，期末传 final，省略按期末查询。其他查询不传。" },
+        "term": { "type": "String", "description": "成绩默认本学期，可传上学期或 2026秋 等明确学期。学分默认当前累计，只有深圳支持指定历史学期。" },
+        "startTime": { "type": "String", "description": "仅 rooms，查询起点 HH:mm。省略时今天从当前时刻起，其他日期从首个节次起。" },
+        "endTime": { "type": "String", "description": "仅 rooms，要连续空闲到的同日时刻 HH:mm，须晚于起点。省略时按实际可用时长回答。" },
+        "minutes": { "type": "Double", "description": "仅 study，自习时长可取 30、45、60、90、120 分钟。省略按 60 分钟查询，不擅自取整。" },
+        "offset": { "type": "Double", "default": 0, "description": "分页偏移，0 至 1000000 的整数。hasMore 为 true 时使用 nextOffset。" },
+        "limit": { "type": "Double", "default": 10, "description": "每页 1 至 50 条的整数。" }
+      }
+    },
+    {
       "intentName": "PrepareCourse",
       "executeMode": "background",
-      "description": "向当前课表添加一节课程，准备草稿后调用ConfirmLearningOperation确认。允许课表中尚不存在的新课程，不要用PrepareHomework替代。只支持一次明确日期的课程，不直接保存。",
+      "description": "向当前课表添加一节课程，支持新课程。只需课程名、明确日期和起止时刻，地点和教师留空时不追问。准备草稿后调用 ConfirmLearningOperation 打开确认页。",
       "inputs": {
-        "requestKey": { "type": "String", "required": true, "description": "每次新操作生成新的随机UUID，8至80位字母数字横线下划线，无固定缺省值。相同参数重试复用；参数改变或返回request_key_conflict时换新值。" },
+        "requestKey": { "type": "String", "required": true, "description": "小艺自动生成随机 UUID，8 至 80 位字母、数字、横线或下划线，无需用户填写。相同参数重试复用，参数改变时换新值。遇 request_key_conflict 换新值重试一次。" },
         "courseName": { "type": "String", "required": true, "description": "要添加的完整课程名称，最多120字符。无需先在已有课表中找到；同名唯一课程自动关联，否则新建课程。" },
         "date": { "type": "String", "required": true, "description": "上课日期，如11月11日、明天、下周一或YYYY-MM-DD。未说年份就原样传，由HITA按手机时间计算，不要猜年份。" },
         "startTime": { "type": "String", "required": true, "description": "课程开始时间，24小时HH:mm，如13:00。缺少时询问用户，不编造。" },
         "endTime": { "type": "String", "required": true, "description": "同一天的课程结束时间，24小时HH:mm，如15:45，必须晚于startTime。" },
         "place": { "type": "String", "description": "上课地点，如H702。未提供可以省略，不必追问。最多120字符。" },
         "teacher": { "type": "String", "description": "教师姓名，仅用户明确提供时填写，最多120字符。" },
-        "subjectId": { "type": "String", "description": "仅同名课程歧义时使用candidates中用户选定的真实ID，不能编造。新课程省略。" }
+        "subjectId": { "type": "String", "description": "新课程省略。同名时请用户选择课程，自动取 candidates 中对应的真实 subjectId，无需用户填写 ID。" }
       }
     },
     {
       "intentName": "PrepareHomework",
       "executeMode": "background",
-      "description": "为课程作业准备待确认草稿，不会直接保存。只给截止日期即可，不要求地点和具体时刻。拿到operationId后调用ConfirmLearningOperation。",
+      "description": "为本地课程作业准备草稿。只需明确关联的课程，不追问可选的标题、截止日期、时间或提醒。拿到 operationId 后调用 ConfirmLearningOperation 打开确认页。",
       "inputs": {
-        "requestKey": { "type": "String", "required": true, "description": "每次新操作生成新的随机UUID，8至80位字母数字横线下划线，无固定缺省值。相同参数重试复用；参数改变或返回request_key_conflict时换新值。" },
+        "requestKey": { "type": "String", "required": true, "description": "小艺自动生成随机 UUID，8 至 80 位字母、数字、横线或下划线，无需用户填写。相同参数重试复用，参数改变时换新值。遇 request_key_conflict 换新值重试一次。" },
         "courseName": { "type": "String", "description": "关联课程名称，与subjectId至少提供一个；歧义时根据candidates请用户选择。" },
-        "subjectId": { "type": "String", "description": "课程搜索返回的真实ID，优先于courseName；不能编造。" },
+        "subjectId": { "type": "String", "description": "自动取 StudyQuery 搜索结果或 candidates 中选定课程的真实 subjectId，优先于 courseName。已给出唯一课程名时可省略，无需用户填写 ID。" },
         "title": { "type": "String", "description": "作业名称，可省略，默认课程名加作业；最多120字符。" },
         "note": { "type": "String", "description": "作业内容/备注，最多4000字符。" },
         "dueDate": { "type": "String", "description": "截止日期，支持完整日期、11月10日、明天、下周一；不指定年份就原样传，由HITA计算。可省略。" },
@@ -59,10 +91,26 @@
     {
       "intentName": "PrepareTaskCompletion",
       "executeMode": "background",
-      "description": "准备完成某条课程作业。先查询真实taskId，同名多条先请用户选择；准备不代表已经完成。",
+      "description": "准备完成当前课表的本地课程作业。先用 StudyQuery 查询，遇 readOnly 为 true 或 platform 非空的平台作业时告知来源并引导用户前往原平台，不调用本工具。",
       "inputs": {
-        "requestKey": { "type": "String", "required": true, "description": "本次新生成的随机UUID，8至80位字母数字横线下划线，无固定缺省值。相同参数重试复用；taskId改变或返回request_key_conflict时换新值。" },
-        "taskId": { "type": "String", "required": true, "description": "StudyQuery返回的实际taskId；不得使用subjectId或编造ID。" }
+        "requestKey": { "type": "String", "required": true, "description": "小艺自动生成随机 UUID，8 至 80 位字母、数字、横线或下划线，无需用户填写。相同参数重试复用，参数改变时换新值。遇 request_key_conflict 换新值重试一次。" },
+        "taskId": { "type": "String", "required": true, "description": "从 StudyQuery 的本地作业记录自动取 taskId。同名时请用户按课程和截止时间选择，无需用户填写 ID。" }
+      }
+    },
+    {
+      "intentName": "PrepareSchedule",
+      "executeMode": "background",
+      "description": "仅当用户明确要安排日程或自习时准备单次草稿。conflict 或 no_slot 时可建议换时段，不擅自改时间。needs_confirmation 时用本次 operationId 打开 ConfirmLearningOperation。",
+      "inputs": {
+        "kind": { "type": "String", "required": true, "enum": ["schedule", "study"], "description": "schedule 添加个人日程，需标题、日期和起止时间。study 安排自习，可指定起止时间或自动找空档。" },
+        "requestKey": { "type": "String", "required": true, "description": "小艺自动生成随机 UUID，8 至 80 位字母、数字、横线或下划线，无需用户填写。相同参数重试复用，参数改变时换新值。遇 request_key_conflict 换新值重试一次。" },
+        "title": { "type": "String", "description": "日程需明确标题，自习省略时默认为自习。" },
+        "date": { "type": "String", "description": "日程需明确日期，如明天、下周一或 YYYY-MM-DD。自习省略时默认今天。" },
+        "startTime": { "type": "String", "description": "未来的开始时间 HH:mm，与 endTime 成对提供。自习需要自动推荐时两者均省略。" },
+        "endTime": { "type": "String", "description": "同日结束时刻 HH:mm，晚于 startTime。若选中了推荐的空档，传实际日期和起止时间。" },
+        "place": { "type": "String", "description": "地点可省略，无需追问。使用用户选定的空教室时只记录地点，不代表已预约。" },
+        "keyword": { "type": "String", "description": "仅自动安排自习时指定上午、下午或晚上。省略表示不限时段。" },
+        "minutes": { "type": "Double", "description": "仅自动安排自习时使用，可取 30、45、60、90、120 分钟，省略按 60 分钟。不得擅自取整。" }
       }
     },
     {
@@ -70,15 +118,15 @@
       "executeMode": "background",
       "description": "查询准备操作的真实回执。用户在HITA确认返回后调用；只有status=saved才可报告操作完成，不连续轮询等待用户。",
       "inputs": {
-        "operationId": { "type": "String", "required": true, "description": "准备工具返回的原始operationId。" }
+        "operationId": { "type": "String", "required": true, "description": "自动取本次准备工具返回的原始 operationId，保留原值查询回执，无需用户填写。" }
       }
     },
     {
       "intentName": "ConfirmLearningOperation",
       "executeMode": "foreground",
-      "description": "打开HITA本机确认页，让用户确认添加课程、添加作业或完成作业。operationId必须取自对应准备工具。返回needs_confirmation仅代表等待确认，不能报告已经保存。",
+      "description": "打开 HITA 本机确认页，让用户确认添加课程、添加或完成作业、安排日程或自习。operationId 必须取自对应准备工具。返回 needs_confirmation 仅代表等待确认，不能报告已经保存。",
       "inputs": {
-        "operationId": { "type": "String", "required": true, "description": "准备工具返回的原始operationId。" }
+        "operationId": { "type": "String", "required": true, "description": "自动取本次准备工具返回的原始 operationId，打开对应确认页，无需用户填写。" }
       }
     }
   ]

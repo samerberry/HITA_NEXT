@@ -91,7 +91,8 @@ export class CreditService {
     if (!context.recordId) throw new Error('教务系统未返回学籍标识');
 
     const termResponse = await this.request(session, ROOT + 'queryqxnxq?sf_request_type=ajax', {}, false, active);
-    const currentTerm = term?.getCode() || (termResponse.statusCode === 200 ? Parser.currentTerm(termResponse.body) : '');
+    const schoolTerm = termResponse.statusCode === 200 ? Parser.currentTerm(termResponse.body) : '';
+    const currentTerm = term?.getCode() || schoolTerm;
     if (!currentTerm) throw new Error('当前成绩学期读取失败');
     const planFields: RequestFields = { 'xh': context.studentNumber, 'pylx': context.studentType, 'falxdm': '1' };
     for (const endpoint of ['queryfahHljdx', 'queryfah']) {
@@ -114,6 +115,7 @@ export class CreditService {
     }
     const progress = parsed ?? new OfficialCreditProgress();
     progress.term = currentTerm;
+    progress.currentTerm = schoolTerm;
     progress.context = context;
     if (parsed === undefined) progress.notices.push('教务暂未提供汇总学分');
     else onProgress(progress);
@@ -172,7 +174,11 @@ export class CreditService {
       }, true, active);
       const items = response.statusCode === 200 ? Parser.groupCourses(response.body) : undefined;
       if (items === undefined) throw new Error('课组课程读取失败，请重试');
-      for (const item of items) result.set(item.code || item.name, item);
+      for (const item of items) {
+        const key = item.code.trim().toUpperCase() || 'name:' + item.name;
+        const previous = result.get(key);
+        if (!previous || item.status > previous.status) result.set(key, item);
+      }
       if (page === 1) {
         pages = Parser.pageCount(response.body);
         if (pages > MAX_PAGES) throw new Error('课组课程读取失败，请重试');

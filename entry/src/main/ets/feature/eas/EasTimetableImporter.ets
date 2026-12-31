@@ -26,7 +26,7 @@ import { EasCourseItem, EasTermItem } from './model/EasModels';
 import { EasApiClient } from './EasApiClient';
 import { EasUserMessages } from './EasUserMessages';
 import { EasLegacyCourseCatalogParser, LegacyCourseAttributes } from './data/EasLegacyCourseCatalogParser';
-import { TimetableChangeGroup, TimetableMergePlan, TimetableUpdateDiff } from '../timetable/data/TimetableUpdateDiff';
+import { TimetableChangeGroup, TimetableConflict, TimetableMergePlan, TimetableUpdateDiff } from '../timetable/data/TimetableUpdateDiff';
 import { TimetableUpdateStore } from '../timetable/data/TimetableUpdateStore';
 import { TimetableHistoryAccount } from '../timetable/data/TimetableHistoryAccount';
 
@@ -50,13 +50,21 @@ export class EasTimetableUpdate {
   /** 新增课程用到、本地还没有的科目。 */
   newSubjects: EasTermSubject[] = [];
   changes: TimetableChangeGroup[] = [];
+  conflicts: TimetableConflict[] = [];
+  reviewReason: string = '';
   fingerprint: string = '';
+
+  /** 调课含有删除旧时段的操作，也由用户确认。 */
+  canAutoApply(): boolean {
+    return this.changes.length > 0 && !this.conflicts.length && !this.merge.deletes.length &&
+      !this.reviewReason && !!this.plan.owner && !this.timetable.code.startsWith('DEMO:');
+  }
 }
 
 /** 重新导入时要问用户的两件事；不传时按"保留用户修改、不整体重建"处理。 */
 export interface EasReimportConfirm {
-  /** 用户改过、又和教务不同的课，换成教务版本吗？ */
-  updateEdited: (changes: TimetableChangeGroup[]) => Promise<boolean>;
+  /** 返回同意采用教务值的字段组，其余保留本地值。 */
+  updateEdited: (conflicts: TimetableConflict[]) => Promise<string[]>;
   /** 分不清用户改过哪些课时，按教务课表重建全部课程吗？ */
   replaceAll: (reason: string) => Promise<boolean>;
 }
@@ -237,7 +245,7 @@ export class EasTimetableImporter {
       } else if (outcome === EasReimportOutcome.MERGED) {
         result.message = '已重新导入，保留了你添加、修改和翘掉的课';
       } else if (outcome === EasReimportOutcome.EDITS_UPDATED) {
-        result.message = '已重新导入，你改过的课已换成教务版本';
+        result.message = '已重新导入并更新所选项目';
       } else if (outcome === EasReimportOutcome.REPLACED) {
         result.message = '已重新导入 ' + readback.length.toString() + ' 个课次';
       }
@@ -340,7 +348,7 @@ export class EasTimetableImporter {
       } else if (outcome === EasReimportOutcome.MERGED) {
         result.message = '已重新导入，保留了你添加、修改和翘掉的课';
       } else if (outcome === EasReimportOutcome.EDITS_UPDATED) {
-        result.message = '已重新导入，你改过的课已换成教务版本';
+        result.message = '已重新导入并更新所选项目';
       } else if (outcome === EasReimportOutcome.REPLACED) {
         result.message = '已重新导入 ' + readback.length.toString() + ' 个课次';
       }
@@ -354,12 +362,12 @@ export class EasTimetableImporter {
   }
 
   /**
-   * 读取教务端该学期的最新课表并与本地课表比较，不写库。沿用本地课表的开学日期和
-   * 节次结构；教务内容与上次导入或上次提醒时相同就不再提醒，即使本地翘过课、改过课。
+   * 读取教务端该学期的最新课表并与本地课表比较。沿用本地课表的开学日期和
+   * 节次结构。主动检查可以再次查看之前选择“暂不更新”的版本。
    * minIntervalMs 大于 0 时，距上次实际检查这张课表不足该时长就跳过（跨重启有效）。
    */
   static async checkForUpdate(context: common.Context, timetable: EasTimetable,
-    minIntervalMs: number = 0): Promise<EasTimetableUpdate | undefined> {
+    minIntervalMs: number = 0, manual: boolean = false): Promise<EasTimetableUpdate | undefined> {
     const source: string[] | undefined = EasTimetableImporter.sourceOf(timetable);
     if (source === undefined) {
       return undefined;
@@ -371,10 +379,11 @@ export class EasTimetableImporter {
     const storeSession: EasSessionStore = EasSessionStore.getInstance();
     const session: EasSession | undefined = isLocal ? await storeSession.loadPreferred() : await storeSession.load(campus);
     if (session === undefined || !session.isLogin() || session.loginExpired ||
-      ((isBenbuGraduate(session) || isWeihaiGraduate(session)) !== (source[2] === '2'))) {
+      ((isBenbuGraduate(session) || isWeihaiGraduate(session)) !== (source[2] === '2')) ||
+      DemoAccount.isSession(session) !== isLocal) {
+      if (manual) throw new Error('请登录此课表对应的教务账号');
       return undefined;
     }
-    if (DemoAccount.isSession(session) !== isLocal) return undefined;
     const store: TimetableUpdateStore = TimetableUpdateStore.getInstance();
     await store.init(context);
     const now: number = Date.now();
@@ -391,20 +400,24 @@ export class EasTimetableImporter {
     const terms: EasTermItem[] = await provider.getAllTerms(session);
     const term: EasTermItem | undefined = terms.find((item: EasTermItem): boolean => item.getCode() === source[1]);
     if (term === undefined) {
+      if (manual) throw new Error('未获取到学期列表');
       return undefined;
     }
     const courses: EasCourseItem[] = await EasTimetableImporter.fetchCourses(provider, session, term);
     if (courses.length === 0) {
       // 教务暂时返回空课表时不提议清空本地课程。
+      if (manual) throw new Error('课表未完整读取，已保留原课表');
       return undefined;
     }
     if (provider.importWarnings.length > 0) {
       // 实验课等补充课表没取全时不比较，免得把没取到的课当成教务取消。
+      if (manual) throw new Error('课表未完整读取，已保留原课表');
       return undefined;
     }
     const plan: EasImportPlan = await EasTimetableImporter.buildImport(rdb, session, term, courses,
       timetable.scheduleStructure, timetable.startTime);
     if (!plan.replaceCourses || plan.timetable.id !== timetable.id) {
+      if (manual) throw new Error('请切换至此课表的教务账号');
       return undefined;
     }
     const fingerprint: string = TimetableUpdateDiff.fingerprint(plan.events);
@@ -417,16 +430,21 @@ export class EasTimetableImporter {
       hilog.info(DOMAIN, TAG, 'timetable update base initialized term=%{public}s', term.getCode());
       return undefined;
     }
-    if (await store.loadSeen(timetable.id) === fingerprint) {
+    if (!manual && await store.loadSeen(timetable.id) === fingerprint) {
       return undefined;
     }
     const local: EasEventItem[] = await rdb.getEventsOfTimetable(timetable.id, true);
-    const merge: TimetableMergePlan = TimetableUpdateDiff.merge(plan.timetable.startTime, local,
-      TimetableUpdateDiff.baseMap(recorded), plan.events);
+    const base = TimetableUpdateDiff.baseMap(recorded);
+    const merge = TimetableUpdateDiff.merge(plan.timetable.startTime, local, base, plan.events);
+    if (merge.ambiguous) {
+      if (manual) throw new Error('存在同名同时段的重复课次，请先在课表中核对');
+      return undefined;
+    }
+    const conflicts = TimetableUpdateDiff.conflicts(plan.timetable.startTime, local, base, plan.events);
     hilog.info(DOMAIN, TAG, 'timetable update check term=%{public}s changes=%{public}d',
       term.getCode(), merge.changes.length);
-    if (merge.changes.length === 0) {
-      // 教务端的变化都落在用户翘过、改过的课上：没有要改的，只记下这一教务版本。
+    if (merge.changes.length === 0 && conflicts.length === 0) {
+      // 无可应用的变化，例如教务只修改了本地已删除课次的地点。
       await rdb.saveImportBase(timetable.id, merge.base, plan.owner);
       await store.saveSeen(timetable.id, fingerprint);
       return undefined;
@@ -440,17 +458,59 @@ export class EasTimetableImporter {
     update.newSubjects = plan.subjects.filter((subject: EasTermSubject): boolean => !existing.has(subject.id) &&
       merge.inserts.some((event: EasEventItem): boolean => event.subjectId === subject.id));
     update.changes = merge.changes;
+    update.conflicts = conflicts;
+    update.reviewReason = EasTimetableImporter.reviewReason(merge, local, recorded, courses, plan.subjects);
     update.fingerprint = fingerprint;
     return update;
   }
 
-  /** 用户确认后只把清单里的变化落到本课表；翘过、改过、添加的课和其他日程保持不变。 */
-  static async applyUpdate(context: common.Context, update: EasTimetableUpdate): Promise<void> {
+  /** 身份不明确、原有信息缺失或占用已有安排时不能静默写入。 */
+  private static reviewReason(merge: TimetableMergePlan, local: EasEventItem[], previous: EasImportBaseEntry[],
+    courses: EasCourseItem[], subjects: EasTermSubject[]): string {
+    const changed = new Set<string>(merge.inserts.concat(merge.updates).map((row: EasEventItem): string => row.name));
+    const codes = new Map<string, string>();
+    const sources: (EasTermSubject | EasCourseItem)[] = [
+      ...subjects.filter((item: EasTermSubject): boolean => item.field !== WEIHAI_PHYSICS_FIELD), ...courses
+    ];
+    for (const item of sources) {
+      if (!changed.has(item.name) || !item.code.trim()) continue;
+      const code = item.code.trim().toUpperCase();
+      if (codes.has(item.name) && codes.get(item.name) !== code) return '“' + item.name + '”有多个课号，请核对课次';
+      codes.set(item.name, code);
+    }
+    for (const updated of merge.updates) {
+      const before = merge.local.find((row: EasEventItem): boolean => row.id === updated.id);
+      if (before && ((before.place.trim() && !updated.place.trim()) || (before.teacher.trim() && !updated.teacher.trim()))) {
+        return '“' + updated.name + '”的教务地点或教师信息变为空白，请核对';
+      }
+    }
+    if (!merge.inserts.length) return '';
+    const removed = new Set<string>(merge.deletes.map((row: EasEventItem): string => row.id));
+    const occupied = local.filter((row: EasEventItem): boolean => row.type !== EasEventType.TAG && !removed.has(row.id));
+    for (const added of merge.inserts) {
+      const other = occupied.find((row: EasEventItem): boolean => row.from < added.to && added.from < row.to);
+      if (other) return '“' + added.name + '”与“' + other.name + '”时间重叠';
+      occupied.push(added);
+    }
+    // 本地曾移走或删掉的课次如果在教务改了时段，也不能当成纯新增直接导入。
+    const next = TimetableUpdateDiff.baseMap(merge.base);
+    const addedNames = new Set<string>(merge.inserts.map((row: EasEventItem): string => row.name));
+    if (!merge.deletes.length && previous.some((row: EasImportBaseEntry): boolean =>
+      addedNames.has(row.name) && !next.has(TimetableUpdateDiff.slotKey(row.name, row.from, row.to)))) {
+      return '同名课程的上课时间有变化，请核对新增时段';
+    }
+    return '';
+  }
+
+  /** 已勾选的字段与普通变化共用一次事务、同一份更新前历史。 */
+  static async applyUpdate(context: common.Context, update: EasTimetableUpdate, selected: string[] = []): Promise<void> {
     const rdb: RdbHelper = RdbHelper.getInstance();
     await rdb.init(context);
+    const edits = TimetableUpdateDiff.resolveConflicts(update.conflicts, selected);
     await rdb.applyTimetableMerge(update.timetable.id, update.newSubjects, update.merge.inserts,
-      update.merge.updates, update.merge.deletes, update.merge.base, update.merge.local, undefined,
-      { owner: update.plan.owner });
+      update.merge.updates.concat(edits.updates), update.merge.deletes.concat(edits.deletes),
+      update.merge.base, update.merge.local, undefined,
+      { owner: update.plan.owner, expectedTable: update.timetable, requireFreeTime: update.canAutoApply() });
     await EasTimetableImporter.rememberRemote(context, update.timetable.id, update.plan.events);
   }
 
@@ -574,6 +634,7 @@ export class EasTimetableImporter {
     const base: Map<string, string> = TimetableUpdateDiff.baseMap(recorded);
     const local = classes;
     const merge: TimetableMergePlan = TimetableUpdateDiff.merge(plan.timetable.startTime, local, base, plan.events);
+    if (merge.ambiguous) throw new Error('存在同名同时段的重复课次，请先在课表中核对');
     if (incomplete) {
       // 补充课表暂时缺失时保留原课次及其基准，待下次完整同步再判断退课。
       merge.deletes = [];
@@ -582,12 +643,14 @@ export class EasTimetableImporter {
         if (!received.has(TimetableUpdateDiff.slotKey(entry.name, entry.from, entry.to))) merge.base.push(entry);
       }
     }
-    const edits: TimetableMergePlan = TimetableUpdateDiff.userEdits(plan.timetable.startTime, local, base,
-      plan.events);
+    const conflicts = TimetableUpdateDiff.conflicts(plan.timetable.startTime, local, base, plan.events, true);
     let outcome: EasReimportOutcome = EasReimportOutcome.MERGED;
-    if (edits.updates.length > 0 && confirm !== undefined && await confirm.updateEdited(edits.changes)) {
-      merge.updates = merge.updates.concat(edits.updates);
-      outcome = EasReimportOutcome.EDITS_UPDATED;
+    if (conflicts.length && confirm) {
+      const edits = TimetableUpdateDiff.resolveConflicts(conflicts, await confirm.updateEdited(conflicts));
+      if (edits.updates.length) {
+        merge.updates = merge.updates.concat(edits.updates);
+        outcome = EasReimportOutcome.EDITS_UPDATED;
+      }
     }
     const existing: Set<string> = new Set<string>((await rdb.getSubjectsOfTimetable(id, true))
       .map((subject: EasTermSubject): string => subject.id));

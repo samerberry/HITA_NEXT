@@ -12,6 +12,8 @@ import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { relationalStore } from '@kit.ArkData';
 import { HomeworkBoard } from '../../feature/learning/platform/HomeworkBoard';
+import { ExamReviewPlan } from '../../feature/learning/ExamReviewPlan';
+import { STUDY_BUFFER } from '../../feature/learning/StudyPlanner';
 import {
   EasEventItem,
   EasEventType,
@@ -34,7 +36,7 @@ import { TimetableUpdateStore } from '../../feature/timetable/data/TimetableUpda
 import { normalizeHtmlSpaces } from '../util/HtmlSpaces';
 import { ScheduleChangeSignal } from '../util/ScheduleChangeSignal';
 import { LearningContext, LearningTask, LearningTaskKind, LearningTaskRules } from '../model/learning/LearningTask';
-import { StudyOperation, studyOperationExpired, sameStudyOperationTarget, normalizedCourseName,
+import { StudyOperation, StudyScheduleDraft, studyOperationExpired, sameStudyOperationTarget, normalizedCourseName,
   sameStudyCourse, studyCourseValidation } from '../model/learning/StudyOperation';
 
 // The first prototype shipped a different schema under this name.  Use a
@@ -88,17 +90,20 @@ const CREATE_HOMEWORK_PLATFORM: string = 'CREATE TABLE IF NOT EXISTS homework_pl
 const CREATE_STUDY_OPERATION: string = 'CREATE TABLE IF NOT EXISTS assistant_study_operation (' +
   'id TEXT PRIMARY KEY, requestKey TEXT NOT NULL UNIQUE, body TEXT NOT NULL)';
 const LEARNING_TASK_TODAY_COLUMN: string = 'showInToday INTEGER NOT NULL DEFAULT 1';
+const REVIEW_MINUTES_COLUMN: string = 'reviewMinutes INTEGER NOT NULL DEFAULT 0';
 const CREATE_LEARNING_TASK: string = 'CREATE TABLE IF NOT EXISTS learning_task (' +
   'id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, note TEXT NOT NULL, ' +
   'timetableId TEXT NOT NULL, subjectId TEXT NOT NULL, courseName TEXT NOT NULL, courseCode TEXT NOT NULL, ' +
   'examId TEXT NOT NULL, examName TEXT NOT NULL, examAt INTEGER NOT NULL, dueAt INTEGER NOT NULL, ' +
   'allDay INTEGER NOT NULL, completedAt INTEGER NOT NULL, remindAt INTEGER NOT NULL, notifiedAt INTEGER NOT NULL, ' +
-  'createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL, ' + LEARNING_TASK_TODAY_COLUMN + ')';
+  'createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL, ' + LEARNING_TASK_TODAY_COLUMN + ', ' + REVIEW_MINUTES_COLUMN + ')';
 
 interface MergeContext {
   owner?: string;
   reimport?: boolean;
   move?: TermMove;
+  expectedTable?: EasTimetable;
+  requireFreeTime?: boolean;
 }
 
 interface HistoryWrite {
@@ -204,6 +209,7 @@ export class RdbHelper {
       await this.execSql('ALTER TABLE events ADD COLUMN personalReminderMinutes INTEGER NOT NULL DEFAULT -1');
     }
     await this.ensureLearningTaskTodayColumn();
+    await this.ensureReviewMinutesColumn();
     await this.repairLegacyWeihaiTimetables();
     await this.repairLegacyBenbuTimetables();
     await this.repairLegacyImportedWeeks();
@@ -227,6 +233,12 @@ export class RdbHelper {
   private async ensureLearningTaskTodayColumn(): Promise<void> {
     if (!await this.hasColumn('learning_task', 'showInToday')) {
       await this.execSql('ALTER TABLE learning_task ADD COLUMN ' + LEARNING_TASK_TODAY_COLUMN);
+    }
+  }
+
+  private async ensureReviewMinutesColumn(): Promise<void> {
+    if (!await this.hasColumn('learning_task', 'reviewMinutes')) {
+      await this.execSql('ALTER TABLE learning_task ADD COLUMN ' + REVIEW_MINUTES_COLUMN);
     }
   }
 
@@ -855,13 +867,24 @@ export class RdbHelper {
       throw new Error('Invalid timetable merge');
     }
     await this.writeTransaction(async (transaction: relationalStore.Transaction): Promise<void> => {
-      const table: relationalStore.ResultSet = await transaction.query(
-        new relationalStore.RdbPredicates('timetable').equalTo('id', timetableId), ['endTime']);
-      let currentEnd: number = 0;
-      try {
-        if (!table.goToFirstRow()) throw new Error('Timetable no longer exists');
-        currentEnd = table.getLong(table.getColumnIndex('endTime'));
-      } finally { table.close(); }
+      const table = RdbHelper.firstRow(await transaction.query(new relationalStore.RdbPredicates('timetable')
+        .equalTo('id', timetableId)), RdbHelper.timetableMapper, true);
+      if (!table) throw new Error('Timetable no longer exists');
+      let currentEnd = table.endTime;
+      const expected = context?.expectedTable;
+      if (expected && (expected.code !== table.code || expected.startTime !== table.startTime ||
+        EasTimetable.encodeStructure(expected.scheduleStructure) !== EasTimetable.encodeStructure(table.scheduleStructure))) {
+        throw new Error(RdbHelper.STALE_MERGE);
+      }
+      // 课次快照不含考试和个人日程。自动新增前在同一事务内重新检查占用。
+      if (context?.requireFreeTime && inserts.length) {
+        const events = RdbHelper.readRows(await transaction.query(new relationalStore.RdbPredicates('events')
+          .equalTo('timetableId', timetableId)), RdbHelper.eventMapper, true);
+        if (events.some((event: EasEventItem): boolean => event.type !== EasEventType.TAG &&
+          inserts.some((added: EasEventItem): boolean => event.from < added.to && added.from < event.to))) {
+          throw new Error(RdbHelper.STALE_MERGE);
+        }
+      }
       if (relink || context?.move || newSubjects.length || inserts.length || updates.length || deletes.length) {
         const reason = relink ? '合并教务课表前' : context?.reimport ? '重新导入前' : '教务更新前';
         await this.recordHistory(transaction, timetableId, reason, {
@@ -1581,23 +1604,47 @@ export class RdbHelper {
 
   /** 自习邀请和识别草稿只能新增私人日程。在写入时复查课表与时段，避免重复点击或并发改课。 */
   async addPersonalEvent(event: EasEventItem, studyCode: string = ''): Promise<void> {
+    await this.writeTransaction(async (tx: relationalStore.Transaction): Promise<void> => {
+      await RdbHelper.insertPersonalEvent(tx, event, studyCode);
+    });
+  }
+
+  private static async insertPersonalEvent(tx: relationalStore.Transaction, event: EasEventItem,
+    studyCode: string, operation?: StudyOperation): Promise<void> {
     if (event.type !== EasEventType.OTHER || !event.timetableId || !event.name.trim() ||
       !Number.isSafeInteger(event.from) || !Number.isSafeInteger(event.to) || event.from >= event.to ||
       event.to <= Date.now()) throw new Error('请选择有效的日程时间');
-    await this.writeTransaction(async (tx: relationalStore.Transaction): Promise<void> => {
-      const table = RdbHelper.firstRow(await tx.query(new relationalStore.RdbPredicates('timetable')
-        .equalTo('id', event.timetableId)), RdbHelper.timetableMapper, true);
-      if (!table || event.from < table.startTime ||
-        (studyCode && (studyCode !== table.code || event.from > table.endTime))) {
-        throw new Error('请检查所选课表和日期');
+    const table = RdbHelper.firstRow(await tx.query(new relationalStore.RdbPredicates('timetable')
+      .equalTo('id', event.timetableId)), RdbHelper.timetableMapper, true);
+    if (!table || event.from < table.startTime ||
+      (studyCode && (studyCode !== table.code || event.from > table.endTime))) {
+      throw new Error('请检查所选课表和日期');
+    }
+    const study = operation?.kind === 'create_study';
+    const gap = study ? STUDY_BUFFER : 0;
+    const predicate = new relationalStore.RdbPredicates('events').greaterThan('toTime', event.from - gap);
+    if (operation) {
+      // 小艺确认可能晚于预览。按原时段复核课表、独立事项和复习计划，不替用户换时间。
+      if (operation.schedule?.termStart !== table.startTime || operation.schedule?.tableCode !== table.code ||
+        event.id !== 'study-event-' + operation.id || event.subjectId || event.name.length > 120 || event.place.length > 120 ||
+        event.from <= Date.now() || (study && event.to > table.endTime) ||
+        LearningTaskRules.dayStart(event.from) !== LearningTaskRules.dayStart(event.to)) {
+        throw new Error('课表或日程时间已变化，请重新发起');
       }
-      const events = RdbHelper.readRows(await tx.query(new relationalStore.RdbPredicates('events')
-        .equalTo('timetableId', event.timetableId).greaterThan('toTime', event.from)), RdbHelper.eventMapper, true);
-      const conflict = events.find(row => row.type !== EasEventType.TAG && row.from < event.to);
-      if (conflict) throw new Error('与“' + conflict.name + '”时间重叠');
-      if (await tx.insert('events', RdbHelper.eventValues(event)) < 0) throw new Error('添加日程失败');
-      await RdbHelper.coverEvent(tx, event);
-    });
+      predicate.in('timetableId', [table.id, '']);
+    } else predicate.equalTo('timetableId', table.id);
+    let rows = RdbHelper.readRows(await tx.query(predicate), RdbHelper.eventMapper, true);
+    if (operation) {
+      const tasks = RdbHelper.readRows(await tx.query(new relationalStore.RdbPredicates('learning_task')
+        .equalTo('kind', LearningTaskKind.REVIEW).equalTo('completedAt', 0).greaterThan('dueAt', event.from - gap)),
+        RdbHelper.learningTaskMapper, true);
+      rows = StudyScheduleDraft.busy(rows, tasks, table.id);
+    }
+    const conflict = StudyScheduleDraft.conflict(rows, event, gap);
+    if (conflict) throw new Error('与“' + conflict.name + '”' +
+      (conflict.from < event.to && conflict.to > event.from ? '时间重叠' : '间隔不足 10 分钟'));
+    if (await tx.insert('events', RdbHelper.eventValues(event)) < 0) throw new Error('添加日程失败');
+    await RdbHelper.coverEvent(tx, event);
   }
 
   /** 某课表全部事件（对应 getEventsOfTimetableSync）。 */
@@ -1846,6 +1893,10 @@ export class RdbHelper {
       if (confirm && operation.kind === 'create_course') {
         await this.commitStudyCourse(tx, operation);
         operation.status = 'saved';
+      } else if (confirm && (operation.kind === 'create_schedule' || operation.kind === 'create_study')) {
+        if (!operation.schedule) throw new Error('日程草稿缺失，请重新发起');
+        await RdbHelper.insertPersonalEvent(tx, operation.schedule.event, '', operation);
+        operation.status = 'saved';
       } else if (confirm) {
         const task: LearningTask = LearningTaskRules.copy(operation.task);
         if (task.kind !== LearningTaskKind.HOMEWORK) throw new Error('此操作仅支持课程作业');
@@ -1949,6 +2000,26 @@ export class RdbHelper {
     });
   }
 
+  async saveExamReviewPlan(preview: ExamReviewPlan, remind: boolean): Promise<void> {
+    await this.writeTransaction(async (tx: relationalStore.Transaction): Promise<void> => {
+      const table = RdbHelper.firstRow(await tx.query(new relationalStore.RdbPredicates('timetable')
+        .equalTo('id', preview.timetableId)), RdbHelper.timetableMapper, true);
+      if (!table) throw new Error('课表已变化，请重新安排');
+      const events = RdbHelper.readRows(await tx.query(new relationalStore.RdbPredicates('events')
+        .equalTo('timetableId', table.id)), RdbHelper.eventMapper, true);
+      const exam = events.find(item => item.id === preview.examId && item.type === EasEventType.EXAM);
+      if (!exam) throw new Error('考试已变化，请重新安排');
+      const tasks = RdbHelper.readRows(await tx.query(new relationalStore.RdbPredicates('learning_task')
+        .equalTo('timetableId', table.id).equalTo('kind', LearningTaskKind.REVIEW)), RdbHelper.learningTaskMapper, true);
+      const fresh = ExamReviewPlan.build(table, exam, events, tasks, Date.now(), preview.days, preview.count, preview.minutes);
+      const rows = fresh.confirm(preview, remind);
+      for (const task of rows) {
+        if (LearningTaskRules.validation(task) || task.dueAt - task.reviewMinutes * 60000 <= Date.now() ||
+          await tx.insert('learning_task', RdbHelper.learningTaskValues(task)) < 0) throw new Error('复习计划未保存，请重试');
+      }
+    });
+  }
+
   async setLearningTaskCompleted(id: string, completed: boolean): Promise<void> {
     await this.writeTransaction(async (tx: relationalStore.Transaction): Promise<void> => {
       const predicate: relationalStore.RdbPredicates = new relationalStore.RdbPredicates('learning_task').equalTo('id', id);
@@ -1994,6 +2065,7 @@ export class RdbHelper {
       id: task.id, kind: task.kind, title: task.title, note: task.note,
       timetableId: task.timetableId, subjectId: task.subjectId, courseName: task.courseName, courseCode: task.courseCode,
       examId: task.examId, examName: task.examName, examAt: task.examAt, dueAt: task.dueAt,
+      reviewMinutes: task.reviewMinutes ?? 0,
       allDay: task.allDay ? 1 : 0, completedAt: task.completedAt, remindAt: task.remindAt,
       notifiedAt: task.notifiedAt, showInToday: task.showInToday === false ? 0 : 1,
       createdAt: task.createdAt, updatedAt: task.updatedAt
@@ -2013,6 +2085,7 @@ export class RdbHelper {
     task.examId = col('examId').str();
     task.examName = col('examName').str();
     task.examAt = col('examAt').num();
+    task.reviewMinutes = col('reviewMinutes').num();
     task.dueAt = col('dueAt').num();
     task.allDay = col('allDay').num() !== 0;
     task.completedAt = col('completedAt').num();

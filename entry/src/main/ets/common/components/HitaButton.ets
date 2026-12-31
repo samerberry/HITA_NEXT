@@ -32,6 +32,8 @@ export struct HitaButton {
   @Prop buttonHeight: number = HitaDesign.buttonHeight;
   @Prop disabled: boolean = false;
   @Prop fitContent: boolean = false;
+  /** Reduce only the side insets for short actions in a fixed-width grid. */
+  @Prop compactInsets: boolean = false;
   onTap: () => void = () => {};
 
   build() {
@@ -45,6 +47,7 @@ export struct HitaButton {
     } else {
       Button(this.label, { type: ButtonType.Capsule })
         .width('100%')
+        .padding(this.compactInsets ? { left: HitaDesign.spaceXs, right: HitaDesign.spaceXs } : undefined)
         .hitaButtonStyle(this.variant, this.buttonHeight, this.disabled)
         .onClick(() => {
           this.onTap();

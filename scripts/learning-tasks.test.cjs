@@ -22,6 +22,27 @@ function load(file, overrides = {}, cache = new Map()) {
 const { LearningTask, LearningContext, LearningTaskRules: rules } = load('common/model/learning/LearningTask.ets');
 const now = new Date(2026, 9, 27, 14, 0).getTime();
 
+test('平台选课按学期、教师区分重名课程，原本同课号同名的班级不能在删除后自动改绑', () => {
+  const { HomeworkCourses } = load('feature/learning/platform/HomeworkCourses.ets');
+  const data = new LearningContext();
+  data.timetables = [{ id: 'other', code: 'next', name: '春季', startTime: now + 1, endTime: now + 2 },
+    { id: 'a', code: 'fall', name: '秋季', startTime: now - 1, endTime: now + 1 }];
+  data.subjects = ['1', '2', '3'].map(id => ({ id, name: '数学', code: 'MA', timetableId: id === '3' ? 'other' : 'a' }));
+  data.events = ['1', '2'].map(id => ({ subjectId: id, type: 'CLASS', from: now, teacher: '教师' + id, place: '教室' + id }));
+  const remote = Object.assign(new LearningTask(), { platform: 'rain', platformCourseId: 'c', courseName: '数学', dueAt: now });
+  const menu = new HomeworkCourses(remote, data);
+  assert.deepEqual(menu.options.map(item => item.id), ['1', '2', '3']);
+  assert.match(menu.options[1].subtitle, /秋季.*教师2.*教室2/);
+  remote.platformCourseLink = menu.targets.get('2');
+  assert.ok(rules.belongsToSubject(remote, data, 'a', '2'));
+  assert.equal(new HomeworkCourses(remote, data).options[0].title, '解除关联');
+  data.subjects.splice(1, 1);
+  assert.equal(rules.belongsToSubject(remote, data, 'a', '1'), false);
+  remote.platformCourseLink = new HomeworkCourses(remote, data).targets.get('1');
+  data.subjects[0].id = 'updated';
+  assert.ok(rules.belongsToSubject(remote, data, 'a', 'updated'));
+});
+
 const { TaskRecognition } = load('feature/learning/TaskRecognition.ets');
 const { EasTimetable } = load('common/model/timetable/TimetableModels.ets');
 const localTime = (day, hour = 0, minute = 0) => new Date(2026, 11, day, hour, minute).getTime();
