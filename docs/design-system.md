@@ -89,7 +89,7 @@ padding、margin 和 space 只用 4 的倍数；描边宽度和进度条粗细�
 |---|---|
 | `HitaButton` | 胶囊，默认高 48、行内高 40。PRIMARY 为实心主色加白字；SECONDARY 为品牌浅底加主色字，接近鸿蒙的 NORMAL 按钮，不用透明底描边；DANGER 为错误浅底加错误色字；NEUTRAL 为中性底，用于“取消”。默认填满所在容器，两个并排时各给 `width(0).layoutWeight(1)`；`fitContent` 按文字宽度，用于“重试”这类单个行内操作。一组按钮里只放一个 PRIMARY。 |
 | `HeaderActionButton` | 标题栏右侧和详情卡末尾的紧凑文字操作，高 36 的胶囊，点击区域扩到 44（`minTouchTarget`）。材质可用时跟随系统前景色，不可用时为品牌浅底加主色字。 |
-| `HitaTag` | 胶囊状态标签，12 Medium，左右 8、上下 4。颜色只由色调决定：BRAND、SUCCESS、DANGER、EXAM、NEUTRAL、ON_PRIMARY。 |
+| `HitaTag` | 状态标签，12 Medium，默认胶囊底，左右 8、上下 4。文字颜色由 BRAND、SUCCESS、DANGER、EXAM、NEUTRAL、ON_PRIMARY 或 PLAIN_ON_PRIMARY 决定。今日页概览、安排状态与考试倒计时使用 `showBackground: false`，保留原文字颜色与间距。今日页周数也只显示文字。 |
 | `HitaListRow` | 40 vp 圆形图标底，标题 16，说明 14，右侧箭头，最小高度 64。分组卡片内第二行起显示分隔线，从文字起点画到右侧内边距。可展开的行用 DISCLOSURE，箭头随展开状态旋转，并朗读“已展开 / 已收起”。 |
 | 列表分组标题 | 14 Medium 次要色，左缩进 16，上 24、下 8。 |
 | 顶部导航 | 标题左对齐，返回键在左（`HeaderBackButton`，44 vp 圆形），不改成居中标题。 |

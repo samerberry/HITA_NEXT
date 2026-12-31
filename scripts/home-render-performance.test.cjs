@@ -200,5 +200,5 @@ test('data, appearance, wallpaper, week and geometry changes still repaint the t
   assert.match(home, /onAnimationEnd[\s\S]*?this\.finishTabAnimation\(index\)/);
   // Countdowns re-render from nowTick on each clock tick instead of repainting the grid.
   assert.match(home, /Span\(\(this\.heroMinutesLeft\(\) % 60\)\.toString\(\)\)/);
-  assert.match(home, /HitaTag\(\{ text: Home\.todayChipText\(event, this\.nowTick\), tone: Home\.todayChipTone\(event, this\.nowTick\) \}\)/);
+  assert.match(home, /HitaTag\(\{\s*text: Home\.todayChipText\(event, this\.nowTick\),\s*tone: Home\.todayChipTone\(event, this\.nowTick\),\s*showBackground: false\s*\}\)/);
 });

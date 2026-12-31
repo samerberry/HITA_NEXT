@@ -116,7 +116,8 @@ test('首页按时间显示最近的私人日程、课程和考试，开始与�
   assert.equal(page.heroIdleTitle(), '今天的安排已结束');
 });
 
-test('仅“下一场考试”直接显示在蓝色卡片上，优先显示的待办和进行中的安排保留标签底色', async () => {
+test('今日概览的各状态都无标签底色，保留原有文字色调和下一场考试的左对齐', async () => {
+  assert.match(home, /HitaTag\(\{ text: this\.heroTag\(\), tone: this\.heroTagTone\(\), showBackground: false \}\)/);
   const { page, advance } = harness([event(E.EXAM, '考试', at(11), at(12))], [task('作业', at(10))]);
   await page.refreshTodayLearningTasks();
   assert.equal(page.heroTag(), '今日截止');

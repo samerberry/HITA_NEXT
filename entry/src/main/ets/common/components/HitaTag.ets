@@ -14,19 +14,20 @@ export enum HitaTagTone {
   PLAIN_ON_PRIMARY = 6
 }
 
-/** Capsule status label. Colors come from the tone only, so pages never pair foreground and background by hand. */
+/** Tone supplies the colors. Hiding the fill keeps the foreground and label layout unchanged. */
 @Component
 export struct HitaTag {
   @Prop text: string = '';
   @Prop tone: HitaTagTone = HitaTagTone.BRAND;
   @Prop compact: boolean = false;
+  @Prop showBackground: boolean = true;
 
   build() {
     Text(this.text)
       .fontSize(this.compact ? HitaDesign.widgetLabel : HitaDesign.label)
       .fontWeight(FontWeight.Medium)
       .fontColor(HitaTag.foreground(this.tone))
-      .backgroundColor(HitaTag.background(this.tone))
+      .backgroundColor(this.showBackground ? HitaTag.background(this.tone) : Color.Transparent)
       .padding(this.tone === HitaTagTone.PLAIN_ON_PRIMARY ?
         { top: HitaDesign.space2xs, bottom: HitaDesign.space2xs } :
         { left: HitaDesign.spaceXs, right: HitaDesign.spaceXs, top: HitaDesign.space2xs, bottom: HitaDesign.space2xs })

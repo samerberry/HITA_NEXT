@@ -3722,8 +3722,6 @@ struct Home {
             .fontSize(HitaDesign.caption)
             .fontWeight(FontWeight.Medium)
             .fontColor(COLOR_PRIMARY)
-            .backgroundColor(COLOR_NAV_ACTIVE)
-            .borderRadius(HitaDesign.radiusLg)
             .padding({ left: HitaDesign.spaceSm, right: HitaDesign.spaceSm, top: HitaDesign.space2xs,
               bottom: HitaDesign.space2xs })
             .margin({ bottom: HitaDesign.space2xs });
@@ -3743,7 +3741,7 @@ struct Home {
   todayHeroCard() {
     Column() {
       Row() {
-        HitaTag({ text: this.heroTag(), tone: this.heroTagTone() });
+        HitaTag({ text: this.heroTag(), tone: this.heroTagTone(), showBackground: false });
         Blank();
         if (this.todayItems.length > 0) {
           Text('已结束 ' + this.completedTodayCount() + ' / ' + this.todayItems.length + ' 项')
@@ -3990,7 +3988,7 @@ struct Home {
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
       .margin({ left: HitaDesign.spaceSm, right: HitaDesign.spaceSm });
-      HitaTag({ text: Home.examDistanceText(exam, this.nowTick), tone: HitaTagTone.EXAM });
+      HitaTag({ text: Home.examDistanceText(exam, this.nowTick), tone: HitaTagTone.EXAM, showBackground: false });
     }
     .width('100%')
     .padding(HitaDesign.inset)
@@ -4079,7 +4077,8 @@ struct Home {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis });
           if (Home.todayChipText(event, this.nowTick).length > 0) {
-            HitaTag({ text: Home.todayChipText(event, this.nowTick), tone: Home.todayChipTone(event, this.nowTick) })
+            HitaTag({ text: Home.todayChipText(event, this.nowTick), tone: Home.todayChipTone(event, this.nowTick),
+              showBackground: false })
               .margin({ left: HitaDesign.spaceXs });
           }
         }

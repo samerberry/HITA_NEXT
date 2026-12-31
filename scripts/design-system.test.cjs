@@ -90,6 +90,9 @@ test('shared components use tokens only and never pair white text with an untint
   const tag = read('common/components/HitaTag.ets');
   // 12 fp text with 4 vp above and below is 24 vp tall; radiusMd is half of that.
   assert.match(tag, /@Prop compact: boolean = false/);
+  assert.match(tag, /@Prop showBackground: boolean = true/);
+  assert.match(tag, /\.fontColor\(HitaTag\.foreground\(this\.tone\)\)/);
+  assert.match(tag, /\.backgroundColor\(this\.showBackground \? HitaTag\.background\(this\.tone\) : Color\.Transparent\)/);
   assert.match(tag, /\.fontSize\(this\.compact \? HitaDesign\.widgetLabel : HitaDesign\.label\)/);
   assert.match(tag, /top: HitaDesign\.space2xs,\s*bottom: HitaDesign\.space2xs/);
   assert.match(tag, /\.borderRadius\(HitaDesign\.radiusMd\)/);
@@ -135,13 +138,19 @@ test('pages brought onto the scale keep 4 vp spacing and token sizes', () => {
   const more = builder(home, 'tabMine');
   assert.ok((more.match(/HitaListRow\(\{/g) || []).length >= 12);
   assert.doesNotMatch(home, /moreNavigationRow/);
-  assert.match(builder(home, 'eventRow'), /HitaTag\(\{ text: Home\.todayChipText/);
+  assert.match(builder(home, 'eventRow'), /HitaTag\(\{\s*text: Home\.todayChipText\([^}]*,\s*showBackground: false\s*\}\)/);
   assert.match(builder(home, 'todayExamCard'), /ImmersiveEventCard\([\s\S]*this\.todayExamRow\(exam, true\)/);
   for (const name of ['eventRow', 'todayLearningTaskRow']) {
     assert.match(builder(home, name), /this\.todayTimeRail\(/);
     assert.match(builder(home, name), /\.padding\(HitaDesign\.inset\)/);
   }
-  assert.match(builder(home, 'todayExamRow'), /HitaTag\(\{ text: Home\.examDistanceText\(exam, this\.nowTick\), tone: HitaTagTone\.EXAM/);
+  assert.match(builder(home, 'todayExamRow'),
+    /HitaTag\(\{\s*text: Home\.examDistanceText\(exam, this\.nowTick\),\s*tone: HitaTagTone\.EXAM,\s*showBackground: false\s*\}\)/);
+  const week = builder(home, 'todayHeader').match(/Text\('第 ' \+ this\.currentWeekNumber\(\)[^;]+;/)?.[0];
+  assert.ok(week, 'todayHeader week label');
+  assert.match(week, /\.fontColor\(COLOR_PRIMARY\)/);
+  assert.match(week, /\.padding\(\{ left: HitaDesign\.spaceSm, right: HitaDesign\.spaceSm, top: HitaDesign\.space2xs,\s*bottom: HitaDesign\.space2xs \}\)/);
+  assert.doesNotMatch(week, /\.(?:backgroundColor|borderRadius)\(/);
   assert.match(builder(home, 'sessionAccountPanel'), /HitaTag\(\{ text: .*this\.sessionSheetStatus/);
   // List group headings are quieter than the 22 fp page title.
   assert.match(builder(home, 'moreSectionTitle'),
