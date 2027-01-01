@@ -109,7 +109,7 @@ export class WeihaiGraduateTimetable {
     return WeihaiGraduateTimetable.parseSchedule(await this.selected(session, term), term);
   }
 
-  private static parseSchedule(selection: Record<string, Object>, term: EasTermItem): EasTimePeriodInDay[] {
+  static parseSchedule(selection: Record<string, Object>, term: EasTermItem): EasTimePeriodInDay[] {
     if (!Array.isArray(selection['kbjclist'])) throw new Error('未获取到威海研究生节次');
     const rows = (selection['kbjclist'] as Array<Record<string, Object>>)
       .sort((a: Record<string, Object>, b: Record<string, Object>): number => Number(a['XJ']) - Number(b['XJ']));
@@ -146,9 +146,12 @@ export class WeihaiGraduateTimetable {
     return campusClock.getUTCHours() * 60 + campusClock.getUTCMinutes();
   }
 
-  private async selected(session: EasSession, term: EasTermItem): Promise<Record<string, Object>> {
+  async selected(session: EasSession, term: EasTermItem,
+    active: () => boolean = () => true): Promise<Record<string, Object>> {
+    if (!active()) throw new Error('已取消查询');
     const page: string = '/Xsxk/query/2';
     const html: string = await this.client.request(session, page, '', page, EasHttpMethod.GET);
+    if (!active()) throw new Error('已取消查询');
     const fields: Map<string, string> = new Map<string, string>();
     const runtime: string[] = ['p_pylx', 'p_sfgldjr', 'p_sfredis', 'p_sfsyxkgwc'];
     for (const name of runtime) {
@@ -162,6 +165,7 @@ export class WeihaiGraduateTimetable {
     fields.set('mxpylx', '2');
     const moduleBody: string = await this.client.request(session, '/Xsxk/queryXkdqXnxq',
       WeihaiGraduateClient.form(fields), page);
+    if (!active()) throw new Error('已取消查询');
     const moduleTerm = JSON.parse(moduleBody) as Record<string, Object>;
     const year: string = String(moduleTerm['p_dqxn'] ?? '');
     const semester: string = String(moduleTerm['p_dqxq'] ?? '');
@@ -180,6 +184,7 @@ export class WeihaiGraduateTimetable {
     fields.set('p_sfhllrlkc', '0');
     fields.set('p_gjz', '');
     const body: string = await this.client.request(session, '/Xsxk/queryYxkc', WeihaiGraduateClient.form(fields), page);
+    if (!active()) throw new Error('已取消查询');
     const selection = JSON.parse(body) as Record<string, Object>;
     if (!Array.isArray(selection['yxkcList'])) throw new Error('未获取到威海研究生课程信息');
     return selection;

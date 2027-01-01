@@ -35,7 +35,9 @@ import {
   ShenzhenWebTerm,
   parseShenzhenWebScheduleStructure
 } from './data/ShenzhenWebTimetableParser';
-import { ShenzhenCatalogPage, ShenzhenCourseCatalog, ShenzhenSelectionPool } from './data/ShenzhenCourseCatalog';
+import {
+  ShenzhenCatalogFilters, ShenzhenCatalogPage, ShenzhenCatalogQuery, ShenzhenCourseCatalog, ShenzhenSelectionPool
+} from './data/ShenzhenCourseCatalog';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'HitaEasImport';
@@ -255,7 +257,8 @@ export class EasDataProvider {
     return date;
   }
 
-  async getTimetableOfTerm(session: EasSession, term: EasTermItem): Promise<EasCourseItem[]> {
+  async getTimetableOfTerm(session: EasSession, term: EasTermItem,
+    includeExperiments: boolean = true): Promise<EasCourseItem[]> {
     this.importWarnings.length = 0;
     if (DemoAccount.isSession(session)) return DemoTimetableData.courses(term);
     if (session.campus === EasCampus.SHENZHEN) {
@@ -270,6 +273,7 @@ export class EasDataProvider {
 
     const path: string = EasDataProvider.timetablePathOf(session);
     const opts: EasApiClientOptions = new EasApiClientOptions();
+    if (!includeExperiments) opts.useCache = false;
     opts.method = EasHttpMethod.POST;
     opts.timeoutMs = 25000;
     opts.body = 'fhlj=' + encodeURIComponent('kbcx/queryGrkb') + '&xnxq=' + encodeURIComponent(term.getCode());
@@ -301,7 +305,17 @@ export class EasDataProvider {
       throw new Error('返回的不是课表页，请重新登录后再试');
     }
 
+    // 部分旧教务在目标学期未发布时回退到当前学期，不能把回退页当成下学期预览。
+    if (!includeExperiments) {
+      const selector = /<select\b[^>]*\bname\s*=\s*["']?xnxq\b[^>]*>[\s\S]*?<\/select>/i.exec(resp.body);
+      if (selector && /<option\b[^>]*\sselected\b/i.test(selector[0])) {
+        const returned = EasLegacyTimetableParser.parseTermsBySelect(selector[0], 'xnxq').find(t => t.isCurrent);
+        if (returned && !returned.equalsKey(term)) throw new Error('教务尚未返回所选学期的课表');
+      }
+    }
     const courses: EasCourseItem[] = EasLegacyTimetableParser.parseScheduleHtml(resp.body);
+    // 本部两个实验接口都不接受学期参数。预览只展示该学期本身的排课，空表也不补实验。
+    if (!includeExperiments) return courses;
     if (session.campus === EasCampus.BENBU) {
       const ordinaryCount = courses.length;
       courses.push(...await BenbuExperimentService.getExperiments(session, this.importWarnings));
@@ -485,12 +499,10 @@ export class EasDataProvider {
       const selectResp: EasApiResponse = await this.api.request(session, cfg,
         '/Xsxk/queryXkdqXnxq', selectOpts);
       const selectedId: string = EasDataProvider.extractShenzhenSelectionTermId(selectResp.body);
-      if (selectedId.length > 0) {
-        for (let i = 0; i < terms.length; i++) {
-          terms[i].isCurrent = terms[i].getCode() === selectedId ||
-            (terms[i].yearCode + '-' + terms[i].termCode) === selectedId;
-        }
-      }
+      const selected = selectedId ? terms.find(term => term.getCode() === selectedId ||
+        term.yearCode + '-' + term.termCode === selectedId ||
+        (term instanceof ShenzhenWebTerm && term.selectionCode === selectedId)) : undefined;
+      if (selected) terms.forEach((term: EasTermItem) => { term.isCurrent = term === selected; });
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'shenzhen current term probe failed %{public}s', String(e));
     }
@@ -516,24 +528,55 @@ export class EasDataProvider {
     const response = await this.api.request(session, cfg, EasShenzhenEndpoints.selectedSubjectsPath, options);
     EasDataProvider.assertSignedIn(response, '深圳教务会话已失效，请重新登录');
     if (!EasDataProvider.isHttpOk(response)) throw new Error('选课查询失败');
-    if (pools) pools.push(...ShenzhenCourseCatalog.pools(response.body));
-    return parseShenzhenSelection(response.body);
+    const optionsByMode = ShenzhenCourseCatalog.pools(response.body);
+    const modes = new Map<string, string>();
+    for (const option of optionsByMode) modes.set(option.code, option.name);
+    const courses = parseShenzhenSelection(response.body, modes);
+    if (pools) pools.push(...optionsByMode);
+    return courses;
+  }
+
+  /** 选课页的开课院系、开课校区字典与个人教务账号所属校区无关。 */
+  async getShenzhenCatalogFilters(session: EasSession,
+    active: () => boolean = () => true): Promise<ShenzhenCatalogFilters> {
+    if (session.campus !== EasCampus.SHENZHEN || session.demoMode || !session.isLogin()) {
+      throw new Error('请先登录深圳教务');
+    }
+    const cfg = easWebLoginConfigFor(session.campus, session.getStudentType());
+    const filters = new ShenzhenCatalogFilters();
+    for (const campus of [false, true]) {
+      if (!active()) throw new Error('已取消查询');
+      const options = EasDataProvider.shenzhenFormOptions(session, campus ? '' : 'nodataqx=1',
+        15000, '/Xsxk/query/1');
+      options.useCache = false;
+      const path = campus ? '/component/queryXiaoqu?pylx=3' : '/component/queryKkyx';
+      const response = await this.api.request(session, cfg, path, options);
+      if (!active()) throw new Error('已取消查询');
+      EasDataProvider.assertSignedIn(response, '深圳教务会话已失效，请重新登录');
+      if (!EasDataProvider.isHttpOk(response)) continue;
+      const rows = ShenzhenCourseCatalog.filterOptions(response.body, campus);
+      if (campus) filters.campuses = rows;
+      else filters.colleges = rows;
+    }
+    return filters;
   }
 
   /** 全校排课和个人选课池均仅查询。课池查询要求先用同一学期、同一选课方式初始化。 */
   async getShenzhenCatalog(session: EasSession, term: EasTermItem, keyword: string, page: number,
-    pool: string = '', active: () => boolean = () => true): Promise<ShenzhenCatalogPage> {
+    pool: string = '', active: () => boolean = () => true,
+    filters?: ShenzhenCatalogQuery): Promise<ShenzhenCatalogPage> {
     if (session.campus !== EasCampus.SHENZHEN || session.demoMode || !session.isLogin() || !active()) {
       throw new Error('请先登录深圳教务');
     }
     if (!term.yearCode || !term.termCode || !Number.isInteger(page) || page < 1) throw new Error('学期或页码无效');
     const cfg = easWebLoginConfigFor(session.campus, session.getStudentType());
     const query = keyword.trim();
-    const body = pool ? EasDataProvider.shenzhenSelectionBody(session, term, true, pool, query, page) :
+    const body = pool ? EasDataProvider.shenzhenSelectionBody(session, term, true, pool, query, page, filters) :
       ShenzhenCourseCatalog.schoolForm(term, session.getStudentType(), query, page);
     const paths: string[] = pool ? [EasShenzhenEndpoints.selectedSubjectsPath, '/Xsxk/queryKxrw?sf_request_type=ajax'] :
       ['/Xsxktz/queryRwxxcxList?sf_request_type=ajax'];
     let content = '';
+    let initialized = '';
     for (const path of paths) {
       const options = EasDataProvider.shenzhenFormOptions(session, body, 15000,
         pool ? '/Xsxk/query/1' : '/Xsxktz/queryRwxxcx');
@@ -543,8 +586,13 @@ export class EasDataProvider {
       EasDataProvider.assertSignedIn(response, '深圳教务会话已失效，请重新登录');
       if (!EasDataProvider.isHttpOk(response)) throw new Error('教学班查询失败');
       content = response.body;
+      if (path === EasShenzhenEndpoints.selectedSubjectsPath) {
+        // 校验教务是否拒绝初始化，保留该选课方式的开放状态供候选页合并。
+        ShenzhenCourseCatalog.availability(content, pool);
+        initialized = content;
+      }
     }
-    return ShenzhenCourseCatalog.parse(content, !pool, page);
+    return ShenzhenCourseCatalog.parse(content, !pool, page, pool, initialized);
   }
 
   /** 正式课表是唯一课次来源。只有课表非空时才补查课程属性。 */
@@ -643,7 +691,7 @@ export class EasDataProvider {
   }
 
   private static shenzhenSelectionBody(session: EasSession, term: EasTermItem, preview: boolean = false,
-    pool: string = '', query: string = '', page: number = 1): string {
+    pool: string = '', query: string = '', page: number = 1, filters?: ShenzhenCatalogQuery): string {
     const pylx: string = encodeURIComponent(session.getStudentType());
     const termCode = preview && term instanceof ShenzhenWebTerm && term.selectionCode ? term.selectionCode : term.getCode();
     const value = (key: string, raw: string): string => key + '=' + encodeURIComponent(raw);
@@ -652,7 +700,8 @@ export class EasDataProvider {
       value('p_sfgldjr', '0'), value('p_sfredis', '0'), value('p_sfsyxkgwc', '0'), value('p_xktjz', ''),
       value('p_chaxunxh', ''), value('p_gjz', query), value('p_skjs', ''), value('p_xn', term.yearCode),
       value('p_xq', term.termCode), value('p_xnxq', termCode), value('p_xkfsdm', preview ? pool : 'yixuan'),
-      value('p_xiaoqu', ''), value('p_kkyx', ''), value('p_kclb', ''), value('p_xkxs', ''), value('p_dyc', ''),
+      value('p_xiaoqu', filters?.campusID ?? ''), value('p_kkyx', filters?.collegeID ?? ''),
+      value('p_kclb', filters?.categoryID ?? ''), value('p_xkxs', ''), value('p_dyc', ''),
       value('p_kkxnxq', ''), value('p_id', ''), value('p_sfhlctkc', '0'), value('p_sfhllrlkc', '0'),
       value('p_kxsj_xqj', ''), value('p_kxsj_ksjc', ''), value('p_kxsj_jsjc', ''), value('p_kcdm_js', ''),
       value('p_kcdm_cxrw', ''), value('p_kcdm_cxrw_zckc', ''), value('p_kc_gjz', query), value('p_xzcxtjz_nj', ''),
@@ -671,11 +720,13 @@ export class EasDataProvider {
           return '';
         }
         const record: Record<string, Object> = value as Record<string, Object>;
-        const year: string = EasDataProvider.objectText(record, ['p_xn', 'xn', 'XN', 'p_dqxn', 'dqxn']);
-        const term: string = EasDataProvider.objectText(record, ['p_xq', 'xq', 'XQ', 'p_dqxq', 'dqxq']);
+        const year = EasDataProvider.objectText(record, ['p_xn', 'xn', 'XN', 'xndm', 'p_dqxn', 'dqxn', 'dqxndm']);
+        const term = EasDataProvider.objectText(record, ['p_xq', 'xq', 'XQ', 'xqdm', 'p_dqxq', 'dqxq', 'dqxqdm']);
         if (year.length > 0 && term.length > 0) {
           return year + '-' + term;
         }
+        const combined = EasDataProvider.objectText(record, ['p_xnxq', 'xnxq', 'XNXQ', 'p_dqxnxq', 'dqxnxq']);
+        if (combined) return combined;
         const keys: string[] = Object.keys(record);
         for (let i = 0; i < keys.length; i++) {
           const found: string = scan(record[keys[i]]);

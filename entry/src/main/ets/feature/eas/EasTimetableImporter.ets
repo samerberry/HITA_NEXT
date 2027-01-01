@@ -185,7 +185,7 @@ export class EasTimetableImporter {
       if (courses.length === 0) {
         result.message = session.campus === EasCampus.SHENZHEN && !session.demoMode &&
           ShenzhenSelectionPreview.canPreview(start.startTime) ?
-          '课表为空，未导入。可点右上角“选课预览”查看已选课程' : '课表为空，未导入';
+          '课表为空，未导入。可在“更多”里的“选课”查看已选课程' : '课表为空，未导入';
         return result;
       }
       let schedule: EasTimePeriodInDay[] = scheduleOverride !== undefined && scheduleOverride.length > 0 ?

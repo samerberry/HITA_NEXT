@@ -12,11 +12,13 @@ function load(file) {
   file = path.resolve(root, file);
   if (cache.has(file)) return cache.get(file).exports;
   let source = read(file);
-  if (file.endsWith('ShenzhenSelectionPanel.ets') || file.endsWith('ShenzhenSimulationPanel.ets')) {
+  if (file.endsWith('ShenzhenSelectionPanel.ets') || file.endsWith('ShenzhenSimulationPanel.ets') ||
+    file.endsWith('CourseSelectionPage.ets')) {
     source = source.slice(0, source.indexOf('  @Builder')) + '}';
     source = source.replace(/^@(Entry|Component)\r?\n/gm, '')
       .replace(/@(State|Prop|StorageProp|Watch)(\([^)]*\))?\s+/g, '')
-      .replace(/struct Shenzhen(Selection|Simulation)Panel/, 'class Shenzhen$1Panel');
+      .replace(/struct Shenzhen(Selection|Simulation)Panel/, 'class Shenzhen$1Panel')
+      .replace('struct CourseSelectionPage', 'export class CourseSelectionPage');
   }
   const mod = { exports: {} };
   cache.set(file, mod);
@@ -25,6 +27,7 @@ function load(file) {
     if (name === '@kit.PerformanceAnalysisKit') return { hilog: { info() {}, warn() {}, error() {} } };
     if (name.endsWith('/CourseTextPickerDialog')) return {};
     if (name.endsWith('/common/theme/HitaDesign')) return load('common/theme/HitaDesign.ets');
+    if (name.endsWith('/common/theme/HitaColors')) return { HitaColors: { primary: 'primary' } };
     if (name.startsWith('@kit.') || name.includes('/common/theme/')) return {};
     assert.ok(name.startsWith('.'), name);
     return load(path.resolve(path.dirname(file), name + '.ets'));
@@ -32,8 +35,8 @@ function load(file) {
   const js = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
   }).outputText;
-  new Function('require', 'module', 'exports', 'SwiperController', 'Curve', js)(
-    req, mod, mod.exports, class {}, { FastOutSlowIn: 'FastOutSlowIn' });
+  new Function('require', 'module', 'exports', 'SwiperController', 'Curve', '$r', 'Scroller', js)(
+    req, mod, mod.exports, class {}, { FastOutSlowIn: 'FastOutSlowIn' }, key => key, class { scrollToIndex() {} });
   return mod.exports;
 }
 
@@ -49,6 +52,12 @@ const { ShenzhenSelectionPanel: Page } = load('feature/timetable/views/ShenzhenS
 const { ShenzhenSimulationPanel: Simulation } = load('feature/timetable/views/ShenzhenSimulationPanel.ets');
 const { ShenzhenCoursePlan: Plan, planMeeting } = load('feature/eas/data/ShenzhenCoursePlan.ets');
 const { ShenzhenCourseCatalog: Catalog } = load('feature/eas/data/ShenzhenCourseCatalog.ets');
+const { selectionGroups } = load('feature/eas/data/ShenzhenSelectionList.ets');
+const { nextSelectionTerm } = load('feature/eas/data/SelectionTerm.ets');
+const { CourseSelectionPage } = load('pages/CourseSelectionPage.ets');
+const { TimetableSelectionStore } = load('feature/timetable/data/TimetableSelectionStore.ets');
+const { SelectedCourseReader } = load('feature/eas/data/SelectedCourseReader.ets');
+const { WeihaiSelectionReader } = load('feature/eas/data/WeihaiSelectionReader.ets');
 const { ShenzhenPlanStore: PlanStore } = load('feature/eas/data/ShenzhenPlanStore.ets');
 const { ShenzhenLocalPlan: Local } = load('feature/eas/data/ShenzhenLocalPlan.ets');
 const { TimetableHistoryAccount: Account } = load('feature/timetable/data/TimetableHistoryAccount.ets');
@@ -165,9 +174,16 @@ test('本地 A/B/C 草稿按账号、培养层次及学期隔离，清空后仍�
   const account = Object.assign(session(), { stuId: 'fixture-a' });
   const store = new PlanStore();
   await store.init({}, account, terms()[0]);
-  await store.write(0, selected([row]));
+  const tagged = Object.assign(selected([row])[0], { categoryName: '通识选修', natureName: '选修',
+    selectionModeName: '人文', selectionRequestID: 'do-not-save', selectionModeID: 'private-code' });
+  await store.write(0, [tagged]);
   await store.write(1, []);
   assert.equal((await store.read(0))[0].key, 'T1');
+  const restored = (await store.read(0))[0];
+  assert.equal(restored.categoryName, '通识选修');
+  assert.equal(restored.natureName, '选修');
+  assert.equal(restored.selectionModeName, '人文');
+  assert.doesNotMatch(JSON.stringify([...data.values()]), /selectionRequestID|selectionModeID|do-not-save|private-code/);
   assert.deepEqual(await store.read(1), []);
   assert.equal(await store.read(2), undefined);
   await store.init({}, account, terms()[1]);
@@ -177,6 +193,10 @@ test('本地 A/B/C 草稿按账号、培养层次及学期隔离，清空后仍�
   assert.equal(await store.read(0), undefined);
   await store.init({}, Object.assign(session(), { stuId: 'fixture-b' }), terms()[0]);
   assert.equal(await store.read(0), undefined);
+  for (const campus of [EasCampus.BENBU, EasCampus.WEIHAI]) {
+    await store.init({}, Object.assign(session(), { stuId: 'fixture-a', campus }), terms()[0]);
+    assert.equal(store.ready(), false);
+  }
   await store.init({}, session(), terms()[0]);
   assert.equal(store.ready(), false);
   await assert.rejects(store.write(0, []), /无法保存/);
@@ -184,6 +204,7 @@ test('本地 A/B/C 草稿按账号、培养层次及学期隔离，清空后仍�
 
 test('模拟只操作方案，查询在返回后失效，硬件返回先回方案，再回官方预览', async t => {
   const ui = new Simulation();
+  ui.session = session();
   const preview = new Page();
   const source = selected([row]);
   ui.selected = source;
@@ -214,6 +235,103 @@ test('模拟只操作方案，查询在返回后失效，硬件返回先回方�
   assert.equal(preview.backFromSimulation(), false);
   const sourceCode = read('feature/timetable/views/ShenzhenSimulationPanel.ets');
   assert.doesNotMatch(sourceCode, /ShenzhenSelectionSync|RdbHelper|同步到时间表|EasTimetableImporter/);
+});
+
+test('试排目录优先查询分类，可切回全校，分类名随方案保存，不带入选课凭据', async t => {
+  const ui = new Simulation();
+  const pools = [{ code: 'core', name: '专业' }, { code: 'opt', name: '通识' }];
+  const result = [
+    { ...selected([row])[0], categoryName: '文化', selectionModeName: '通识', natureName: '选修' },
+    { ...selected([row])[0], key: 'T2', natureName: '必修', selectionRequestID: 'confidential' }
+  ];
+  const calls = [];
+  t.mock.method(Provider.prototype, 'getShenzhenCatalog', async (_s, _term, keyword, _page, pool) => {
+    calls.push([keyword, pool]);
+    return { courses: result.concat(result), more: false };
+  });
+  Object.assign(ui, { active: true, session: session(), pools, term: terms()[0] });
+  ui.openCatalog();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls[0], ['', 'core']);
+  assert.deepEqual(selectionGroups(ui.results, '其他').map(group => group.name), ['文化', '专业']);
+  assert.equal(ui.results.length, 2);
+  assert.equal(ui.results[1].selectionRequestID, '');
+  ui.openCatalog(result[0]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls[1], [row.kcdm, 'opt']);
+  ui.poolIndex = pools.length;
+  await ui.search();
+  assert.deepEqual(calls[2], [row.kcdm, '']);
+  assert.deepEqual(selectionGroups(ui.results, '其他').map(group => group.name), ['文化', '必修']);
+  assert.equal(result[1].selectionModeName, '');
+  const view = read('feature/timetable/views/ShenzhenSimulationPanel.ets');
+  assert.match(view, /selectionGroups\(catalog \? this\.results : this\.current\(\)\.preview\.courses/);
+  assert.match(view, /this\.groupedCourses\(false\)/);
+  assert.match(view, /this\.groupedCourses\(true\)/);
+  assert.match(view, /ListItemGroup\(\{ header: this\.courseGroupHeader/);
+});
+
+test('从清单试排只改确认的方案，同教学班保留已选数据，换方案、取消或退出时不写入', async () => {
+  const ui = new Simulation();
+  const courses = selected([row]);
+  const pending = [
+    { ...courses[0], name: '重复的已选课' },
+    { ...courses[0], key: 'T2', name: '绘画', code: 'A2', selectionModeName: '艺术', selectionRequestID: 'private' },
+    { ...courses[0], key: 'T2', name: '重复的候选课' }
+  ];
+  const writes = [];
+  let answer = () => ({ index: 0 });
+  Object.assign(ui, {
+    active: true, session: session(), term: terms()[1], selected: courses, pendingCourses: pending, planIndex: 1,
+    getUIContext: () => ({ getHostContext: () => ({}), getPromptAction: () => ({ showDialog: () => answer() }) }),
+    store: { async init() {}, async read() {}, ready: () => true, write: async (...args) => writes.push(args) }
+  });
+  await ui.load();
+  assert.deepEqual(ui.plans.map(plan => plan.preview.courses.length), [1, 1, 1]);
+  await ui.useSelectionList();
+  assert.deepEqual(writes, []);
+  answer = () => { ui.planIndex = 2; return { index: 1 }; };
+  await ui.useSelectionList();
+  assert.deepEqual(writes, []);
+  ui.planIndex = 1;
+  answer = () => ({ index: 1 });
+  await ui.useSelectionList();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0][0], 1);
+  assert.deepEqual(writes[0][1].map(item => item.name), [row.kcmc, '绘画']);
+  assert.deepEqual(ui.plans.map(plan => plan.preview.courses.length), [1, 2, 1]);
+  assert.equal(ui.current().preview.courses[1].selectionRequestID, '');
+  assert.equal(ui.current().preview.courses[1].selectionModeName, '艺术');
+  ui.current().preview.courses[1].lines.length = 0;
+  assert.ok(pending[1].lines.length);
+  assert.equal(courses.length, 1);
+  answer = () => { ui.aboutToDisappear(); return { index: 1 }; };
+  await ui.useSelectionList();
+  assert.equal(writes.length, 1);
+});
+
+test('非深圳及演示账号不能进入模拟、读取深圳教学班或从选课清单试排', async t => {
+  let account;
+  t.mock.method(EasSessionStore, 'getInstance', () => ({ init: async () => {}, loadPreferred: async () => account }));
+  const lookup = t.mock.method(Provider.prototype, 'getShenzhenCatalog', async () => ({ courses: [], more: false }));
+  const local = t.mock.method(Local, 'tables', async () => []);
+  for (const changes of [{ campus: EasCampus.WEIHAI }, { campus: EasCampus.BENBU }, { demoMode: true }]) {
+    account = Object.assign(session(), changes);
+    const panel = new Page();
+    panel.getUIContext = () => ({ getHostContext() {} });
+    panel.simulationOnly = true;
+    await panel.load();
+    assert.equal(panel.term, undefined);
+    assert.match(panel.error, /登录深圳校区教务/);
+    const ui = Object.assign(new Simulation(), { session: account, active: true, pendingCourses: selected([row]) });
+    ui.openCatalog();
+    assert.equal(ui.view, 'plan');
+    assert.equal(ui.canUseSelectionList(), false);
+    ui.view = 'catalog';
+    await ui.search();
+  }
+  assert.equal(local.mock.callCount(), 0);
+  assert.equal(lookup.mock.callCount(), 0);
 });
 
 function strictSchedule(rows, statusCode = 200) {
@@ -250,15 +368,115 @@ test('ordinary Shenzhen schedule imports keep legacy index fallbacks and best-ef
   assert.deepEqual(periods.map(p => [p.from.hour, p.from.minute]), [[8, 30], [10, 30]]);
 });
 
-test('Shenzhen selection lives beside import, targets the selected term and never writes while loading', () => {
+test('选课在教务功能内独立打开，位于成绩管理和学分查询之间', () => {
   const home = read('pages/Home.ets');
-  assert.doesNotMatch(home, /title:\s*'选课预览'|ShenzhenSelectionPanel\(\{/);
-  const importer = read('feature/timetable/views/ImportTimetablePanel.ets');
-  assert.match(importer, /if \(this\.canPreviewSelection\(\)\) \{\s*HeaderActionButton\(\{\s*label:\s*'选课预览'[\s\S]*?HeaderActionButton\(\{\s*label:\s*this\.importing/);
-  assert.match(importer, /ShenzhenSelectionPanel\(\{[\s\S]*?selectedTerm:\s*this\.selectedTerm\(\)/);
-  assert.match(importer, /selectedStartTime:\s*this\.startTime/);
-  assert.match(importer, /selectedSchedule:\s*this\.schedule/);
-  assert.doesNotMatch(read('../resources/base/profile/main_pages.json'), /ShenzhenSelection(?:Page|Panel)/);
+  const academic = home.slice(home.indexOf("this.moreSectionTitle('教务功能')"), home.indexOf('private moreCampusColumn()'));
+  const titles = [...academic.matchAll(/HitaListRow\(\{[^}]*?title:\s*([^,]+),/g)].map(match => match[1]);
+  const row = academic.slice(academic.indexOf("title: this.sessionInfo?.campus"), academic.indexOf("title: '学分查询'"));
+  for (const campus of [EasCampus.SHENZHEN, EasCampus.BENBU, EasCampus.WEIHAI, undefined]) {
+    const render = expression => new Function('EasCampus', 'return ' + expression)
+      .call({ sessionInfo: campus && { campus } }, EasCampus);
+    const labels = titles.map(render);
+    const score = labels.indexOf('成绩管理');
+    assert.ok(score >= 0);
+    const expected = campus === EasCampus.SHENZHEN ? '选课' : '查看已选课程';
+    assert.deepEqual(labels.slice(score, score + 3), ['成绩管理', expected, '学分查询']);
+    assert.equal(labels.filter(label => label === expected).length, 1);
+    const subtitle = render(row.match(/subtitle:\s*([^,]+),/)[1]);
+    if (campus === EasCampus.SHENZHEN) assert.match(subtitle, /分类选课/);
+    else assert.equal(subtitle, '查看下学期已选课程与周表');
+  }
+  assert.match(row, /getRouter\(\)\.pushUrl\(\{\s*url:\s*'pages\/CourseSelectionPage'/);
+  assert.match(academic, /sys\.symbol\.course'\),\s+title: this\.sessionInfo/);
+  assert.doesNotMatch(read('pages/CourseSelectionPage.ets'), /加入清单后逐门选课|个教学班 · /);
+  assert.doesNotMatch(row, /openImportTimetableSheet|openAcademicPanel|canPreview|disabled:/);
+  const pages = JSON.parse(read('../resources/base/profile/main_pages.json')).src;
+  assert.equal(pages.filter(item => item === 'pages/CourseSelectionPage').length, 1);
+});
+
+test('从乱序教务列表取下学期，不跳过已提前标为当前的春季，也不虚构未发布的学期', () => {
+  const at = new Date(2027, 0, 1).getTime();
+  const [fall, spring] = terms();
+  const summer = { ...fall, termCode: '3', isCurrent: false };
+  const nextFall = { ...fall, yearCode: '2027-2028', termCode: '1', isCurrent: false };
+  fall.isCurrent = true;
+  spring.isCurrent = false;
+  assert.equal(nextSelectionTerm([fall, summer, nextFall, spring], at), 3);
+  assert.equal(nextSelectionTerm([fall], at), -1);
+  fall.isCurrent = false;
+  spring.isCurrent = true;
+  assert.equal(nextSelectionTerm([spring, summer, fall], at), 0);
+  assert.equal(nextSelectionTerm([summer, nextFall, fall], new Date(2027, 5, 18).getTime()), 1);
+});
+
+test('个人课表缺少学分和课程类型时不显示虚假的零学分或重复分类', async () => {
+  const page = new Page();
+  const courses = selected([{ ...row, xf: '' }, { ...row, rwh: 'T2', xf: '1' }]);
+  page.preview = Preview.build(courses, 0, []);
+  assert.equal(page.courseSummary(), '2 门');
+  assert.deepEqual(page.courseGroups().map(group => group.name), ['']);
+  let message = '';
+  page.getUIContext = () => ({ getPromptAction: () => ({ showDialog: async options => { message = options.message; } }) });
+  await page.detail('T1');
+  assert.ok(message.includes(row.dgjsmc));
+  assert.doesNotMatch(message, /学分/);
+  courses[0].credits = 2;
+  courses[0].selectionModeName = '必修';
+  page.preview = Preview.build(courses, 0, []);
+  assert.equal(page.courseSummary(), '2 门 · 3 学分');
+  assert.deepEqual(page.courseGroups().map(group => group.name), ['必修', '其他课程']);
+});
+
+test('本部和威海进入同一只读页面，直接读取教务下学期，切换学期后旧请求不能覆盖周表', async t => {
+  const account = session();
+  const current = new Date();
+  const year = current.getFullYear() - (current.getMonth() < 7 ? 1 : 0);
+  const [fall, spring] = terms();
+  fall.yearCode = spring.yearCode = year + '-' + (year + 1);
+  fall.termCode = '1';
+  fall.isCurrent = true;
+  spring.termCode = '2';
+  spring.isCurrent = false;
+  t.mock.method(EasSessionStore, 'getInstance', () => ({ init: async () => {}, loadPreferred: async () => account }));
+  t.mock.method(TimetableSelectionStore, 'getInstance', () => ({ init: async () => {}, load: async () => 'sample' }));
+  const calls = [];
+  const responses = [];
+  for (const [campus, reader] of [[EasCampus.WEIHAI, WeihaiSelectionReader], [EasCampus.BENBU, SelectedCourseReader]]) {
+    t.mock.method(reader, 'read', async (_provider, who, term) => {
+      calls.push([campus, who.campus, term.termCode]);
+      if (term === fall) return new Promise(resolve => responses.push(resolve));
+      return selected([row]);
+    });
+  }
+  for (const campus of [EasCampus.BENBU, EasCampus.WEIHAI]) {
+    account.campus = campus;
+    const page = new CourseSelectionPage();
+    page.alive = true;
+    page.getUIContext = () => ({ getHostContext: () => ({}) });
+    page.provider = { getAllTerms: async () => [fall, spring], getStartDate: async () => 0 };
+    await page.open();
+    assert.equal(page.error, '');
+    assert.equal(page.termIndex, 1);
+    assert.deepEqual(calls.at(-1), [campus, campus, '2']);
+    assert.equal(page.readOnly, true);
+    assert.equal(page.enrollment, undefined);
+    assert.equal(page.tab, 2);
+    assert.ok(page.preview.weeks.length);
+    const oldRequest = page.loadTerm(0);
+    await page.loadTerm(1);
+    responses.shift()([]);
+    await oldRequest;
+    assert.deepEqual(page.selected.map(it => it.key), ['T1']);
+    assert.equal(page.termIndex, 1);
+    page.provider.getAllTerms = async () => [fall];
+    await page.open();
+    assert.equal(page.termIndex, -1);
+    assert.match(page.error, /暂未公布下学期/);
+    assert.equal(page.selected.length, 0);
+  }
+});
+
+test('Shenzhen preview targets the selected term and never writes while loading', () => {
   const page = read('feature/timetable/views/ShenzhenSelectionPanel.ets');
   assert.doesNotMatch(page, /@Entry|onPageShow|chooseTerm|nextTerm\(|getShenzhenTeachingTerms\(|刷新选课预览|arrow_clockwise|getRouter\(/);
   assert.match(page, /aboutToAppear\(\)[\s\S]*?void this\.load\(\)/);
@@ -270,29 +488,11 @@ test('Shenzhen selection lives beside import, targets the selected term and neve
   assert.doesNotMatch(actions, /chevron_down|\.backgroundColor\(|\.border\(/);
 });
 
-test('import hides preview for other campuses, demo, missing terms, pending details and near-term classes', t => {
+test('课表导入不再根据学期或校区挂载选课，威海导入实验保留在导入按钮左侧', () => {
   const importer = read('feature/timetable/views/ImportTimetablePanel.ets');
-  const methods = importer.slice(importer.indexOf('  private selectedTerm()'), importer.indexOf('  private openSubview()'));
-  const script = ts.transpileModule('class Importer {' + methods + '}', {
-    compilerOptions: { target: ts.ScriptTarget.ES2020 }
-  }).outputText;
-  const page = new Function('EasCampus', 'ShenzhenSelectionPreview', script + ';return new Importer()')(EasCampus, Preview);
-  t.mock.method(Date, 'now', () => new Date(2027, 1, 22, 16).getTime());
-  const valid = {
-    session: session(), terms: terms(), selectedTermIndex: 1, startTime: new Date(2027, 2, 1).getTime(),
-    loading: false, detailsLoading: false
-  };
-  for (const invalid of [
-    { session: undefined }, { session: { campus: EasCampus.SHENZHEN, demoMode: true } },
-    { session: { campus: EasCampus.BENBU } }, { session: { campus: EasCampus.WEIHAI } },
-    { selectedTermIndex: -1 }, { loading: true }, { detailsLoading: true }, { startTime: 0 },
-    { startTime: new Date(2027, 1, 28).getTime() }
-  ]) {
-    Object.assign(page, valid, invalid);
-    assert.equal(page.canPreviewSelection(), false);
-  }
-  Object.assign(page, valid);
-  assert.equal(page.canPreviewSelection(), true);
+  assert.doesNotMatch(importer, /选课|ShenzhenSelection|ShenzhenSimulation|CourseSelectionPage/);
+  assert.match(importer, /label: '导入实验'[\s\S]*?this\.openExperiments\(\)[\s\S]*?label: this\.importing/);
+  assert.match(importer, /WeihaiPhysicsPanel\(\{[\s\S]*?onSynced: \(\) => this\.onSynced\(\)/);
 });
 
 test('the view toggle animates both directions and preserves the week and selection', () => {
@@ -374,29 +574,25 @@ test('week picker animates to the target and ignores stale or out-of-range choic
   assert.deepEqual(jumps, [[12, true]]);
 });
 
-test('深圳本地模拟在等待学期和校历时即可打开，保留原选课预览和其他校区入口', () => {
+test('唯有威海本科能进入实验子页，深圳用户即使在开学前也由独立选课页处理', () => {
   const file = read('feature/timetable/views/ImportTimetablePanel.ets');
-  const methods = file.slice(file.indexOf('  private selectedTerm()'), file.indexOf('  private setBusy('));
+  const methods = file.slice(file.indexOf('  private canImportExperiments()'), file.indexOf('  private setBusy('));
   const js = ts.transpileModule('class Importer {' + methods + '}', {
     compilerOptions: { target: ts.ScriptTarget.ES2020 }
   }).outputText;
-  const page = new Function('EasCampus', 'ShenzhenSelectionPreview', js + ';return new Importer()')(EasCampus, Preview);
-  Object.assign(page, { session: session(), visible: true, terms: [], selectedTermIndex: -1,
-    loading: true, detailsLoading: true, startTime: 0, closeTimer: -1 });
-  assert.equal(page.canSimulateSelection(), true);
-  page.openSubview();
-  assert.equal(page.subview, 'simulation');
-  assert.equal(page.simulationHint, undefined);
-  Object.assign(page, { subview: '', terms: terms(), selectedTermIndex: 0, startTime: Date.now() + 14 * 86400000,
-    loading: false, detailsLoading: false });
-  assert.equal(page.canSimulateSelection(), false);
-  page.openSubview();
-  assert.equal(page.subview, 'selection');
-  for (const user of [{ campus: EasCampus.SHENZHEN, demoMode: true }, { campus: EasCampus.WEIHAI },
-    { campus: EasCampus.BENBU }, undefined]) {
-    Object.assign(page, { session: user, startTime: 0 });
-    assert.equal(page.canSimulateSelection(), false);
+  const page = new Function('EasCampus', js + ';return new Importer()')(EasCampus);
+  Object.assign(page, { visible: true, importing: false, closeTimer: -1, showingExperiments: false,
+    startTime: Date.now() + 14 * 86400000 });
+  const weihai = { campus: EasCampus.WEIHAI, getStudentType: () => '1' };
+  for (const user of [session(), { campus: EasCampus.SHENZHEN, demoMode: true }, { campus: EasCampus.BENBU },
+    { ...weihai, getStudentType: () => '2' }, { ...weihai, demoMode: true }, undefined]) {
+    page.session = user;
+    page.openExperiments();
+    assert.equal(page.showingExperiments, false);
   }
+  page.session = weihai;
+  page.openExperiments();
+  assert.equal(page.showingExperiments, true);
 });
 
 test('离线模拟优先使用当前深圳本机课表，保留校历/作息/教学周，不带入考试和其他日程', async t => {

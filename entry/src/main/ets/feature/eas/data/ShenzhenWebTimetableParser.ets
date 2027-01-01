@@ -293,7 +293,16 @@ export function parseShenzhenWebTerms(body: string): EasTermItem[] {
   return EasLegacyTimetableParser.parseTerms(body);
 }
 
-export class ShenzhenSelectedCourse {
+export class ShenzhenSelectionAvailability {
+  startsAt: string = '';
+  endsAt: string = '';
+  allowsSelection: boolean | undefined = undefined;
+  isGloballyOpen: boolean | undefined = undefined;
+  isRepeatSelectionOpen: boolean | undefined = undefined;
+  serverExplanation: string = '';
+}
+
+export class ShenzhenSelectedCourse extends ShenzhenSelectionAvailability {
   key: string = '';
   section: string = '';
   name: string = '';
@@ -301,13 +310,73 @@ export class ShenzhenSelectedCourse {
   teacher: string = '';
   credits: number = 0;
   lines: string[] = [];
+  /** 只由当前学期个人选课池的真实教学班赋值，不写入试排方案。 */
+  selectionRequestID: string = '';
+  selectionModeID: string = '';
+  selectionModeName: string = '';
+  categoryID: string = '';
+  categoryName: string = '';
+  natureID: string = '';
+  natureName: string = '';
+  capacity: number = -1;
+  selectedCount: number = -1;
+}
+
+function selectionFlag(value: string): boolean | undefined {
+  if (/^(1|true|yes|y|是)$/i.test(value)) return true;
+  if (/^(0|false|no|n|否)$/i.test(value)) return false;
+  return undefined;
+}
+
+/** 学期、选课方式与教学班可分别限制选课，局部的开放标志不能覆盖明确关闭的上级规则。 */
+export function applyShenzhenAvailability(state: ShenzhenSelectionAvailability, row: Record<string, Object>): void {
+  state.startsAt = textValue(row, ['ktxkkssj', 'KTXKKSSJ']) || state.startsAt;
+  state.endsAt = textValue(row, ['ktxkjssj', 'KTXKJSSJ']) || state.endsAt;
+  const allowed = selectionFlag(textValue(row, ['sfkt', 'SFKT']));
+  const globallyOpen = selectionFlag(textValue(row, ['zksfkt', 'ZKSFKT']));
+  const repeatOpen = selectionFlag(textValue(row, ['cqxzsfkt', 'CQXZSFKT']));
+  if (state.allowsSelection !== false && allowed !== undefined) state.allowsSelection = allowed;
+  if (state.isGloballyOpen !== false && globallyOpen !== undefined) state.isGloballyOpen = globallyOpen;
+  if (state.isRepeatSelectionOpen !== false && repeatOpen !== undefined) state.isRepeatSelectionOpen = repeatOpen;
+  const message = textValue(row, ['message', 'MESSAGE', 'msg', 'MSG', 'msg_en', 'MSG_EN']);
+  if (message && !/^(success|ok|成功|查询成功|操作成功)$/i.test(message)) {
+    state.serverExplanation = htmlText(message).trim().slice(0, 160);
+  }
+}
+
+function preferredCount(row: Record<string, Object>, primary: string[], scoped: string[]): number {
+  const value = numberValue(row, primary);
+  if (value !== undefined && Number.isInteger(value) && value > 0) return value;
+  let result = value === 0 ? 0 : -1;
+  for (const key of scoped) {
+    const count = numberValue(row, [key, key.toUpperCase()]);
+    if (count !== undefined && Number.isInteger(count) && count >= 0) result = Math.max(result, count);
+  }
+  return result;
+}
+
+export function applyShenzhenCourseMetadata(course: ShenzhenSelectedCourse, row: Record<string, Object>): void {
+  // 课程性质和课程类别的编码会重叠，不跨字段回填。
+  course.categoryID = textValue(row, ['kclb', 'KCLB']);
+  course.categoryName = textValue(row, ['kclbmc', 'KCLBMC']);
+  course.natureID = textValue(row, ['kcxz', 'KCXZ']);
+  course.natureName = textValue(row, ['kcxzmc', 'KCXZMC']);
+  course.selectionModeName = textValue(row, ['xkfsmc', 'XKFSMC', 'selectionModeName']);
+  course.capacity = preferredCount(row, ['zrl', 'ZRL', 'kxrs', 'KXRS', 'capacity'],
+    ['bksrl', 'yjsrl', 'dnrl', 'dwrl']);
+  course.selectedCount = preferredCount(row, ['yxzrs', 'YXZRS', 'yxrs', 'YXRS', 'selectedCount'],
+    ['bksyxrs', 'yjsyxrs', 'dnyxrs', 'dwyxrs']);
+  applyShenzhenAvailability(course, row);
+  const rule = asRecord(row['xkgzszOne']);
+  if (rule) applyShenzhenAvailability(course, rule);
 }
 
 /** 选课页还会返回选课方式等字典，不能把其它数组当作已选课程。 */
-export function parseShenzhenSelection(body: string): ShenzhenSelectedCourse[] {
+export function parseShenzhenSelection(body: string, modes?: Map<string, string>): ShenzhenSelectedCourse[] {
   const root = asRecord(parseRoot(body));
-  if (!root || root['success'] === false) throw new Error('选课数据格式异常');
+  if (!root || root['success'] === false || String(root['jg']) === '-1') throw new Error('选课数据格式异常');
   const payload = asRecord(root['content']) ?? asRecord(root['data']) ?? root;
+  if (payload['success'] === false || String(payload['jg']) === '-1') throw new Error('选课数据格式异常');
   const selected = payload['yxkcList'] ?? root['yxkcList'] ?? payload;
   const page = asRecord(selected);
   const rows = Array.isArray(selected) ? selected : page?.['list'] ?? page?.['rows'] ?? page?.['records'];
@@ -318,13 +387,18 @@ export function parseShenzhenSelection(body: string): ShenzhenSelectedCourse[] {
     const row = asRecord(value);
     if (!row) continue;
     const course = new ShenzhenSelectedCourse();
-    course.key = textValue(row, ['rwh', 'RWH', 'id', 'ID']);
+    // id 是选课请求标识，不能替代任务号核实是否选中，也不能作为本地课表主键。
+    course.key = textValue(row, ['rwh', 'RWH']);
     course.name = textValue(row, ['kcmc', 'KCMC']);
     if (!course.key || !course.name || seen.has(course.key)) continue;
     seen.add(course.key);
     course.code = textValue(row, ['kcdm', 'KCDM']);
     course.section = textValue(row, ['bjh', 'BJH', 'rwbh', 'RWBH', 'jxbh', 'JXBH', 'dgbjmc', 'DGBJMC']);
     course.teacher = textValue(row, ['dgjsmc', 'DGJSMC', 'jsmc', 'JSMC']);
+    applyShenzhenCourseMetadata(course, row);
+    if (!course.selectionModeName && modes) {
+      course.selectionModeName = modes.get(textValue(row, ['xkfsdm', 'XKFSDM', 'selectionModeID'])) || '';
+    }
     const credits = numberValue(row, ['xf', 'XF', 'credits']) ?? 0;
     course.credits = Number.isFinite(credits) && credits > 0 ? credits : 0;
     // xksj 是选课操作时间，排课来自 pkjgmx 的每一个段落。

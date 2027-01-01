@@ -11,13 +11,16 @@ import { HitaDesign } from '../../../common/theme/HitaDesign';
 import { NAV_BAR_INSET_FALLBACK } from '../../../common/theme/StatusBarInset';
 import { EasApiClient } from '../../eas/EasApiClient';
 import { EasDataProvider } from '../../eas/EasDataProvider';
-import { EasSession } from '../../eas/EasSession';
+import { EasCampus, EasSession } from '../../eas/EasSession';
 import { EmptyClassroomDisplay } from '../../eas/classroom/EmptyClassroomDisplay';
 import { EasAcademicCalendar } from '../../eas/data/EasAcademicCalendar';
 import { ShenzhenSelectionPool } from '../../eas/data/ShenzhenCourseCatalog';
 import { ShenzhenPlanTerm } from '../../eas/data/ShenzhenLocalPlan';
-import { PLAN_DAYS, PLAN_LABELS, PlanConflict, planMeeting, ShenzhenCoursePlan } from '../../eas/data/ShenzhenCoursePlan';
+import {
+  PLAN_DAYS, PLAN_LABELS, PlanConflict, planCourseCopy, planMeeting, ShenzhenCoursePlan
+} from '../../eas/data/ShenzhenCoursePlan';
 import { ShenzhenPlanStore } from '../../eas/data/ShenzhenPlanStore';
+import { SelectionGroup, selectionGroups } from '../../eas/data/ShenzhenSelectionList';
 import { ShenzhenSelectedCourse } from '../../eas/data/ShenzhenWebTimetableParser';
 import { EasTermItem } from '../../eas/model/EasModels';
 import { CourseModeSegment } from './CourseModeSegment';
@@ -34,6 +37,7 @@ export struct ShenzhenSimulationPanel {
   start: number = 0;
   schedule: EasTimePeriodInDay[] = [];
   selected: ShenzhenSelectedCourse[] = [];
+  pendingCourses: ShenzhenSelectedCourse[] = [];
   pools: ShenzhenSelectionPool[] = [];
   localTerms: ShenzhenPlanTerm[] = [];
   localIndex: number = 0;
@@ -139,17 +143,33 @@ export struct ShenzhenSimulationPanel {
   }
 
   private async replacePlan(rows: ShenzhenSelectedCourse[], title: string): Promise<void> {
-    if (this.busy) return;
-    if (this.current().preview.courses.length) {
+    if (this.busy || !this.active || !this.visible || !this.current()) return;
+    const index = this.planIndex;
+    const original = this.current();
+    if (original.preview.courses.length) {
       try {
         const choice = await this.getUIContext().getPromptAction().showDialog({
-          title: title, message: '将替换' + PLAN_LABELS[this.planIndex] + ' 的本地试排内容。',
+          title: title, message: '将替换' + PLAN_LABELS[index] + ' 的本地试排内容。',
           buttons: [{ text: '取消', color: $r('app.color.hita_text_secondary') }, { text: '继续', color: HitaColors.primary }]
         });
-        if (choice.index !== 1) return;
+        if (choice.index !== 1 || this.planIndex !== index || this.current() !== original) return;
       } catch (_) { return; }
     }
     await this.change(rows);
+  }
+
+  private canUseSelectionList(): boolean {
+    return this.session.campus === EasCampus.SHENZHEN && !this.session.demoMode &&
+      !this.localTerms.length && !this.selectedUnavailable && this.pendingCourses.length > 0;
+  }
+
+  private async useSelectionList(): Promise<void> {
+    if (!this.canUseSelectionList()) return;
+    const courses = new Map<string, ShenzhenSelectedCourse>();
+    for (const course of this.selected.concat(this.pendingCourses)) {
+      if (course.key && !courses.has(course.key)) courses.set(course.key, course);
+    }
+    if (courses.size) await this.replacePlan(Array.from(courses.values()), '从选课清单试排');
   }
 
   private async add(course: ShenzhenSelectedCourse): Promise<void> {
@@ -185,9 +205,16 @@ export struct ShenzhenSimulationPanel {
     this.hint = '';
   }
 
+  private canBrowseCatalog(): boolean {
+    return this.session.campus === EasCampus.SHENZHEN && !this.session.demoMode &&
+      !this.session.loginExpired && this.session.isLogin();
+  }
+
   private openCatalog(course?: ShenzhenSelectedCourse): void {
+    if (!this.canBrowseCatalog() || !this.active || !this.visible) return;
     this.resetSearch();
-    this.poolIndex = 0;
+    const matching = this.pools.findIndex(item => item.name === course?.selectionModeName);
+    this.poolIndex = Math.max(0, matching);
     this.query = course?.code || course?.name || '';
     this.replacing = course?.key || '';
     this.view = 'catalog';
@@ -195,20 +222,27 @@ export struct ShenzhenSimulationPanel {
   }
 
   private async search(more: boolean = false): Promise<void> {
-    if (this.searching || !this.visible || this.view !== 'catalog') return;
+    if (!this.canBrowseCatalog() || !this.active || this.searching || !this.visible || this.view !== 'catalog') return;
     if (!more) this.resetSearch();
     const id = ++this.searchId;
-    const active = (): boolean => this.active && this.visible && this.searchId === id;
+    const active = (): boolean => this.active && this.visible && this.searchId === id && this.canBrowseCatalog();
     this.searching = true;
     this.hint = '';
     try {
       const provider = new EasDataProvider(new EasApiClient());
+      const pool = this.pools[this.poolIndex];
       const data = await provider.getShenzhenCatalog(this.session, this.term, this.query, this.page + 1,
-        this.pools[this.poolIndex - 1]?.code || '', active);
+        pool?.code || '', active);
       if (!active()) return;
       const rows = this.results.slice();
       const seen = new Set<string>(rows.map(item => item.key));
-      for (const course of data.courses) if (!seen.has(course.key)) rows.push(course);
+      for (const course of data.courses) {
+        if (seen.has(course.key)) continue;
+        seen.add(course.key);
+        const copy = planCourseCopy(course);
+        if (!copy.selectionModeName && pool) copy.selectionModeName = pool.name;
+        rows.push(copy);
+      }
       this.hasMore = data.more && rows.length > this.results.length;
       this.results = rows;
       this.page++;
@@ -216,7 +250,7 @@ export struct ShenzhenSimulationPanel {
     } catch (_) {
       if (active()) this.hint = '暂时无法获取教学班，可重试或手动添加';
     } finally {
-      if (active()) this.searching = false;
+      if (this.active && this.searchId === id) this.searching = false;
     }
   }
 
@@ -259,18 +293,23 @@ export struct ShenzhenSimulationPanel {
   private async options(course: ShenzhenSelectedCourse): Promise<void> {
     if (this.busy) return;
     try {
+      const browse = this.canBrowseCatalog();
       const choice = await this.getUIContext().getPromptAction().showActionMenu({
         title: course.name,
-        buttons: [
+        buttons: browse ? [
           { text: '查询其他班', color: HitaColors.primary },
+          { text: '手动换班', color: HitaColors.primary },
+          { text: '从方案移除', color: HitaColors.error }
+        ] : [
           { text: '手动换班', color: HitaColors.primary },
           { text: '从方案移除', color: HitaColors.error }
         ]
       });
       if (!this.active || !this.visible) return;
-      if (choice.index === 0) this.openCatalog(course);
-      else if (choice.index === 1) this.manual(course);
-      else if (choice.index === 2) await this.change(this.current().preview.courses.filter(item => item.key !== course.key));
+      const action = browse ? choice.index : choice.index + 1;
+      if (action === 0) this.openCatalog(course);
+      else if (action === 1) this.manual(course);
+      else if (action === 2) await this.change(this.current().preview.courses.filter(item => item.key !== course.key));
     } catch (_) {}
   }
 
@@ -405,6 +444,27 @@ export struct ShenzhenSimulationPanel {
   }
 
   @Builder
+  private courseGroupHeader(group: SelectionGroup) {
+    Text(group.name + ' · ' + group.courses.length.toString() + ' 门')
+      .fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
+      .width('100%').padding({ bottom: HitaDesign.spaceXs })
+  }
+
+  @Builder
+  private groupedCourses(catalog: boolean) {
+    ForEach(selectionGroups(catalog ? this.results : this.current().preview.courses, '其他课程'), (group: SelectionGroup) => {
+      ListItemGroup({ header: this.courseGroupHeader(group), space: HitaDesign.gap }) {
+        ForEach(group.courses, (course: ShenzhenSelectedCourse) => {
+          ListItem() {
+            this.courseRow(course, catalog)
+          }
+        }, (course: ShenzhenSelectedCourse) => course.key)
+      }
+    }, (group: SelectionGroup) => (catalog ? this.searchId.toString() : this.current().preview.table.id) +
+      ':' + group.name)
+  }
+
+  @Builder
   private planContent() {
     if (this.localTerms.length) {
       Select(this.localTerms.map((item: ShenzhenPlanTerm): SelectOption => ({
@@ -430,16 +490,20 @@ export struct ShenzhenSimulationPanel {
       }
       ListItem() {
         Row({ space: HitaDesign.spaceXs }) {
-          HitaButton({ label: '查教学班', disabled: this.busy, onTap: () => this.openCatalog() }).layoutWeight(1)
+          if (this.canBrowseCatalog()) {
+            HitaButton({ label: '查教学班', disabled: this.busy, onTap: () => this.openCatalog() }).layoutWeight(1)
+          }
           HitaButton({ label: '手动添加', variant: HitaButtonVariant.SECONDARY, disabled: this.busy,
             onTap: () => this.manual() }).layoutWeight(1)
         }.width('100%')
       }
-      ForEach(this.current().preview.courses, (course: ShenzhenSelectedCourse) => {
+      if (this.canUseSelectionList()) {
         ListItem() {
-          this.courseRow(course, false)
+          HitaButton({ label: '从选课清单试排', variant: HitaButtonVariant.SECONDARY, disabled: this.busy,
+            onTap: () => { void this.useSelectionList(); } })
         }
-      }, (course: ShenzhenSelectedCourse) => this.planIndex.toString() + JSON.stringify(course))
+      }
+      this.groupedCourses(false)
       ListItem() {
         Row({ space: HitaDesign.spaceXs }) {
           if (this.selected.length) {
@@ -461,9 +525,10 @@ export struct ShenzhenSimulationPanel {
   private catalog() {
     Column({ space: HitaDesign.spaceXs }) {
       if (this.pools.length) {
-        Select([{ value: '全校课表' } as SelectOption].concat(this.pools.map((pool: ShenzhenSelectionPool): SelectOption =>
-          ({ value: pool.name }))))
-          .selected(this.poolIndex).value(this.pools[this.poolIndex - 1]?.name || '全校课表').width('100%')
+        Select(this.pools.map((pool: ShenzhenSelectionPool): SelectOption =>
+          ({ value: pool.name })).concat([{ value: '全校课表' } as SelectOption]))
+          .selected(this.poolIndex).value(this.pools[this.poolIndex]?.name || '全校课表').width('100%')
+          .accessibilityText('课程分类')
           .onSelect((index: number) => { this.poolIndex = index; this.resetSearch(); void this.search(); })
       }
       Row({ space: HitaDesign.spaceXs }) {
@@ -477,11 +542,7 @@ export struct ShenzhenSimulationPanel {
         Text(this.hint).fontSize(HitaDesign.caption).fontColor(HitaColors.onSurfaceVariant)
       }
       List({ space: HitaDesign.gap }) {
-        ForEach(this.results, (course: ShenzhenSelectedCourse) => {
-          ListItem() {
-            this.courseRow(course, true)
-          }
-        }, (course: ShenzhenSelectedCourse) => course.key)
+        this.groupedCourses(true)
         if (this.searching) {
           ListItem() {
             Row() {

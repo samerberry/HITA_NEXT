@@ -13,6 +13,10 @@ export function planCourseCopy(course: ShenzhenSelectedCourse): ShenzhenSelected
   next.teacher = course.teacher;
   next.code = course.code;
   next.section = course.section || '';
+  // 试排只保留展示分类。提交所需的凭据和开放状态只在实时选课页面使用。
+  next.categoryName = course.categoryName || '';
+  next.natureName = course.natureName || '';
+  next.selectionModeName = course.selectionModeName || '';
   next.credits = course.credits;
   next.lines = course.lines.slice();
   return next;
@@ -22,6 +26,9 @@ export function planCourseValid(course: ShenzhenSelectedCourse): boolean {
   return !!course && typeof course.key === 'string' && !!course.key && typeof course.name === 'string' &&
     !!course.name.trim() && typeof course.teacher === 'string' && typeof course.code === 'string' &&
     typeof course.section === 'string' && Number.isFinite(course.credits) && course.credits >= 0 &&
+    (course.categoryName === undefined || typeof course.categoryName === 'string') &&
+    (course.natureName === undefined || typeof course.natureName === 'string') &&
+    (course.selectionModeName === undefined || typeof course.selectionModeName === 'string') &&
     Array.isArray(course.lines) && course.lines.every((line: string) => typeof line === 'string');
 }
 

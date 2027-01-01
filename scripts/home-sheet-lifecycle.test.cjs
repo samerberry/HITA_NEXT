@@ -591,7 +591,7 @@ test('saving from the importer blocks every dismissal path and a drag springs ba
   assert.equal(page.canOpenSheet(), true);
 });
 
-test('standalone import uses the saved table and preserves the form when returning from either tool', async () => {
+test('standalone import uses the saved table, preserves the form on experiment return and never opens selection', async () => {
   const root = path.resolve(__dirname, '../entry/src/main/ets');
   const panel = fs.readFileSync(path.join(root, 'feature/timetable/views/ImportTimetablePanel.ets'), 'utf8');
   const route = fs.readFileSync(path.join(root, 'pages/ImportTimetablePage.ets'), 'utf8');
@@ -609,38 +609,39 @@ test('standalone import uses the saved table and preserves the form when returni
     RdbHelper: { getInstance: () => ({ init() {}, getTimetableById: () => undefined }) },
     isBenbuGraduate: () => false, EasApiClient: class {},
     EasDataProvider: class { async getAllTerms() { throw Error('term service unavailable'); } },
-    EasUserMessages: { fromError: message => message },
-    ShenzhenSelectionPreview: { canPreview: () => true }
+    EasUserMessages: { fromError: message => message }
   };
   const [view, page] = new Function(...Object.keys(mocks), js + '; return [new Panel(), new Route()];')(
     ...Object.values(mocks));
   const busy = [];
-  Object.assign(view, { visible: true, importing: false, subview: '', presentedAsSheet: false, terms: [],
+  Object.assign(view, { visible: true, importing: false, showingExperiments: false, presentedAsSheet: false, terms: [],
     selectedTermIndex: -1, closeTimer: -1, getUIContext: () => ({ getHostContext: () => ({}) }),
     onBusy: value => busy.push(value), onBackReady: handler => { page.importPanelBack = handler; } });
   await view.aboutToAppear();
   assert.equal(view.error, 'term service unavailable');
   assert.equal(view.timetableId, 'saved');
-  view.openSubview();
-  assert.equal(view.subview, 'experiments', 'no term or calendar required');
+  view.openExperiments();
+  assert.equal(view.showingExperiments, true, 'no term or calendar required');
   view.setBusy(true);
   assert.equal(page.onBackPress(), true);
-  assert.equal(view.subview, 'experiments');
+  assert.equal(view.showingExperiments, true);
   view.setBusy(false);
   assert.deepEqual(busy, [true, false]);
   assert.equal(page.onBackPress(), true);
-  assert.equal(view.subview, '');
-  session.campus = 'SHENZHEN';
+  assert.equal(view.showingExperiments, false);
   const term = {}, schedule = [{ from: '08:30' }], startTime = Date.now() + 20 * 86400000;
   Object.assign(view, { terms: [term], selectedTermIndex: 0, startTime, schedule, mergeIntoCurrent: true });
-  view.openSubview();
-  assert.equal(view.subview, 'selection');
+  view.openExperiments();
+  assert.equal(view.showingExperiments, true);
   assert.equal(page.onBackPress(), true);
-  assert.equal(view.subview, '');
+  assert.equal(view.showingExperiments, false);
   assert.equal(view.selectedTerm(), term);
   assert.equal(view.schedule, schedule);
   assert.equal(view.startTime, startTime);
   assert.equal(view.mergeIntoCurrent, true);
+  session.campus = 'SHENZHEN';
+  view.openExperiments();
+  assert.equal(view.showingExperiments, false);
   assert.equal(page.onBackPress(), false);
 });
 

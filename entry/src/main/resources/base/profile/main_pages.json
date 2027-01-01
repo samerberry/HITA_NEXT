@@ -17,6 +17,7 @@
     "pages/PrivacyPolicyPage",
     "pages/ScorePage",
     "pages/TeachingEvaluationPage",
+    "pages/CourseSelectionPage",
     "pages/CreditPage",
     "pages/EmptyClassroomPage",
     "pages/VenueBorrowingPage",

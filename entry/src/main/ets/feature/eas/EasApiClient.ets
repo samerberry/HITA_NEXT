@@ -64,6 +64,8 @@ export class EasApiClientOptions {
   /** 是否跟随重定向（http 模块默认跟随，保留开关以便抓包期关闭）。 */
   followRedirects: boolean = true;
   shenzhenReadOnly: boolean = false;
+  /** 非幂等请求在等待会话读取期间可能被用户取消，发包前做最后一次同步校验。 */
+  authorizeShenzhenWrite?: () => boolean;
   weihaiRefererPath: string = '';
 }
 
@@ -175,6 +177,9 @@ export class EasApiClient {
       const useCache: boolean = options.useCache && i === 0;
       // 深圳的登录重定向必须在首跳识别，携带教务 Cookie 的请求只继续跟随同源跳转。
       const gatewayChecked: boolean = session.campus === EasCampus.SHENZHEN;
+      if (options.authorizeShenzhenWrite && (!gatewayChecked || canRetry || !options.authorizeShenzhenWrite())) {
+        throw new Error('本次教务操作已取消');
+      }
       let resp: EasApiResponse = await EasApiClient.doHttp(url, options.method, header, options.body,
         options.timeoutMs, useCache, options.followRedirects && !gatewayChecked && !directWeihai);
       if (gatewayChecked && resp.statusCode >= 300 && resp.statusCode < 400) {

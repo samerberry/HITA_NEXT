@@ -18,7 +18,6 @@ import { EasApiClient } from '../../eas/EasApiClient';
 import { EasCampus, EasSession } from '../../eas/EasSession';
 import { EasSessionStore } from '../../eas/EasSessionStore';
 import { EasDataProvider } from '../../eas/EasDataProvider';
-import { ShenzhenSelectionPreview } from '../../eas/data/ShenzhenSelectionPreview';
 import { isWeihaiGraduate } from '../../eas/data/WeihaiGraduateTimetable';
 import { BenbuGcourseBridgeNeededError, BenbuGraduateData, isBenbuGraduate } from '../../eas/data/BenbuGraduateData';
 import { EasCampusUrls, EasUserAgent } from '../../eas/webLogin/EasWebLoginConfig';
@@ -28,7 +27,6 @@ import { EasUserMessages } from '../../eas/EasUserMessages';
 import { EasImportResult, EasReimportConfirm, EasTermStartResult, EasTimetableImporter } from '../../eas/EasTimetableImporter';
 import { TimetableConflict } from '../data/TimetableUpdateDiff';
 import { TimetableUpdateDialog } from './TimetableUpdateDialog';
-import { ShenzhenSelectionPanel } from './ShenzhenSelectionPanel';
 import { WeihaiPhysicsPanel } from './WeihaiPhysicsPanel';
 import { EasCourseItem, EasTermItem } from '../../eas/model/EasModels';
 import { EasTimeInDay, EasTimePeriodInDay, EasTimetable } from '../../../common/model/timetable/TimetableModels';
@@ -69,9 +67,7 @@ export struct ImportTimetablePanel {
   onClose: () => void = () => {};
   onImported: () => void = () => {};
   onSynced: () => void = () => {};
-  @State private subview: string = '';
-  private selectionBack: (() => boolean) | undefined = undefined;
-  private simulationHint: EasTermItem | undefined = undefined;
+  @State private showingExperiments: boolean = false;
   @State terms: EasTermItem[] = [];
   @State selectedTermIndex: number = -1;
   @State startTime: number = 0;
@@ -268,24 +264,9 @@ export struct ImportTimetablePanel {
     return session?.campus === EasCampus.WEIHAI && !session.demoMode && session.getStudentType() === '1';
   }
 
-  private canPreviewSelection(): boolean {
-    const session = this.session;
-    return session?.campus === EasCampus.SHENZHEN && !session.demoMode && !this.loading && !this.detailsLoading &&
-      this.selectedTerm() !== undefined && ShenzhenSelectionPreview.canPreview(this.startTime);
-  }
-
-  private canSimulateSelection(): boolean {
-    return this.session?.campus === EasCampus.SHENZHEN && !this.session.demoMode && !this.canPreviewSelection();
-  }
-
-  private openSubview(): void {
-    if (!this.visible || this.importing || this.closeTimer >= 0 || this.subview) return;
-    if (this.canImportExperiments()) this.subview = 'experiments';
-    else if (this.canPreviewSelection()) this.subview = 'selection';
-    else if (this.canSimulateSelection()) {
-      this.simulationHint = this.loading ? undefined : this.selectedTerm();
-      this.subview = 'simulation';
-    }
+  private openExperiments(): void {
+    if (!this.visible || this.importing || this.closeTimer >= 0 || !this.canImportExperiments()) return;
+    this.showingExperiments = true;
   }
 
   private setBusy(busy: boolean): void {
@@ -296,10 +277,8 @@ export struct ImportTimetablePanel {
 
   private handleBack(): boolean {
     if (!this.visible || this.importing) return true;
-    if (this.subview) {
-      if (this.selectionBack?.()) return true;
-      this.selectionBack = undefined;
-      this.subview = '';
+    if (this.showingExperiments) {
+      this.showingExperiments = false;
       return true;
     }
     if (this.webBridgeActive) {
@@ -791,29 +770,10 @@ export struct ImportTimetablePanel {
 
   build() {
     Stack({ alignContent: Alignment.Top }) {
-      if (this.subview === 'experiments') {
+      if (this.showingExperiments) {
         WeihaiPhysicsPanel({
           visible: this.visible,
           timetableId: this.timetableId,
-          onBusy: (busy: boolean) => this.setBusy(busy),
-          onClose: () => { this.handleBack(); },
-          onSynced: () => this.onSynced()
-        }).width('100%').height('100%');
-      } else if (this.subview === 'simulation') {
-        ShenzhenSelectionPanel({
-          simulationOnly: true, visible: this.visible, timetableId: this.timetableId,
-          selectedTerm: this.simulationHint,
-          onBackReady: (handler: () => boolean) => { this.selectionBack = handler; },
-          onClose: () => { this.handleBack(); }
-        }).width('100%').height('100%');
-      } else if (this.subview === 'selection') {
-        ShenzhenSelectionPanel({
-          onBackReady: (handler: () => boolean) => { this.selectionBack = handler; },
-          visible: this.visible,
-          timetableId: this.timetableId,
-          selectedTerm: this.selectedTerm(),
-          selectedStartTime: this.startTime,
-          selectedSchedule: this.schedule,
           onBusy: (busy: boolean) => this.setBusy(busy),
           onClose: () => { this.handleBack(); },
           onSynced: () => this.onSynced()
@@ -983,17 +943,7 @@ export struct ImportTimetablePanel {
             if (this.canImportExperiments()) {
               HeaderActionButton({ label: '导入实验', disabled: this.importing,
                 materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(),
-                onTap: () => this.openSubview() })
-                .margin({ left: HitaDesign.spaceXs });
-            } else if (this.canPreviewSelection()) {
-              HeaderActionButton({ label: '选课预览', disabled: this.importing,
-                materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(),
-                onTap: () => this.openSubview() })
-                .margin({ left: HitaDesign.spaceXs });
-            } else if (this.canSimulateSelection()) {
-              HeaderActionButton({ label: '选课模拟', disabled: this.importing,
-                materialEnabled: !this.presentedAsSheet || CompatibleSheetMaterial.isEnabled(),
-                onTap: () => this.openSubview() })
+                onTap: () => this.openExperiments() })
                 .margin({ left: HitaDesign.spaceXs });
             }
             HeaderActionButton({ label: this.importing ? '导入中' : this.detailsLoading ? '读取中' : '导入',

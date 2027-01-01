@@ -1,14 +1,29 @@
-import { ShenzhenSelectedCourse } from './ShenzhenWebTimetableParser';
+import {
+  applyShenzhenAvailability, applyShenzhenCourseMetadata, ShenzhenSelectedCourse, ShenzhenSelectionAvailability
+} from './ShenzhenWebTimetableParser';
 import { EasTermItem } from '../model/EasModels';
 
-export class ShenzhenSelectionPool {
+export class ShenzhenSelectionPool extends ShenzhenSelectionAvailability {
   code: string = '';
   name: string = '';
+}
+
+export class ShenzhenCatalogFilters {
+  colleges: ShenzhenSelectionPool[] = [];
+  campuses: ShenzhenSelectionPool[] = [];
+}
+
+export class ShenzhenCatalogQuery {
+  collegeID: string = '';
+  campusID: string = '';
+  categoryID: string = '';
 }
 
 export class ShenzhenCatalogPage {
   courses: ShenzhenSelectedCourse[] = [];
   more: boolean = false;
+  total: number = -1;
+  availability: ShenzhenSelectionAvailability = new ShenzhenSelectionAvailability();
 }
 
 function record(value: Object | undefined): Record<string, Object> | undefined {
@@ -21,7 +36,7 @@ function field(row: Record<string, Object>, keys: string[]): string {
     const value = row[key] ?? row[key.toUpperCase()];
     if (typeof value !== 'string' && typeof value !== 'number') continue;
     const text = String(value).trim();
-    if (text && text !== 'null') return text;
+    if (text && text.toLowerCase() !== 'null') return text;
   }
   return '';
 }
@@ -29,6 +44,81 @@ function field(row: Record<string, Object>, keys: string[]): string {
 function plain(text: string): string {
   return text.replace(/<\/?(?:li|p|br)\b[^>]*>/gi, '\n').replace(/<[^>]+>/g, '')
     .replace(/&nbsp;|&#160;/gi, ' ').replace(/&amp;/gi, '&').trim();
+}
+
+function queryRoot(body: string): Record<string, Object> {
+  const root = record(JSON.parse(body) as Object);
+  const data = record(root?.['content']) ?? record(root?.['data']);
+  if (!root || root['success'] === false || String(root['jg']) === '-1' ||
+    data?.['success'] === false || String(data?.['jg']) === '-1') throw new Error('教学班查询失败');
+  return root;
+}
+
+function filterRows(value: Object, keys: string[]): Object[] {
+  if (Array.isArray(value)) return value as Object[];
+  const data = record(value);
+  if (!data || data['success'] === false) return [];
+  let wrapped = false;
+  for (const key of ['content', 'data', 'list', 'rows', 'records', 'result',
+    'kkyxList', 'yxList', 'xiaoquList', 'campusList']) {
+    if (data[key] === undefined) continue;
+    wrapped = true;
+    const rows = filterRows(data[key], keys);
+    if (rows.length) return rows;
+  }
+  return !wrapped && field(data, keys) ? [data] : [];
+}
+
+function modeCode(row: Record<string, Object>): string {
+  return field(row, ['xkfsdm', 'dm', 'code', 'id']);
+}
+
+/** 先取当前响应的选课方式列表。只有列表缺失时，才使用当前选课规则。 */
+function poolRows(layers: Record<string, Object>[]): Record<string, Object>[] {
+  const rows: Record<string, Object>[] = [];
+  for (const layer of layers) {
+    for (const key of ['xkfsList', 'xkgzList', 'xkgzszList', 'selectionModes']) {
+      const list = layer[key];
+      if (!Array.isArray(list)) continue;
+      for (const item of list as Object[]) {
+        const row = record(item);
+        if (row && modeCode(row)) rows.push(row);
+      }
+      if (rows.length) return rows;
+    }
+  }
+  for (const layer of layers) {
+    const rule = record(layer['xkgzszOne']);
+    if (rule && modeCode(rule)) return [rule];
+  }
+  return rows;
+}
+
+class SelectionRules {
+  private layers: Record<string, Object>[] = [];
+  rows: Record<string, Object>[] = [];
+
+  constructor(root: Record<string, Object>) {
+    const data = record(root['content']) ?? record(root['data']);
+    const page = record(data?.['xsxkPage']) ?? record(root['xsxkPage']);
+    this.layers.push(root);
+    if (data) this.layers.push(data);
+    if (page) this.layers.push(page);
+    this.rows = poolRows(this.layers);
+  }
+
+  apply(state: ShenzhenSelectionAvailability, code: string): string {
+    const row = this.rows.find(item => modeCode(item) === code);
+    for (const layer of this.layers) applyShenzhenAvailability(state, layer);
+    if (row) applyShenzhenAvailability(state, row);
+    for (const layer of this.layers) {
+      const rule = record(layer['xkgzszOne']);
+      if (rule && (!field(rule, ['xkfsdm']) || field(rule, ['xkfsdm']) === code)) {
+        applyShenzhenAvailability(state, rule);
+      }
+    }
+    return row ? field(row, ['xkfsmc', 'mc', 'name']) : '';
+  }
 }
 
 function weekday(value: string): string {
@@ -84,21 +174,37 @@ export class ShenzhenCourseCatalog {
   static readonly pageSize: number = 20;
 
   static pools(body: string): ShenzhenSelectionPool[] {
-    const root = record(JSON.parse(body) as Object);
-    if (!root) return [];
-    const payload = record(root['content']) ?? record(root['data']) ?? root;
-    const rows = payload['xkgzszList'] ?? root['xkgzszList'];
-    if (!Array.isArray(rows)) return [];
+    const rules = new SelectionRules(queryRoot(body));
     const pools: ShenzhenSelectionPool[] = [];
-    for (const item of rows as Object[]) {
-      const row = record(item);
-      if (!row) continue;
+    for (const row of rules.rows) {
       const pool = new ShenzhenSelectionPool();
-      pool.code = field(row, ['xkfsdm']);
-      pool.name = field(row, ['xkfsmc']) || pool.code;
-      if (pool.code && pool.code !== 'yixuan' && !pools.some(value => value.code === pool.code)) pools.push(pool);
+      pool.code = modeCode(row);
+      if (pool.code.toLowerCase() === 'yixuan' || pools.some(value => value.code === pool.code)) continue;
+      pool.name = rules.apply(pool, pool.code) || pool.code;
+      pools.push(pool);
     }
     return pools;
+  }
+
+  static availability(body: string, poolCode: string): ShenzhenSelectionAvailability {
+    const result = new ShenzhenSelectionAvailability();
+    new SelectionRules(queryRoot(body)).apply(result, poolCode);
+    return result;
+  }
+
+  static filterOptions(body: string, campus: boolean): ShenzhenSelectionPool[] {
+    const codes = campus ? ['dm', 'xiaoqu', 'id', 'code'] : ['dm', 'id', 'yxdm', 'kkyx', 'code'];
+    const names = campus ? ['mc', 'xiaoqumc', 'name'] : ['mc', 'name', 'yxmc', 'kkyxmc'];
+    const options: ShenzhenSelectionPool[] = [];
+    for (const item of filterRows(JSON.parse(body) as Object, codes)) {
+      const row = record(item);
+      if (!row) continue;
+      const option = new ShenzhenSelectionPool();
+      option.code = field(row, codes);
+      option.name = field(row, names) || option.code;
+      if (option.code && !options.some(value => value.code === option.code)) options.push(option);
+    }
+    return options;
   }
 
   static schoolForm(term: EasTermItem, studentType: string, keyword: string, page: number): string {
@@ -112,30 +218,51 @@ export class ShenzhenCourseCatalog {
     return fields.join('&');
   }
 
-  static parse(body: string, school: boolean, page: number): ShenzhenCatalogPage {
-    const root = record(JSON.parse(body) as Object);
-    if (!root || root['success'] === false || String(root['jg']) === '-1') throw new Error('教学班查询失败');
+  static parse(body: string, school: boolean, page: number, pool: string = '', initialized: string = ''): ShenzhenCatalogPage {
+    const root = queryRoot(body);
     const data = record(root['content']) ?? record(root['data']) ?? root;
-    const source = data[school ? 'rwList' : 'kxrwList'];
+    const source = (school ? undefined : data['kxrwList'] ?? root['kxrwList']) ?? data['rwList'] ?? root['rwList'];
+    if (!source && (data['yxkcList'] || root['yxkcList'])) throw new Error('未读取到教学班列表');
     const wrapper = record(source) ?? data;
     const rows = Array.isArray(source) ? source : wrapper['list'] ?? wrapper['rows'] ?? wrapper['records'];
     if (!Array.isArray(rows)) throw new Error('未读取到教学班列表');
     const result = new ShenzhenCatalogPage();
-    const total = field(wrapper, ['total']) || field(root, ['total']);
+    const counts = ['total', 'totalCount'];
+    const total = field(wrapper, counts) || field(data, counts) || field(root, counts);
+    if (/^\d+$/.test(total)) result.total = Number(total);
     const size = Number(field(wrapper, ['pageSize'])) || ShenzhenCourseCatalog.pageSize;
-    result.more = rows.length > 0 && (total ? page * size < Number(total) : rows.length >= size);
+    result.more = rows.length > 0 && (result.total >= 0 ? page * size < result.total : rows.length >= size);
+    const initRules = !school && initialized ? new SelectionRules(queryRoot(initialized)) : undefined;
+    const rules = school ? undefined : new SelectionRules(root);
+    const initName = initRules?.apply(result.availability, pool);
+    const modeName = rules?.apply(result.availability, pool) || initName || '';
     const seen = new Set<string>();
     for (const item of rows as Object[]) {
       const row = record(item);
       if (!row) continue;
       const course = new ShenzhenSelectedCourse();
-      course.name = field(row, ['kcmc', 'rwmc']);
+      course.name = field(row, school ? ['kcmc', 'rwmc'] : ['kcmc']);
       course.code = field(row, ['kcdm']);
       course.teacher = field(row, ['dgjsmc', 'jsmc', 'skjs']);
       course.lines = meetings(row, school);
       course.section = field(row, ['bjh', 'rwbh', 'jxbh', 'dgbjmc']);
-      course.key = field(row, ['rwh', 'rwid', 'id']) ||
-        JSON.stringify([course.code, course.name, course.teacher, course.section, course.lines.join(';')]);
+      course.key = field(row, ['rwh']);
+      if (school) {
+        course.key = course.key || field(row, ['rwid']) ||
+          JSON.stringify([course.code, course.name, course.teacher, course.section, course.lines.join(';')]);
+      } else {
+        // 只接受本次所选方式下的任务。id 用于选课，rwh 用于已选核对，两者不能互换。
+        const mode = field(row, ['xkfsdm', 'selectionModeID']) || pool;
+        if (!course.key || (pool && pool !== mode)) continue;
+        initRules?.apply(course, mode);
+        rules?.apply(course, mode);
+        if (pool && pool.toLowerCase() !== 'yixuan') {
+          course.selectionRequestID = field(row, ['id']);
+          course.selectionModeID = mode;
+        }
+      }
+      applyShenzhenCourseMetadata(course, row);
+      if (!course.selectionModeName) course.selectionModeName = modeName;
       const credits = Number(field(row, ['xf']));
       course.credits = Number.isFinite(credits) && credits > 0 ? credits : 0;
       if (!course.name || seen.has(course.key)) continue;

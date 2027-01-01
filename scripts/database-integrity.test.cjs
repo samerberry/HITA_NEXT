@@ -777,7 +777,7 @@ test('Shenzhen future import never falls back to preview or modifies a previousl
     assert.equal(selections, 0);
     const unavailable = await run();
     assert.equal(unavailable.success, false);
-    assert.equal(unavailable.message, '课表为空，未导入。可点右上角“选课预览”查看已选课程');
+    assert.equal(unavailable.message, '课表为空，未导入。可在“更多”里的“选课”查看已选课程');
     assert.equal(selections, 0);
     assert.equal((await f.db.getTimetables()).length, 0);
     const { ShenzhenSelectionPreview } = load('feature/eas/data/ShenzhenSelectionPreview.ets');

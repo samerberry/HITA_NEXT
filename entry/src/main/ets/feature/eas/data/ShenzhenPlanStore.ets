@@ -6,6 +6,9 @@ import { EasTermItem } from '../model/EasModels';
 import { PLAN_LABELS, planCourseCopy, planCourseValid } from './ShenzhenCoursePlan';
 import { ShenzhenSelectedCourse } from './ShenzhenWebTimetableParser';
 
+const PLAN_FIELDS: string[] = ['key', 'name', 'code', 'section', 'teacher', 'credits', 'lines',
+  'categoryName', 'selectionModeName', 'natureName'];
+
 /** 独立的本机试排区。每个方案独立写入，清空方案与从未试排可区分。 */
 export class ShenzhenPlanStore {
   private store: preferences.Preferences | undefined = undefined;
@@ -51,7 +54,7 @@ export class ShenzhenPlanStore {
   async write(index: number, courses: ShenzhenSelectedCourse[]): Promise<void> {
     if (!this.store || !this.prefix || !PLAN_LABELS[index]) throw new Error('暂时无法保存方案');
     const rows: string[] = ['v1'];
-    for (const course of courses) rows.push(JSON.stringify(planCourseCopy(course)));
+    for (const course of courses) rows.push(JSON.stringify(planCourseCopy(course), PLAN_FIELDS));
     try {
       await this.store.put(this.prefix + '-' + index.toString(), rows);
       await this.store.flush();

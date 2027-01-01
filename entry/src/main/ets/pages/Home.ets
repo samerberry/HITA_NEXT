@@ -5035,6 +5035,12 @@ struct Home {
             subtitle: '查询成绩、分数分布与学期趋势', divider: true, onTap: () => {
               this.openAcademicPanel(2);
             } });
+          HitaListRow({ symbol: $r('sys.symbol.course'),
+            title: this.sessionInfo?.campus === EasCampus.SHENZHEN ? '选课' : '查看已选课程',
+            subtitle: this.sessionInfo?.campus === EasCampus.SHENZHEN && !this.sessionInfo?.demoMode ?
+              '分类选课、模拟排课与已选课程' : '查看下学期已选课程与周表', divider: true, onTap: () => {
+              this.getUIContext().getRouter().pushUrl({ url: 'pages/CourseSelectionPage' });
+            } });
           HitaListRow({ symbol: $r('sys.symbol.graduationcap'), title: '学分查询',
             subtitle: '培养方案完成度与分类学分统计', divider: true, onTap: () => {
               this.openAcademicPanel(3);
