@@ -29,7 +29,7 @@ const home = fs.readFileSync(path.join(root, 'pages/Home.ets'), 'utf8');
 test('今日不设置添加日程或安排自习按钮，时间表加号菜单提供两个入口', () => {
   const today = home.slice(home.indexOf('  tabToday() {'), home.indexOf('  tabTimetable() {'));
   assert.doesNotMatch(today, /添加日程|安排自习|openAcademicPanel\(9\)/);
-  assert.match(home, /value: '添加日程'.*\n\s*\{ value: '安排自习', action: \(\) => this\.openAcademicPanel\(9\)/);
+  assert.match(home, /value: '添加日程'.*\r?\n\s*\{ value: '安排自习', action: \(\) => this\.openAcademicPanel\(9\)/);
 });
 
 // Exercise the actual controllers without requiring ArkUI's view builders in Node.
