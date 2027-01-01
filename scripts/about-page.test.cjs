@@ -109,6 +109,8 @@ test('privacy policy text mirrors the hosted agreement and links to it', () => {
   const text = content.policyIntro().join('\n') + content.policy().map(s => s.items.join('\n')).join('\n');
   assert.match(text, /HITA NEXT 是由 蒋国贤/);
   assert.match(text, /导出至手机日历/);
+  assert.match(text, /小艺查询办事窗口.*按校区检索本机目录.*办公电话/);
+  assert.match(text, /请求打开校园服务页面.*不返回页面内容/);
   assert.match(text, /邮箱：jiangguoxian0313@outlook\.com/);
   assert.doesNotMatch(text, /undefined/, 'empty template fields from the hosted page are not copied');
   const page = read('ets/pages/PrivacyPolicyPage.ets');

@@ -25,6 +25,8 @@
     { "intentName": "LearningOperation", "domain": "hita", "intentVersion": "0.1.0",
       "srcEntry": "./ets/entryability/StudyIntentExecutor.ets", "uiAbility": { "ability": "EntryAbility", "executeMode": ["background"] } },
     { "intentName": "ConfirmLearningOperation", "domain": "hita", "intentVersion": "0.1.0",
-      "srcEntry": "./ets/entryability/StudyIntentExecutor.ets", "uiAbility": { "ability": "EntryAbility", "executeMode": ["foreground"] } }
+      "srcEntry": "./ets/entryability/StudyIntentExecutor.ets", "uiAbility": { "ability": "EntryAbility", "executeMode": ["foreground"] } },
+    { "intentName": "OpenCampusService", "domain": "hita", "intentVersion": "0.1.0",
+      "srcEntry": "./ets/entryability/CampusServiceIntentExecutor.ets", "uiAbility": { "ability": "EntryAbility", "executeMode": ["foreground"] } }
   ]
 }

@@ -1,12 +1,13 @@
 # 小艺校园助手工具
 
-HITA NEXT 应用声明包含 9 个端插件工具，共 55 个输入，其中 14 个在接口中必填。
-2026-12-31，端插件 V9 通过审核。校园助手保留了原有 7 个工具的绑定，新增绑定 `CampusQuery` 和 `PrepareSchedule`，共 9 个工具。
-校园助手已发布开发测试版，有效期为 15 天，尚未提交智能体（Agent）公开上架申请。
-本次测试使用小艺里的“HITA NEXT校园助手（开发中）”及 HITA 底栏“助手”。模型携带最近两轮对话，长期记忆保持关闭。用户追问时仍应重新查工具。
+从 HITA NEXT 1.1.5（101005001）起，客户端支持端插件 V10 的全部 10 个工具，共 56 个输入，其中 15 个在接口中必填。上一构建 101005000 仅包含 9 个工具，缺少办事查询和校园服务跳转。
+校园助手和端插件分别编号。2026-12-31 核对时，校园助手 V1 上线审核通过，含端插件 V8 的 7 个工具。智能体 V2 的申请操作为撤销。端插件 V9 新增的两个工具未随校园助手上线。
+
+同日，资源库端插件 V10 升级审核通过。智能体草稿中原来 7 个 V8 工具和 2 个 V9 工具均已换为 V10，另加 V10 的 `OpenCampusService`。已在开发测试态联调，限测试白名单使用。校园助手正式版未变更。
+模型携带最近两轮对话，长期记忆保持关闭。用户追问时仍应重新查工具。
 
 用户只需说出想做的事，小艺负责选工具、提取参数和衔接工具结果。无需让用户填写内部标识或逐项回答可选问题。
-工具支持查课表、考试、个人日程、自习空档、成绩、学分和空教室，搜索课程、添加单次课程、安排日程或自习，以及查询、添加和完成本地课程作业。已同步的平台作业仅供查询。
+工具支持查课表、考试、个人日程、自习空档、成绩、学分、空教室和办事窗口，搜索课程、添加单次课程、安排日程或自习，以及查询、添加和完成本地课程作业。已同步的平台作业仅供查询。
 修改或删除课程、增删改考试和复习任务操作尚未开放。
 
 ## 自动取值和确认
@@ -20,7 +21,7 @@ HITA NEXT 应用声明包含 9 个端插件工具，共 55 个输入，其中 14
 
 ## 核对与同步
 
-`node scripts/xiaoyi-inputs.cjs CampusQuery` 和 `node scripts/xiaoyi-inputs.cjs PrepareSchedule` 可直接生成端插件“输入参数 → JSON编辑”所需的整组数组。其他工具替换末尾名称即可。仅用于新工具或重新配置输入项，现有工具在线分配的字段 ID 不在生成结果内。可选字段留空，未传值时按应用端默认规则处理。输出区单独配置 `result` 的子项，不能把输入数组贴到输出区。
+`node scripts/xiaoyi-inputs.cjs OpenCampusService` 可直接生成端插件“输入参数 → JSON编辑”所需的整组数组。其他工具替换末尾名称即可。仅用于新工具或重新配置输入项，现有工具在线分配的字段 ID 不在生成结果内。可选字段留空，未传值时按应用端默认规则处理。输出区单独配置 `result` 的子项，不能把输入数组贴到输出区。
 
 1. 从仓库根目录运行 `node --test scripts/xiaoyi-parameters.test.cjs`，核对[完整参数清单](xiaoyi-study-tools.json)、[应用意图声明](../entry/src/main/resources/base/profile/insight_intent.json)和[角色指令](xiaoyi-timetable-agent-prompt.txt)。清单用于对照、校验和自动化配置。
 2. 沿用现有小艺入口和插件，按差异同步。所有工具使用包名 `cn.berry.hitanext`、UIAbility `EntryAbility`、域 `hita` 和意图版本 `0.1.0`。应用声明与平台的绑定应保持一致。保留已有正确参数，未提供的可选值直接省略。
@@ -31,7 +32,8 @@ HITA NEXT 应用声明包含 9 个端插件工具，共 55 个输入，其中 14
 | --- | --- | --- | --- |
 | Timetable | background | 无 | startDate、endDate、relativeDate、queryMode（String），teachingWeek、dayOfWeek、offset、limit（Double，整数） |
 | StudyQuery | background | action（String：courses / tasks） | keyword、subjectId、status、dueDate（String），offset、limit（Double，整数） |
-| CampusQuery | background | action（String，schedule / study / grades / credits / rooms） | keyword、dueDate、status、term、startTime、endTime（String），minutes、offset、limit（Double，整数） |
+| CampusQuery | background | action（String，schedule / study / grades / credits / rooms / contacts） | keyword、dueDate、status、term、startTime、endTime（String），minutes、offset、limit（Double，整数） |
+| OpenCampusService | **foreground** | service（String，contacts / venue / mailbox / finance / evaluation） | 无 |
 | PrepareCourse | background | requestKey、courseName、date、startTime、endTime（String） | place、teacher、subjectId（String） |
 | PrepareHomework | background | requestKey（String） | courseName、subjectId、title、note、dueDate、dueTime、remindDate、remindTime（String）；courseName/subjectId至少提供一个 |
 | PrepareTaskCompletion | background | requestKey、taskId（String） | 无 |
@@ -41,12 +43,28 @@ HITA NEXT 应用声明包含 9 个端插件工具，共 55 个输入，其中 14
 
 **确认工具始终在前台打开本机确认页。** 后台工具负责只读查询或准备草稿，用户亲自点击确认后才修改课表、学习待办或日程。不要在平台添加“自动确认”参数，也不要连续轮询。
 
+## 办事查与校园服务
+
+- 问“补办学生证去哪儿”时，调用 `CampusQuery`，传 `action=contacts` 和 `keyword=补办学生证`。关键词需有具体事项或部门，至少两个文字字符，最多 120 字。按当前教务校区读取离线目录，未登录时默认深圳。按 `campus`、`updatedAt` 和 `records` 回答，不把其他校区的信息当作用户要求的校区。返回的目录信息限部门、窗口、职责、地点和办公座机，不支持查找个人联系方式。
+- 明确要求打开页面时，调用前台标准实现 `OpenCampusService`。只传 `service`，由应用确定校区与学籍。工具版本为 `0.1.0`。平台原有最低版本配置为 `1.1.4`，完整支持 V10 的发布包从 `101005001` 开始。打包时对照 `docs/xiaoyi-study-tools.json` 检查签名包内的意图声明和执行模式。
+
+| service | 打开的页面 |
+| --- | --- |
+| contacts | 办事查 |
+| venue | 场地借用 |
+| mailbox | 校长信箱 |
+| finance | 财务查询 |
+| evaluation | 教学评价 |
+
+仅 `code=0` 且 `result.data` 解码后为 `status=opened` 才表示页面已经打开。工具不返回页面内容，也不代用户填写或办理。
+
 ## 校园查询和日程
 
 `CampusQuery` 的 `action` 决定查询范围。只传对应条件，尤其不要把成绩的 `status` 默认值带给其他查询。查日程、自习和空教室时用 `dueDate` 指定某一天，省略查今天。
 
 | action | 查询条件 | 结果处理 |
 | --- | --- | --- |
+| contacts | keyword 必填，提取用户所问的办事事项或部门，如补办学生证 | 只按当前校区目录回答办事窗口、职责、地点和办公电话，核对 campus、updatedAt 和分页信息。 |
 | schedule | 可用 keyword 筛选标题或地点 | 查询当天有交集的个人日程（OTHER），含独立日程。查全天全部安排时结合 Timetable，按实际时间和名称去重。 |
 | study | 明确时段时 keyword 传上午、下午或晚上。minutes 可选 30、45、60、90、120，默认 60 | 只推荐当天可用自习时段，按 period 核对每条推荐，不创建草稿或写入日程。 |
 | grades | keyword 可用课程名或代码，term 可用上学期或明确学期（如 2026秋）。status 可用 final 或 midterm | 默认本学期期末。按返回的校区、学期和考试类型回答本人所问成绩。 |
@@ -130,6 +148,16 @@ PrepareHomework 当时“是否涉及端侧 App 操控”为“是”。该设�
 - 教务会话过期时，成绩、学分和空教室均提示重新登录。重新登录后，分别用虚构课程名查询本学期期末和上学期期中成绩，再用虚构类别查询当前学分进度。端侧 grades、credits 均返回 code=0、status=success，半屏提示没有匹配项。未比对个人成绩、学分数值。
 - 默认楼查询曾把“默认教学楼”当作实际楼名而追问。修正后同一时段用默认教学楼查询与明确指定该楼查询均返回 code=0、status=ok，给出了相同的连续空闲教室和可用截止时间。未进行预约。
 - 联调没有确认写入，未在真机验证 saved 回执。
+
+## 2026-12-31 V10 真机联调
+
+使用 1.1.4 调试包，从 HITA 底栏和小艺“开发中”的同名助手发起测试。修改角色指令后，先移出编辑器焦点，等待保存时间更新，再刷新核对指令。重新发布时仅选择“真机测试”下的“重新发布”。
+
+- 明确要求打开办事查、校长信箱、财务查询、场地借用和教学评价时，逐一核对了 HITA 前台页面标题。测试只覆盖导航，未提交表单或验证办理结果。
+- 查询办事窗口时曾出现直接显示工具名、误开页面和整句搜索零命中。角色指令要求实际调用并区分线下地点与打开页面。本地优先匹配原词，零命中才去掉常见问句前后缀重查。原词和提取后的事项均需通过输入校验。
+- 深圳校区复测中，依次问校区总机、教务处电话和“补办学生证去哪儿？”，均记录到新的 `CampusQuery` 调用，返回 `action=contacts`、`status=ok`，回答与本地目录一致。要求“请打开办事查页面”后进入对应页面，返回再问补办电话仍走查询。另有一次原样重复上一条问题，回答正确但没有观察到新调用，不能保证每次重复提问都刷新。
+- “明晚七点开始帮我安排45分钟自习”进入确认页，显示 2027-01-01 19:00–19:45。取消后追问是否保存，`LearningOperation` 返回 `cancelled`，小艺说明未保存。未确认写入。
+- 从办事查切换到安排自习时，曾有一次 `PrepareSchedule` 已返回 `needs_confirmation`，但半屏没有回答，也没有收到前台调用。原句重试后只收到 `ConfirmLearningOperation`，确认页显示 20:00–20:30。重新打开半屏再测 45 分钟自习时，一次即调起正确的确认页。两次均已取消。尚未确定偶发中断的原因。
 
 ## 真机验收示例
 

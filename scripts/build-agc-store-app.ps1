@@ -40,6 +40,31 @@ function Assert-ReleaseProfile($Profile, [string]$BundleName) {
     throw 'Signing profile is not currently valid.'
   }
 }
+function Assert-XiaoyiIntents($ModuleZip, $Manifest) {
+  # Check the packaged entry HAP, not just the source checkout used for testing.
+  $Contract = Get-Content -LiteralPath (Join-Path $Root 'docs/xiaoyi-study-tools.json') -Encoding UTF8 -Raw | ConvertFrom-Json
+  $Registration = @($Manifest.module.metadata | Where-Object {
+    $_.name -ceq 'ohos.insightIntent' -and $_.resource -ceq '$profile:insight_intent'
+  })
+  $Entry = $ModuleZip.GetEntry('resources/base/profile/insight_intent.json')
+  if ($Registration.Count -ne 1 -or $null -eq $Entry -or $Manifest.app.bundleName -cne $Contract.bundleName) {
+    throw 'Missing or mismatched Xiaoyi intent registration in the entry HAP.'
+  }
+  $Reader = [IO.StreamReader]::new($Entry.Open())
+  try { $Intents = @(($Reader.ReadToEnd() | ConvertFrom-Json).insightIntents) } finally { $Reader.Dispose() }
+  if ($Intents.Count -ne $Contract.tools.Count -or $Intents.intentName -cnotcontains 'OpenCampusService') {
+    throw "Incomplete Xiaoyi $($Contract.pluginVersion) tool set in the entry HAP ($($Intents.Count) intents)."
+  }
+  foreach ($Tool in $Contract.tools) {
+    $Match = @($Intents | Where-Object { $_.intentName -ceq $Tool.intentName })
+    if ($Match.Count -ne 1 -or $Match[0].domain -cne $Contract.domain -or
+      $Match[0].intentVersion -cne $Contract.intentVersion -or $Match[0].uiAbility.ability -cne $Contract.abilityName -or
+      ($Match[0].uiAbility.executeMode -join ',') -cne $Tool.executeMode) {
+      throw "Incorrect packaged Xiaoyi intent: $($Tool.intentName)"
+    }
+  }
+  Write-Host "Verified Xiaoyi $($Contract.pluginVersion): $($Intents.Count) packaged intents."
+}
 try {
   $ConfigJson = & $Node -e "process.stdout.write(JSON.stringify(require('json5').parse(require('fs').readFileSync(process.argv[1],'utf8'))))" $ConfigPath
   if ($LASTEXITCODE -ne 0) { throw 'Cannot read build-profile.json5.' }
@@ -97,6 +122,7 @@ try {
       [IO.Compression.ZipFileExtensions]::ExtractToFile($Haps[$i], (Join-Path $VerifyDir "module-$i.hap"))
     }
   } finally { $Zip.Dispose() }
+  $EntryVerified = $false
   foreach ($Hap in @(Get-ChildItem -LiteralPath $VerifyDir -Filter '*.hap')) {
     $ModuleZip = [IO.Compression.ZipFile]::OpenRead($Hap.FullName)
     try {
@@ -117,8 +143,13 @@ try {
       if ($Manifest.app.debug -ne $false -or $Manifest.app.buildMode -ne 'release') {
         throw 'Embedded HAP is not a non-debug release build.'
       }
+      if ($Manifest.module.type -eq 'entry') {
+        Assert-XiaoyiIntents $ModuleZip $Manifest
+        $EntryVerified = $true
+      }
     } finally { $ModuleZip.Dispose() }
   }
+  if (-not $EntryVerified) { throw 'Missing entry HAP in release package.' }
   $VerifyFiles = @($Package) + @(Get-ChildItem -LiteralPath $VerifyDir -Filter '*.hap' | Select-Object -ExpandProperty FullName)
   for ($i = 0; $i -lt $VerifyFiles.Count; $i++) {
     $VerifiedProfile = Join-Path $VerifyDir "verified-$i.p7b"

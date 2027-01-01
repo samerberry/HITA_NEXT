@@ -39,18 +39,21 @@ const inputs = {
     numbers: ['minutes']
   },
   LearningOperation: { required: ['operationId'] },
-  ConfirmLearningOperation: { required: ['operationId'] }
+  ConfirmLearningOperation: { required: ['operationId'] },
+  OpenCampusService: { required: ['service'] }
 };
 
-test('all nine Xiaoyi tools match the app intents and only confirmation runs in the foreground', () => {
+test('Xiaoyi tools match the app intents and only confirmation and service navigation run in the foreground', () => {
   const names = Object.keys(inputs).sort();
   assert.deepEqual(config.tools.map(tool => tool.intentName).sort(), names);
   assert.deepEqual(profile.insightIntents.map(intent => intent.intentName).sort(), names);
   assert.equal(config.bundleName, 'cn.berry.hitanext');
+  assert.equal(config.pluginVersion, 'V10');
+  assert.equal(config.intentVersion, '0.1.0');
   assert.equal(read('AppScope/app.json5').match(/"bundleName"\s*:\s*"([^"]+)"/)?.[1], config.bundleName);
   for (const intent of profile.insightIntents) {
     const { intentName, domain, intentVersion, uiAbility } = intent;
-    const mode = intentName === 'ConfirmLearningOperation' ? 'foreground' : 'background';
+    const mode = ['ConfirmLearningOperation', 'OpenCampusService'].includes(intentName) ? 'foreground' : 'background';
     assert.equal(domain, config.domain, intentName);
     assert.equal(intentVersion, config.intentVersion, intentName);
     assert.equal(uiAbility.ability, config.abilityName, intentName);
@@ -59,10 +62,10 @@ test('all nine Xiaoyi tools match the app intents and only confirmation runs in 
   }
 });
 
-test('55 inputs keep their per-tool names, types and 14 required flags', () => {
+test('56 inputs keep their per-tool names, types and 15 required flags', () => {
   const fields = config.tools.flatMap(tool => Object.values(tool.inputs));
-  assert.equal(fields.length, 55);
-  assert.equal(fields.filter(field => field.required).length, 14);
+  assert.equal(fields.length, 56);
+  assert.equal(fields.filter(field => field.required).length, 15);
   for (const [name, { required = [], optional = [], numbers = [] }] of Object.entries(inputs)) {
     const schema = tools.get(name).inputs;
     assert.deepEqual(Object.keys(schema).sort(), [...required, ...optional].sort(), name);
@@ -85,7 +88,7 @@ test('query modes, schedule kinds and pagination preserve the agent defaults', (
   assert.deepEqual(study.action.enum, ['courses', 'tasks']);
   assert.deepEqual(study.status.enum, ['pending', 'completed', 'all']);
   const campus = tools.get('CampusQuery').inputs;
-  assert.deepEqual(campus.action.enum, ['schedule', 'study', 'grades', 'credits', 'rooms']);
+  assert.deepEqual(campus.action.enum, ['schedule', 'study', 'grades', 'credits', 'rooms', 'contacts']);
   assert.deepEqual(campus.status.enum, ['final', 'midterm']);
   assert.deepEqual(tools.get('PrepareSchedule').inputs.kind.enum, ['schedule', 'study']);
   for (const [name, tool] of tools) {
@@ -96,6 +99,32 @@ test('query modes, schedule kinds and pagination preserve the agent defaults', (
       name === 'CampusQuery' ? { offset: 0, limit: 10 } : {};
     assert.deepEqual(defaults, expected, name);
   }
+});
+
+test('explicit study starts accept a duration instead of an end and do not inherit an automatic slot length', () => {
+  const schedule = tools.get('PrepareSchedule').inputs;
+  assert.match(schedule.startTime.description, /endTime.*或.*minutes/);
+  assert.match(schedule.minutes.description, /startTime.*endTime.*明确.*自动找空档.*默认/);
+  assert.equal(schedule.minutes.default, undefined);
+  assert.match(prompt, /明确时长时传 startTime 和 minutes，省略 endTime/);
+  assert.match(prompt, /只说开始时刻时追问结束时刻或自习时长/);
+});
+
+test('campus service navigation has no form inputs and never implies that the user finished an action', () => {
+  const service = tools.get('OpenCampusService');
+  assert.deepEqual(service.inputs.service.enum, ['contacts', 'venue', 'mailbox', 'finance', 'evaluation']);
+  assert.deepEqual(inputRows('OpenCampusService').map(row => row.name), ['service']);
+  for (const value of service.inputs.service.enum) {
+    assert.ok(service.inputs.service.description.includes(value));
+    assert.ok(prompt.includes('service=' + value));
+  }
+  assert.match(prompt, /action=contacts.*keyword/);
+  assert.match(prompt, /实际调用.*本次返回.*严禁.*函数调用.*发给用户/);
+  assert.match(prompt, /问电话.*只查办事窗口.*禁止打开页面/);
+  assert.match(prompt, /补办学生证去哪儿.*办事窗口和办公电话.*CampusQuery/);
+  assert.match(prompt, /OpenCampusService.*重复提问或未查到也不跳转/);
+  assert.match(prompt, /status=opened.*仅表示页面已打开/);
+  assert.match(config.output.result.children.data.description, /opened/);
 });
 
 test('the shared output exposes only code and result with required JSON text in result.data', () => {

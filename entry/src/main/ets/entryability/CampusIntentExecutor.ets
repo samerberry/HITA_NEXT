@@ -2,12 +2,13 @@ import { InsightIntentExecutor, insightIntent } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AcademicAssistant } from '../feature/assistant/AcademicAssistant';
+import { ContactAssistant } from '../feature/assistant/ContactAssistant';
 import { RoomAssistant } from '../feature/assistant/RoomAssistant';
 import { ScheduleAssistant } from '../feature/assistant/ScheduleAssistant';
 import { StudyInputError } from '../feature/assistant/StudyAssistantService';
 import { TimetableExecutionContext } from '../feature/assistant/TimetableExecutionContext';
 
-const QUERY_ACTIONS: string[] = ['grades', 'credits', 'rooms', 'study', 'schedule'];
+const QUERY_ACTIONS: string[] = ['grades', 'credits', 'rooms', 'study', 'schedule', 'contacts'];
 const DRAFT_KINDS: string[] = ['study', 'schedule'];
 const RESULT_STATES: string[] = ['success', 'ok', 'invalid_params', 'login_required', 'unavailable', 'error',
   'needs_selection', 'needs_confirmation', 'request_key_conflict', 'already_exists', 'no_slot', 'conflict',
@@ -36,9 +37,10 @@ export default class CampusIntentExecutor extends InsightIntentExecutor {
       } else {
         const action = parameters['action'];
         if (action === 'grades' || action === 'credits') data = await AcademicAssistant.query(execution.context, parameters);
+        else if (action === 'contacts') data = await ContactAssistant.query(execution.context, parameters);
         else if (action === 'rooms') data = await RoomAssistant.query(execution.context, parameters);
         else if (action === 'schedule' || action === 'study') data = await ScheduleAssistant.query(execution.context, parameters);
-        else throw new StudyInputError('请选择成绩、学分、空教室、日程或自习查询');
+        else throw new StudyInputError('请选择办事查、成绩、学分、空教室、日程或自习查询');
       }
       if (execution !== TimetableExecutionContext.current()) throw new Error('Application context changed');
       const status = data['status'];

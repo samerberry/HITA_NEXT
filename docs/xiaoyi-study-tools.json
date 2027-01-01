@@ -1,5 +1,6 @@
 {
-  "description": "HITA NEXT 小艺端插件的 9 个工具配置对照表。输出启用 code、result 和 result.data 的融合生成。小艺自动生成请求标识并从工具结果提取 ID，未提供的可选值可省略。",
+  "description": "HITA NEXT 小艺端插件 V10 的 10 个工具配置对照表。输出启用 code、result 和 result.data 的融合生成。小艺自动生成请求标识并从工具结果提取 ID，未提供的可选值可省略。",
+  "pluginVersion": "V10",
   "bundleName": "cn.berry.hitanext",
   "abilityName": "EntryAbility",
   "domain": "hita",
@@ -7,7 +8,7 @@
   "output": {
     "code": { "type": "Double", "description": "0 表示执行成功，1 表示 Timetable 无可用本地课表，2 表示参数错误，3 表示执行失败，4 表示工具或执行模式不支持。写入还需核对回执。" },
     "result": { "type": "Object", "children": {
-      "data": { "type": "String", "required": true, "description": "解析 JSON 文本。Timetable 读取 courses，StudyQuery 和 CampusQuery 读取 status 和 records。核对作业来源 platform、只读标记 readOnly 及教务结果的 scope、summary。查询检查 hasMore 和 nextOffset。写入读取 status、operationId、course、task 或 event，只有 saved 表示已保存。" }
+      "data": { "type": "String", "required": true, "description": "解析 JSON 文本。Timetable 读取 courses，StudyQuery 和 CampusQuery 读取 status 和 records。核对作业来源 platform、只读标记 readOnly 及教务结果的 scope、summary。查询检查 hasMore 和 nextOffset。写入读取 status、operationId、course、task 或 event，只有 saved 表示已保存。OpenCampusService 的 opened 仅表示页面已打开。" }
     } }
   },
   "tools": [
@@ -43,10 +44,10 @@
     {
       "intentName": "CampusQuery",
       "executeMode": "background",
-      "description": "只读查询个人日程、自习空档、本人成绩、学分进度或空教室。只传与所选查询有关的参数。按实际范围回答，遇 needs_selection 让用户从 candidates 中选择。登录失效、排课未知或查询失败时不能推断没有记录或教室空闲。",
+      "description": "只读查询办事窗口、办公电话、个人日程、自习空档、本人成绩、学分进度或空教室。只传本次查询条件。按实际范围回答，遇 needs_selection 让用户从 candidates 中选择。查询失败时不能推断没有记录或教室空闲。",
       "inputs": {
-        "action": { "type": "String", "required": true, "enum": ["schedule", "study", "grades", "credits", "rooms"], "description": "schedule 查个人日程，study 推荐自习空档，grades 查成绩，credits 查学分进度，rooms 查空教室。" },
-        "keyword": { "type": "String", "description": "日程按标题或地点，自习按上午、下午或晚上，成绩按课程名或代码，学分按类别，空教室按楼名或楼名加教室号。没有筛选条件就省略。" },
+        "action": { "type": "String", "required": true, "enum": ["schedule", "study", "grades", "credits", "rooms", "contacts"], "description": "schedule 查个人日程，study 推荐自习空档，grades 查成绩，credits 查学分进度，rooms 查空教室，contacts 查当前校区办事窗口和办公电话。" },
+        "keyword": { "type": "String", "description": "contacts 必须传具体事项或部门，如补办学生证、教务处，不传人名和私人号码。日程按标题或地点，自习按上午、下午或晚上，成绩按课程名或代码，学分按类别，空教室按楼名或楼名加教室号。" },
         "dueDate": { "type": "String", "description": "仅日程、自习和空教室使用，省略查今天。指定一天时传明天、下周一、11月10日或 YYYY-MM-DD。" },
         "status": { "type": "String", "enum": ["final", "midterm"], "description": "仅 grades 可用，期中传 midterm，期末传 final，省略按期末查询。其他查询不传。" },
         "term": { "type": "String", "description": "成绩默认本学期，可传上学期或 2026秋 等明确学期。学分默认当前累计，只有深圳支持指定历史学期。" },
@@ -55,6 +56,14 @@
         "minutes": { "type": "Double", "description": "仅 study，自习时长可取 30、45、60、90、120 分钟。省略按 60 分钟查询，不擅自取整。" },
         "offset": { "type": "Double", "default": 0, "description": "分页偏移，0 至 1000000 的整数。hasMore 为 true 时使用 nextOffset。" },
         "limit": { "type": "Double", "default": 10, "description": "每页 1 至 50 条的整数。" }
+      }
+    },
+    {
+      "intentName": "OpenCampusService",
+      "executeMode": "foreground",
+      "description": "用户明确要求打开办事查、场地借用、校长信箱、财务查询或教学评价时，在 HITA NEXT 前台打开对应页面。只导航，不读取页面内容，不代填或提交。opened 只代表页面已打开。查询办事窗口或电话用 CampusQuery。",
+      "inputs": {
+        "service": { "type": "String", "required": true, "enum": ["contacts", "venue", "mailbox", "finance", "evaluation"], "description": "按用户意图选择一个值。contacts 办事查，venue 场地借用，mailbox 校长信箱，finance 财务查询，evaluation 教学评价。仅传英文值，校区由应用自动确定。" }
       }
     },
     {
@@ -106,11 +115,11 @@
         "requestKey": { "type": "String", "required": true, "description": "小艺自动生成随机 UUID，8 至 80 位字母、数字、横线或下划线，无需用户填写。相同参数重试复用，参数改变时换新值。遇 request_key_conflict 换新值重试一次。" },
         "title": { "type": "String", "description": "日程需明确标题，自习省略时默认为自习。" },
         "date": { "type": "String", "description": "日程需明确日期，如明天、下周一或 YYYY-MM-DD。自习省略时默认今天。" },
-        "startTime": { "type": "String", "description": "未来的开始时间 HH:mm，与 endTime 成对提供。自习需要自动推荐时两者均省略。" },
-        "endTime": { "type": "String", "description": "同日结束时刻 HH:mm，晚于 startTime。若选中了推荐的空档，传实际日期和起止时间。" },
+        "startTime": { "type": "String", "description": "未来的开始时刻 HH:mm。日程同时传 endTime。指定自习开始时刻时，须传 endTime 或明确的 minutes。自动找空档时省略起止时间。" },
+        "endTime": { "type": "String", "description": "同日结束时刻 HH:mm，晚于 startTime。选中推荐空档时传实际起止时间。自习只指定开始时刻和时长时省略，交由应用计算。" },
         "place": { "type": "String", "description": "地点可省略，无需追问。使用用户选定的空教室时只记录地点，不代表已预约。" },
         "keyword": { "type": "String", "description": "仅自动安排自习时指定上午、下午或晚上。省略表示不限时段。" },
-        "minutes": { "type": "Double", "description": "仅自动安排自习时使用，可取 30、45、60、90、120 分钟，省略按 60 分钟。不得擅自取整。" }
+        "minutes": { "type": "Double", "description": "仅自习使用，取 30、45、60、90、120 分钟。已给 startTime 且没有 endTime 时须传用户明确的时长。只有自动找空档时才默认 60 分钟，不擅自取整。" }
       }
     },
     {

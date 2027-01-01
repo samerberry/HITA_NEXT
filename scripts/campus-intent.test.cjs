@@ -45,6 +45,7 @@ function harness() {
     return state.reply;
   };
   deps.AcademicAssistant = { AcademicAssistant: { query: mock('academic') } };
+  deps.ContactAssistant = { ContactAssistant: { query: mock('contacts') } };
   deps.RoomAssistant = { RoomAssistant: { query: mock('rooms') } };
   deps.ScheduleAssistant = { ScheduleAssistant: { query: mock('agenda'), prepare: mock('draft') } };
   const Executor = load('ets/entryability/CampusIntentExecutor.ets', deps).default;
@@ -59,8 +60,8 @@ function harness() {
 }
 
 test('the two campus intents share a background-only executor and reuse the existing foreground confirmation', () => {
-  assert.equal(profile.length, 9);
-  assert.equal(new Set(profile.map(tool => tool.intentName)).size, 9);
+  assert.equal(profile.length, 10);
+  assert.equal(new Set(profile.map(tool => tool.intentName)).size, 10);
   for (const name of ['CampusQuery', 'PrepareSchedule']) {
     const item = profile.find(tool => tool.intentName === name);
     assert.equal(item.domain, 'hita');
@@ -69,13 +70,15 @@ test('the two campus intents share a background-only executor and reuse the exis
     assert.deepEqual(item.uiAbility, { ability: 'EntryAbility', executeMode: ['background'] });
   }
   assert.deepEqual(profile.filter(tool => tool.uiAbility.executeMode.includes('foreground'))
-    .map(tool => tool.intentName), ['ConfirmLearningOperation']);
+    .map(tool => tool.intentName), ['ConfirmLearningOperation', 'OpenCampusService']);
+  assert.equal(profile.find(tool => tool.intentName === 'OpenCampusService').srcEntry,
+    './ets/entryability/CampusServiceIntentExecutor.ets');
 });
 
-test('CampusQuery forwards all five read actions without preparing or opening anything', async () => {
+test('CampusQuery forwards all six read actions without preparing or opening anything', async () => {
   const h = harness();
   for (const [action, destination] of Object.entries({
-    grades: 'academic', credits: 'academic', rooms: 'rooms', study: 'agenda', schedule: 'agenda'
+    grades: 'academic', credits: 'academic', rooms: 'rooms', study: 'agenda', schedule: 'agenda', contacts: 'contacts'
   })) {
     const params = { action, keyword: 'private', offset: 5, limit: 10, kind: 'study', confirm: true };
     assert.deepEqual(await h.run('CampusQuery', params), { code: 0, data: h.state.reply });
@@ -103,7 +106,7 @@ test('invalid actions, foreground requests, writes and confirmation attempts are
   for (const action of [null, undefined, 'submit', 'create_course', 'confirm', ['grades']]) {
     assert.equal((await h.run('CampusQuery', { action })).code, 2);
   }
-  for (const name of ['LearningOperation', 'ConfirmLearningOperation', 'PrepareHomework', 'unknown']) {
+  for (const name of ['LearningOperation', 'ConfirmLearningOperation', 'OpenCampusService', 'PrepareHomework', 'unknown']) {
     assert.equal((await h.run(name, { action: 'study', kind: 'study' })).code, 4);
   }
   for (const name of ['CampusQuery', 'PrepareSchedule']) {
