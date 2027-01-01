@@ -1,6 +1,7 @@
 import { RdbHelper } from '../../../common/db/RdbHelper';
 import { EasEventItem, EasEventType, EasTermSubject, EasTimetable } from '../../../common/model/timetable/TimetableModels';
 import { TimetableUpdateDiff } from '../../timetable/data/TimetableUpdateDiff';
+import { TimetablePreviewSource } from '../../timetable/data/TimetablePreviewSource';
 import { EasCampus } from '../EasSession';
 import { EmptyClassroomDisplay } from '../classroom/EmptyClassroomDisplay';
 import { EasTermItem } from '../model/EasModels';
@@ -17,7 +18,13 @@ export class ShenzhenSelectionSync {
     }
     if (!preview.events.length) return '暂无可同步的已排课课程';
     const tables = await db.getTimetables(true);
-    const source = tables.find((item: EasTimetable) => item.id === timetableId);
+    let source = tables.find((item: EasTimetable) => item.id === timetableId);
+    if (source && TimetablePreviewSource.isPreview(source.code)) {
+      // 预览课表不得作为正式时间轴的起点，也不参与旧课次迁移。
+      const originalId = TimetablePreviewSource.originalId(source.code);
+      source = tables.find((item: EasTimetable) => item.id === originalId);
+      if (!originalId || !source || TimetablePreviewSource.isPreview(source.code)) return '请先选择正式课表再同步';
+    }
     if (!source || (source.code !== '' && !source.code.startsWith('LOCAL:') && !source.code.startsWith('ICS:') &&
       !source.code.startsWith(EasCampus.SHENZHEN + ':'))) {
       return '请先选择深圳校区课表或本地课表';

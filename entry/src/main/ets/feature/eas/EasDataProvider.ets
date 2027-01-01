@@ -561,25 +561,22 @@ export class EasDataProvider {
     return filters;
   }
 
-  /** 全校排课和个人选课池均仅查询。课池查询要求先用同一学期、同一选课方式初始化。 */
+  /** 个人课池查询要求先用同一学期、同一选课方式初始化。 */
   async getShenzhenCatalog(session: EasSession, term: EasTermItem, keyword: string, page: number,
-    pool: string = '', active: () => boolean = () => true,
+    pool: string, active: () => boolean = () => true,
     filters?: ShenzhenCatalogQuery): Promise<ShenzhenCatalogPage> {
     if (session.campus !== EasCampus.SHENZHEN || session.demoMode || !session.isLogin() || !active()) {
       throw new Error('请先登录深圳教务');
     }
     if (!term.yearCode || !term.termCode || !Number.isInteger(page) || page < 1) throw new Error('学期或页码无效');
+    ShenzhenCourseCatalog.assertPool(pool);
     const cfg = easWebLoginConfigFor(session.campus, session.getStudentType());
-    const query = keyword.trim();
-    const body = pool ? EasDataProvider.shenzhenSelectionBody(session, term, true, pool, query, page, filters) :
-      ShenzhenCourseCatalog.schoolForm(term, session.getStudentType(), query, page);
-    const paths: string[] = pool ? [EasShenzhenEndpoints.selectedSubjectsPath, '/Xsxk/queryKxrw?sf_request_type=ajax'] :
-      ['/Xsxktz/queryRwxxcxList?sf_request_type=ajax'];
+    const body = EasDataProvider.shenzhenSelectionBody(session, term, true, pool, keyword.trim(), page, filters);
+    const paths: string[] = [EasShenzhenEndpoints.selectedSubjectsPath, '/Xsxk/queryKxrw?sf_request_type=ajax'];
     let content = '';
     let initialized = '';
     for (const path of paths) {
-      const options = EasDataProvider.shenzhenFormOptions(session, body, 15000,
-        pool ? '/Xsxk/query/1' : '/Xsxktz/queryRwxxcx');
+      const options = EasDataProvider.shenzhenFormOptions(session, body, 15000, '/Xsxk/query/1');
       options.useCache = false;
       const response = await this.api.request(session, cfg, path, options);
       if (!active()) throw new Error('已取消查询');
@@ -592,7 +589,7 @@ export class EasDataProvider {
         initialized = content;
       }
     }
-    return ShenzhenCourseCatalog.parse(content, !pool, page, pool, initialized);
+    return ShenzhenCourseCatalog.parse(content, page, pool, initialized);
   }
 
   /** 正式课表是唯一课次来源。只有课表非空时才补查课程属性。 */

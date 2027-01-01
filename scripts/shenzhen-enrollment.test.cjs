@@ -37,7 +37,7 @@ function load(name) {
 const { ShenzhenEnrollment: Enrollment } = load('data/ShenzhenEnrollment.ets');
 const { ShenzhenSelectionList: List, receiptTitle } = load('data/ShenzhenSelectionList.ets');
 const { ShenzhenCourseCatalog: Catalog } = load('data/ShenzhenCourseCatalog.ets');
-const { parseShenzhenWebTerms, ShenzhenWebTerm } = load('data/ShenzhenWebTimetableParser.ets');
+const { parseShenzhenWebTerms, ShenzhenWebTerm, selectionCourseTitle } = load('data/ShenzhenWebTimetableParser.ets');
 const { planCourseCopy } = load('data/ShenzhenCoursePlan.ets');
 const { EasSession, EasCampus } = load('EasSession.ets');
 const { EasApiClient } = load('EasApiClient.ets');
@@ -78,23 +78,24 @@ function account(id = 'fixture-A', type = '1') {
 }
 const row = { kcmc: '力学', rwh: 'task-1', kcdm: 'ME1', bjh: '01', xf: '3.5', dgjsmc: '甲',
   pkjgmx: '1-4周,星期一第1-2节 A101', xkfsdm: 'pool', id: 'PRIVATE-original', kclbmc: '专业课' };
+const sports = { kcmc: '体育D', kcdm: 'PED', tyxmmc: '乒乓球', kclbmc: '体育课' };
 const course = (fields = {}) => Catalog.parse(JSON.stringify({ kxrwList: [{ ...row, ...fields }] }),
-  false, 1, 'pool').courses[0];
+  1, 'pool').courses[0];
 async function open(store, user = account(), semester = term()) {
   const list = new List();
   await list.open(store, user, semester);
   return list;
 }
 const reply = content => ({ body: JSON.stringify({ code: 200, content }), statusCode: 200, cookies: '', location: '' });
-async function scenario() {
+async function scenario(fields = {}) {
   EasAccess.visible(true);
   const store = new Preferences();
   const user = account();
   const semester = term();
   const list = await open(store, user, semester);
-  await list.toggle(course());
+  await list.toggle(course(fields));
   const state = {
-    user, semester, store, list, saved: list.courses[0], fresh: course({ id: 'PRIVATE-fresh' }),
+    user, semester, store, list, saved: list.courses[0], fresh: course({ ...fields, id: 'PRIVATE-fresh' }),
     visible: true, preferred: account(), selected: [], queries: [], writes: [], confirmations: 0, reads: 0,
     outcome: reply({ jg: '1', message: '请求已受理' })
   };
@@ -151,6 +152,75 @@ test('list and receipts are account, student-type and term scoped and never pers
   await assert.rejects(restored.toggle(course()));
 });
 
+test('tyxmmc survives a list restart and decorates confirmation and receipts without renaming the course', async () => {
+  for (const value of ['乒乓球', '', '未指定']) {
+    const project = value === '未指定' ? '' : value;
+    const s = await scenario({ ...sports, tyxmmc: value });
+    await s.list.open(s.store, s.user, s.semester);
+    s.saved = s.list.courses[0];
+    const title = project ? '体育D · 乒乓球' : '体育D';
+    assert.equal(s.saved.name, '体育D');
+    assert.equal(s.saved.sportsProject || '', project);
+    assert.equal(selectionCourseTitle(s.saved), title);
+    await s.run(fresh => {
+      assert.equal(fresh.name, '体育D');
+      assert.equal(fresh.key, row.rwh);
+      assert.equal(fresh.sportsProject || '', project);
+      assert.equal(selectionCourseTitle(fresh), title);
+      return true;
+    });
+    assert.deepEqual(s.queries, [{ keyword: 'PED', page: 1, pool: 'pool' }]);
+    assert.equal(s.writes.length, 1);
+    assert.equal(s.writes[0].get('p_id'), 'PRIVATE-fresh');
+    assert.equal(s.list.receipts[0].name, title);
+    assert.equal(s.list.courses[0].name, '体育D');
+    s.selected = [planCourseCopy(s.fresh)];
+    await s.client.refresh(s.active, row.rwh);
+    const restored = await open(s.store);
+    assert.equal(restored.courses.length, 0);
+    assert.equal(restored.receipts[0].name, title);
+    assert.equal(restored.receipts[0].status, 'verified');
+  }
+});
+
+test('a known sports project may neither change nor disappear under the same task ID before confirmation', async () => {
+  const s = await scenario(sports);
+  for (const project of ['羽毛球', undefined, '', '未指定']) {
+    s.fresh = course({ ...sports, tyxmmc: project, id: 'PRIVATE-new' });
+    await s.run();
+    assert.equal(s.confirmations + s.writes.length + s.list.receipts.length, 0);
+    assert.equal(s.list.courses[0].sportsProject, '乒乓球');
+  }
+  s.fresh = course({ ...sports, id: 'PRIVATE-fresh' });
+  s.selected = [planCourseCopy(s.fresh)];
+  const result = await s.run();
+  assert.equal(result.message, '已选上“体育D · 乒乓球”');
+  assert.equal(s.writes.length, 1);
+});
+
+test('legacy rows without a sports field resolve by the original course name and require a live project confirmation', async () => {
+  const s = await scenario({ ...sports, kcdm: '' });
+  const [[key, entries]] = s.store.values;
+  const legacy = JSON.parse(entries[1].slice(1));
+  delete legacy.sportsProject;
+  s.store.values.set(key, ['v1', 'C' + JSON.stringify(legacy)]);
+  await s.list.open(s.store, s.user, s.semester);
+  s.saved = s.list.courses[0];
+  assert.equal(selectionCourseTitle(s.saved), '体育D');
+  await s.run(fresh => {
+    assert.equal(fresh.name, '体育D');
+    assert.equal(selectionCourseTitle(fresh), '体育D · 乒乓球');
+    return false;
+  });
+  assert.equal(s.confirmations, 1);
+  assert.equal(s.writes.length + s.list.receipts.length, 0);
+  await s.run(fresh => selectionCourseTitle(fresh) === '体育D · 乒乓球');
+  assert.deepEqual(s.queries.map(query => query.keyword), ['体育D', '体育D']);
+  assert.equal(s.confirmations, 2);
+  assert.equal(s.writes.length, 1);
+  assert.equal((await open(s.store)).receipts[0].name, '体育D · 乒乓球');
+});
+
 test('anonymous, demo, wrong-campus, draft and unlisted courses cannot enter the write path', async () => {
   const s = await scenario();
   for (const user of [account(''), Object.assign(account(), { demoMode: true }),
@@ -162,6 +232,28 @@ test('anonymous, demo, wrong-campus, draft and unlisted courses cannot enter the
   await s.run(null, course({ rwh: 'unlisted' }));
   await s.run(null, { ...s.saved, selectionModeID: 'other' });
   assert.equal(s.queries.length + s.confirmations + s.writes.length, 0);
+});
+
+test('缺少提交参数的个人教学班可单独预览，重开后仍不允许提交或生成回执', async () => {
+  const s = await scenario();
+  const local = course({ id: '', rwh: 'local-only' });
+  await s.list.addPreviewOnly(local);
+  await assert.rejects(s.list.addPreviewOnly(local));
+  await assert.rejects(s.list.addPreviewOnly(planCourseCopy(course())));
+  await assert.rejects(s.list.addPreviewOnly(course({ rwh: 'regular' })));
+  const restored = await open(s.store);
+  const preview = restored.courses.find(c => c.key === local.key);
+  assert.equal(preview.previewOnly, true);
+  assert.equal(restored.courses[0].previewOnly, false);
+  const fresh = course({ rwh: 'local-only', id: 'fresh' });
+  s.fresh = fresh;
+  await s.run(null, preview);
+  await s.run(null, fresh);
+  await assert.rejects(restored.start(fresh));
+  assert.equal(s.queries.length + s.confirmations + s.writes.length, 0);
+  assert.equal(restored.receipts.length, 0);
+  await restored.toggle(preview);
+  assert.deepEqual((await open(s.store)).courses.map(c => c.key), [row.rwh]);
 });
 
 test('withdrawn, closed or changed teaching classes cannot be silently substituted', async () => {

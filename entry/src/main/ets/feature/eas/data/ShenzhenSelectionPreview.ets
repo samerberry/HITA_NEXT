@@ -1,4 +1,5 @@
 import { EasTermSubject, EasEventItem, EasTimePeriodInDay, EasTimetable, WEEK_MILLIS } from '../../../common/model/timetable/TimetableModels';
+import { CourseBatchEdit } from '../../timetable/CourseBatchEdit';
 import { ShenzhenSelectedCourse } from './ShenzhenWebTimetableParser';
 
 function selectionWeeks(expression: string, parity: string): number[] {
@@ -57,11 +58,24 @@ export class ShenzhenSelectionPreview {
   table: EasTimetable = new EasTimetable();
   courses: ShenzhenSelectedCourse[] = [];
   events: EasEventItem[] = [];
+  /** 课格较窄，优先显示体育项目；同步始终读取原名的 events。 */
+  gridEvents: EasEventItem[] = [];
   incomplete: string[] = [];
   weeks: number[] = [];
+  firstWeek: number = 1;
   credits: number = 0;
   hasCalendar: boolean = false;
   defaultSchedule: boolean = false;
+
+  firstWeekFor(keys: string[]): number {
+    let first = 0;
+    for (const event of this.events) {
+      if (!keys.includes(event.subjectId)) continue;
+      const week = this.table.getWeekNumber(event.from);
+      if (week > 0 && (!first || week < first)) first = week;
+    }
+    return first;
+  }
 
   /** 按本地自然日比较，距离开学恰好七天时全天可预览。 */
   static canPreview(startTime: number, now: number = Date.now()): boolean {
@@ -104,7 +118,16 @@ export class ShenzhenSelectionPreview {
         continue;
       }
       for (const event of events) {
-        maxWeek = Math.max(maxWeek, Math.floor((event.from - table.startTime) / WEEK_MILLIS) + 1);
+        const week = Math.floor((event.from - table.startTime) / WEEK_MILLIS) + 1;
+        result.firstWeek = maxWeek === 0 ? week : Math.min(result.firstWeek, week);
+        maxWeek = Math.max(maxWeek, week);
+        if (course.sportsProject) {
+          const card = CourseBatchEdit.copy(event);
+          card.name = course.sportsProject;
+          result.gridEvents.push(card);
+        } else {
+          result.gridEvents.push(event);
+        }
       }
       used.push(color);
       result.events.push(...events);

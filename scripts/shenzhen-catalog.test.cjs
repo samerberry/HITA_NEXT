@@ -54,7 +54,7 @@ test('选课方式保留服务端顺序并排除已选，分开学期、各类�
   assert.equal(pools[0].endsAt, '2027-01-02');
   assert.equal(pools[1].endsAt, '');
   assert.equal(Catalog.availability(init, 'P').serverExplanation, '本轮已结束');
-  const parsed = Catalog.parse(rows([{ ...row, xkgzszOne: { sfkt: '否', CQXZSFKT: 1 } }]), false, 1, 'M', init);
+  const parsed = Catalog.parse(rows([{ ...row, xkgzszOne: { sfkt: '否', CQXZSFKT: 1 } }]), 1, 'M', init);
   const item = parsed.courses[0];
   assert.equal(parsed.availability.isGloballyOpen, true);
   assert.equal(item.selectionModeName, '通识');
@@ -70,33 +70,52 @@ test('只有个人选课池可获得提交参数，课号、任务号、请求�
   const fetched = Catalog.parse(rows([
     { ...row, rwh: undefined }, { ...row, xkfsdm: 'P' }, { ...row, xkfsdm: undefined },
     { ...row, rwh: 'T2', id: undefined }
-  ]), false, 1, 'M').courses;
+  ]), 1, 'M').courses;
   assert.deepEqual(fetched.map(c => [c.key, c.selectionRequestID, c.selectionModeID]), [
     ['T1', 'submit-only', 'M'], ['T2', '', 'M']
   ]);
   assert.equal(fetched[0].lines.length, 1);
   assert.match(fetched[0].lines[0], /A&101/);
   const [selected] = parseShenzhenSelection(JSON.stringify({ yxkcList: [row] }));
-  const [school] = Catalog.parse(JSON.stringify({ rwList: [row] }), true, 1).courses;
-  for (const course of [fetched[0], selected, school]) {
+  for (const course of [fetched[0], selected]) {
     assert.deepEqual([course.code, course.section, course.categoryID, course.categoryName, course.natureName],
       ['M1001', '02', '04', '文理通识', '选修']);
   }
-  for (const course of [school, selected, planCourseCopy(fetched[0])]) {
+  for (const course of [selected, planCourseCopy(fetched[0])]) {
     assert.equal(course.key, 'T1');
     assert.equal(course.selectionModeID, '');
     assert.equal(course.selectionRequestID, '');
     assert.doesNotMatch(JSON.stringify(course), /submit-only/);
   }
-  assert.throws(() => Catalog.parse(rows([{ ...row, rwh: undefined }]), false, 1, 'M'), /信息不完整/);
+  assert.throws(() => Catalog.parse(rows([{ ...row, rwh: undefined }]), 1, 'M'), /信息不完整/);
   assert.throws(() => parseShenzhenSelection(JSON.stringify({ yxkcList: [{ ...row, rwh: undefined }] })), /有效课程/);
+});
+
+test('个人课池兼容 rwList，但不从其他标识推断任务号或将选课时间当作排课', () => {
+  const read = entry => Catalog.parse(JSON.stringify({ rwList: [entry] }), 1, 'M').courses[0];
+  const course = read({ ...row, pkjgmx: undefined });
+  assert.deepEqual([course.key, course.selectionModeID, course.selectionRequestID], ['T1', 'M', 'submit-only']);
+  assert.deepEqual(course.lines, []);
+  assert.throws(() => read({ ...row, rwh: undefined, rwid: 'T1' }), /信息不完整/);
+  assert.throws(() => read({ ...row, xkfsdm: 'P' }), /信息不完整/);
+  assert.throws(() => read({ ...row, kcmc: undefined, rwmc: '教学任务' }), /信息不完整/);
+});
+
+test('缺少个人选课类别或使用已选类别时拒绝查询和解析，不向教务发送请求', async () => {
+  let calls = 0;
+  const provider = new EasDataProvider({ async request() { calls++; return response({ kxrwList: [] }); } });
+  for (const pool of [undefined, '', '  ', 'yixuan', ' YIXUAN ']) {
+    await assert.rejects(provider.getShenzhenCatalog(session(), term, '', 1, pool), /选课类别/);
+    assert.throws(() => Catalog.parse(rows([row]), 1, pool), /选课类别/);
+  }
+  assert.equal(calls, 0);
 });
 
 test('容量和已选人数优先用总数，允许分组正数回退，明确区分未知与零', () => {
   const all = [{ zrl: '120', yxzrs: 5, bksrl: '90' },
     { zrl: 0, yxrs: 0, bksrl: 120, dnrl: 80, yjsyxrs: 3 },
     { zrl: 0, yxrs: 0 }, { YJSRL: '85', DNYXRS: 10 }, {}];
-  const result = Catalog.parse(rows(all.map((entry, i) => ({ ...row, ...entry, rwh: 'T' + i }))), false, 1, 'M');
+  const result = Catalog.parse(rows(all.map((entry, i) => ({ ...row, ...entry, rwh: 'T' + i }))), 1, 'M');
   assert.deepEqual(result.courses.map(c => [c.capacity, c.selectedCount]),
     [[120, 5], [120, 3], [0, 0], [85, 10], [-1, -1]]);
 });
@@ -109,8 +128,7 @@ test('已选行可从同一响应的方式字典补齐显示名称，不产生�
   assert.equal(selected.selectionModeName, '通识选修');
   assert.equal(selected.selectionModeID, '');
   assert.equal(selected.selectionRequestID, '');
-  const [school] = Catalog.parse(JSON.stringify({ rwList: [{ ...row, rwh: undefined }] }), true, 1).courses;
-  assert.doesNotMatch(JSON.stringify(planCourseCopy(school)), /submit-only/);
+  assert.doesNotMatch(JSON.stringify(selected), /submit-only/);
   assert.deepEqual(Catalog.filterOptions('{"code":200,"data":[]}', false), []);
 });
 

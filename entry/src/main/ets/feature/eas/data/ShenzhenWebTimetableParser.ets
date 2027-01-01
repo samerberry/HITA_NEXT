@@ -306,12 +306,15 @@ export class ShenzhenSelectedCourse extends ShenzhenSelectionAvailability {
   key: string = '';
   section: string = '';
   name: string = '';
+  /** 选课任务的体育项目名。name 仍用于教务检索和课表同步。 */
+  sportsProject: string = '';
   code: string = '';
   teacher: string = '';
   credits: number = 0;
   lines: string[] = [];
-  /** 只由当前学期个人选课池的真实教学班赋值，不写入试排方案。 */
+  /** 只由当前学期个人选课池的真实教学班赋值，不写入本地选课清单。 */
   selectionRequestID: string = '';
+  previewOnly: boolean = false;
   selectionModeID: string = '';
   selectionModeName: string = '';
   categoryID: string = '';
@@ -320,6 +323,12 @@ export class ShenzhenSelectedCourse extends ShenzhenSelectionAvailability {
   natureName: string = '';
   capacity: number = -1;
   selectedCount: number = -1;
+}
+
+export function selectionCourseTitle(course: ShenzhenSelectedCourse): string {
+  const project = course.sportsProject;
+  if (!project || course.name.includes(project)) return course.name;
+  return project.includes(course.name) ? project : course.name + ' · ' + project;
 }
 
 function selectionFlag(value: string): boolean | undefined {
@@ -355,7 +364,17 @@ function preferredCount(row: Record<string, Object>, primary: string[], scoped: 
   return result;
 }
 
+function sportsProjectName(row: Record<string, Object>): string {
+  // tyxm 是项目代码。教务会返回“(乒乓球)”，只去掉整个项目外的一对括号。
+  const raw = textValue(row, ['tyxmmc', 'TYXMMC']).replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;|&#160;/gi, ' ').replace(/\s+/g, ' ').trim();
+  const match = /^(?:\(([^()]*)\)|（([^（）]*)）)$/.exec(raw);
+  const project = match ? (match[1] || match[2] || '').trim() : raw;
+  return /^(?:无|不限|未指定|无项目|不适用|null|undefined|[\d\s\-—/]+)$/i.test(project) ? '' : project;
+}
+
 export function applyShenzhenCourseMetadata(course: ShenzhenSelectedCourse, row: Record<string, Object>): void {
+  course.sportsProject = sportsProjectName(row);
   // 课程性质和课程类别的编码会重叠，不跨字段回填。
   course.categoryID = textValue(row, ['kclb', 'KCLB']);
   course.categoryName = textValue(row, ['kclbmc', 'KCLBMC']);

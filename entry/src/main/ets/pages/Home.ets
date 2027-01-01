@@ -5038,7 +5038,7 @@ struct Home {
           HitaListRow({ symbol: $r('sys.symbol.course'),
             title: this.sessionInfo?.campus === EasCampus.SHENZHEN ? '选课' : '查看已选课程',
             subtitle: this.sessionInfo?.campus === EasCampus.SHENZHEN && !this.sessionInfo?.demoMode ?
-              '分类选课、模拟排课与已选课程' : '查看下学期已选课程与周表', divider: true, onTap: () => {
+              '分类选课、课表预览与冲突检查' : '查看下学期已选课程与周表', divider: true, onTap: () => {
               this.getUIContext().getRouter().pushUrl({ url: 'pages/CourseSelectionPage' });
             } });
           HitaListRow({ symbol: $r('sys.symbol.graduationcap'), title: '学分查询',

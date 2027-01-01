@@ -1,7 +1,7 @@
 import { EasDataProvider } from '../EasDataProvider';
 import { EasCampus, EasSession } from '../EasSession';
 import { EasTermItem } from '../model/EasModels';
-import { ShenzhenSelectedCourse } from './ShenzhenWebTimetableParser';
+import { selectionCourseTitle, ShenzhenSelectedCourse } from './ShenzhenWebTimetableParser';
 import { selectionTerm, ShenzhenCourseSubmission } from './ShenzhenCourseSubmission';
 import { sameTeachingClass, ShenzhenSelectionList } from './ShenzhenSelectionList';
 import { ShenzhenSelectionPool } from './ShenzhenCourseCatalog';
@@ -68,8 +68,9 @@ export class ShenzhenEnrollment {
       this.session.stuId === account && this.session.getStudentType() === type &&
       this.session.sessionGeneration === generation && this.term.yearCode === year && this.term.termCode === term &&
       selectionTerm(this.term) === selection;
-    if (this.busy || !active() || this.list.pending(saved.key) ||
-      !this.list.courses.some(item => item.key === saved.key && item.selectionModeID === saved.selectionModeID)) return result;
+    if (this.busy || !active() || saved.previewOnly || this.list.pending(saved.key) ||
+      !this.list.courses.some(item => !item.previewOnly && item.key === saved.key &&
+        item.selectionModeID === saved.selectionModeID)) return result;
     this.busy = true;
     try {
       const fresh = await this.resolve(saved, active);
@@ -102,7 +103,7 @@ export class ShenzhenEnrollment {
       }
       try {
         const checked = await this.refresh(active);
-        checked.message = checked.courses.some(row => row.key === fresh.key) ? '已选上“' + fresh.name + '”' :
+        checked.message = checked.courses.some(row => row.key === fresh.key) ? '已选上“' + selectionCourseTitle(fresh) + '”' :
           '教务已选列表暂未确认，请稍后点“核对”';
         return checked;
       } catch (_) {

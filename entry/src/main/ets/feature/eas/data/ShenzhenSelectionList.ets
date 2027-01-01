@@ -4,7 +4,7 @@ import { TimetableHistoryAccount } from '../../timetable/data/TimetableHistoryAc
 import { EasCampus, EasSession } from '../EasSession';
 import { EasTermItem } from '../model/EasModels';
 import { planCourseCopy, planCourseValid } from './ShenzhenCoursePlan';
-import { ShenzhenSelectedCourse } from './ShenzhenWebTimetableParser';
+import { selectionCourseTitle, ShenzhenSelectedCourse } from './ShenzhenWebTimetableParser';
 
 export class SelectionGroup {
   name: string = '';
@@ -38,7 +38,7 @@ export class SelectionReceipt {
   static pending(row: ShenzhenSelectedCourse): SelectionReceipt {
     const item = new SelectionReceipt();
     item.key = row.key;
-    item.name = row.name;
+    item.name = selectionCourseTitle(row);
     item.section = [row.code, row.section, row.teacher].filter((value: string) => !!value).join(' · ');
     item.time = Date.now();
     item.status = 'unknown';
@@ -59,13 +59,14 @@ export function receiptTitle(status: string): string {
 
 // 仅保留重新查询所需的教学班和类别。提交参数来自本次在线查询，不从本地记录恢复。
 const LIST_FIELDS: string[] = ['key', 'name', 'code', 'section', 'teacher', 'credits', 'lines',
-  'selectionModeID', 'selectionModeName', 'categoryName', 'natureName'];
+  'selectionModeID', 'selectionModeName', 'categoryName', 'natureName', 'sportsProject', 'previewOnly'];
 const RECEIPT_FIELDS: string[] = ['key', 'name', 'section', 'time', 'status', 'message'];
 const RECEIPT_STATES: string[] = ['unknown', 'accepted', 'rejected', 'blocked', 'verified', 'checked'];
 
 function listCopy(row: ShenzhenSelectedCourse): ShenzhenSelectedCourse {
   const copy = planCourseCopy(row);
   copy.selectionModeID = row.selectionModeID;
+  copy.previewOnly = row.previewOnly === true;
   copy.selectionModeName = row.selectionModeName;
   copy.categoryName = row.categoryName;
   copy.natureName = row.natureName;
@@ -73,8 +74,9 @@ function listCopy(row: ShenzhenSelectedCourse): ShenzhenSelectedCourse {
 }
 
 export function sameTeachingClass(saved: ShenzhenSelectedCourse, fresh: ShenzhenSelectedCourse): boolean {
-  return !!fresh.selectionRequestID && !!fresh.selectionModeID && fresh.selectionModeID === saved.selectionModeID &&
+  return !saved.previewOnly && !!fresh.selectionRequestID && !!fresh.selectionModeID && fresh.selectionModeID === saved.selectionModeID &&
     fresh.key === saved.key && fresh.code === saved.code && fresh.name === saved.name &&
+    (!saved.sportsProject || fresh.sportsProject === saved.sportsProject) &&
     fresh.section === saved.section && fresh.teacher === saved.teacher &&
     fresh.credits === saved.credits && fresh.lines.join('\n') === saved.lines.join('\n');
 }
@@ -122,7 +124,8 @@ export class ShenzhenSelectionList {
       }
       if (value.startsWith('C')) {
         const row = data as ShenzhenSelectedCourse;
-        if (!planCourseValid(row) || typeof row.selectionModeID !== 'string' || !row.selectionModeID) {
+        if (!planCourseValid(row) || typeof row.selectionModeID !== 'string' || !row.selectionModeID ||
+          (row.previewOnly !== undefined && typeof row.previewOnly !== 'boolean')) {
           throw new Error('无法读取选课清单');
         }
         rows.push(listCopy(row));
@@ -159,6 +162,15 @@ export class ShenzhenSelectionList {
 
   pending(key: string): boolean {
     return this.receipts.some(item => item.key === key && needsCheck(item));
+  }
+
+  /** 个别教学班只有排课和任务号，不能拿任务号代替提交参数。 */
+  async addPreviewOnly(row: ShenzhenSelectedCourse): Promise<void> {
+    if (!row.selectionModeID || row.selectionRequestID || !planCourseValid(row) ||
+      this.pending(row.key) || this.courses.some(item => item.key === row.key)) throw new Error('不可加入预览');
+    const copy = listCopy(row);
+    copy.previewOnly = true;
+    await this.save(this.courses.concat([copy]), this.receipts);
   }
 
   async toggle(row: ShenzhenSelectedCourse): Promise<void> {

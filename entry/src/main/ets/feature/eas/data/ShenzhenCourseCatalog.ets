@@ -1,7 +1,6 @@
 import {
   applyShenzhenAvailability, applyShenzhenCourseMetadata, ShenzhenSelectedCourse, ShenzhenSelectionAvailability
 } from './ShenzhenWebTimetableParser';
-import { EasTermItem } from '../model/EasModels';
 
 export class ShenzhenSelectionPool extends ShenzhenSelectionAvailability {
   code: string = '';
@@ -144,7 +143,7 @@ function structuredLine(row: Record<string, Object>, parent: Record<string, Obje
   return (weeks.replace(/^第|周$/g, '') + '周,星期' + day + '第' + first + '-' + last + '节 ' + place).trim();
 }
 
-function meetings(row: Record<string, Object>, school: boolean): string[] {
+function meetings(row: Record<string, Object>): string[] {
   const details = row['sksjList'] ?? row['SKSJLIST'] ?? row['timeList'];
   if (Array.isArray(details)) {
     const lines = new Set<string>();
@@ -157,7 +156,7 @@ function meetings(row: Record<string, Object>, school: boolean): string[] {
   }
   const single = structuredLine(row, row);
   if (single) return [single];
-  const schedule = field(row, ['pkjgmx', 'sksj']) || (school ? field(row, ['xksj']) : '');
+  const schedule = field(row, ['pkjgmx', 'sksj']);
   const result = new Set<string>();
   for (const text of plain(schedule).split(/[;；\r\n]+/)) {
     const line = text.trim().replace(/^第(?=\d)/, '')
@@ -207,21 +206,17 @@ export class ShenzhenCourseCatalog {
     return options;
   }
 
-  static schoolForm(term: EasTermItem, studentType: string, keyword: string, page: number): string {
-    const fields: string[] = ['p_chapylx=', 'ordertext_0=', 'p_xiaoqu=', 'p_kkyx=', 'p_rwlx=', 'p_kclb=',
-      'p_kcxz=', 'p_chaxunxiaoqu=', 'p_chaxunkkyx=', 'p_chaxunnj=', 'p_chaxunglyx=', 'p_chaxunzy=',
-      'p_chaxunxdm=', 'p_zc=', 'p_xqj=', 'p_ksjc=', 'p_jsjc=', 'p_skjs=', 'p_ids=', 'p_id=', 'file=',
-      'p_sfhltsxx=0', 'p_xn=' + encodeURIComponent(term.yearCode), 'p_xq=' + encodeURIComponent(term.termCode),
-      'p_xnxq=' + encodeURIComponent(term.getCode()), 'p_gjz=' + encodeURIComponent(keyword),
-      'p_chaxungjz=' + encodeURIComponent(keyword), 'p_chaxunpylx=' + studentType, 'mxpylx=' + studentType,
-      'pageNum=' + page.toString(), 'pageSize=' + ShenzhenCourseCatalog.pageSize.toString()];
-    return fields.join('&');
+  static assertPool(pool: string): void {
+    if (typeof pool !== 'string' || !pool.trim() || pool.trim().toLowerCase() === 'yixuan') {
+      throw new Error('请选择有效的选课类别');
+    }
   }
 
-  static parse(body: string, school: boolean, page: number, pool: string = '', initialized: string = ''): ShenzhenCatalogPage {
+  static parse(body: string, page: number, pool: string, initialized: string = ''): ShenzhenCatalogPage {
+    ShenzhenCourseCatalog.assertPool(pool);
     const root = queryRoot(body);
     const data = record(root['content']) ?? record(root['data']) ?? root;
-    const source = (school ? undefined : data['kxrwList'] ?? root['kxrwList']) ?? data['rwList'] ?? root['rwList'];
+    const source = data['kxrwList'] ?? root['kxrwList'] ?? data['rwList'] ?? root['rwList'];
     if (!source && (data['yxkcList'] || root['yxkcList'])) throw new Error('未读取到教学班列表');
     const wrapper = record(source) ?? data;
     const rows = Array.isArray(source) ? source : wrapper['list'] ?? wrapper['rows'] ?? wrapper['records'];
@@ -232,35 +227,28 @@ export class ShenzhenCourseCatalog {
     if (/^\d+$/.test(total)) result.total = Number(total);
     const size = Number(field(wrapper, ['pageSize'])) || ShenzhenCourseCatalog.pageSize;
     result.more = rows.length > 0 && (result.total >= 0 ? page * size < result.total : rows.length >= size);
-    const initRules = !school && initialized ? new SelectionRules(queryRoot(initialized)) : undefined;
-    const rules = school ? undefined : new SelectionRules(root);
+    const initRules = initialized ? new SelectionRules(queryRoot(initialized)) : undefined;
+    const rules = new SelectionRules(root);
     const initName = initRules?.apply(result.availability, pool);
-    const modeName = rules?.apply(result.availability, pool) || initName || '';
+    const modeName = rules.apply(result.availability, pool) || initName || '';
     const seen = new Set<string>();
     for (const item of rows as Object[]) {
       const row = record(item);
       if (!row) continue;
       const course = new ShenzhenSelectedCourse();
-      course.name = field(row, school ? ['kcmc', 'rwmc'] : ['kcmc']);
+      // 只接受本次所选方式下的任务。id 用于选课，rwh 用于已选核对，两者不能互换。
+      const mode = field(row, ['xkfsdm', 'selectionModeID']) || pool;
+      course.key = field(row, ['rwh']);
+      if (!course.key || pool !== mode) continue;
+      course.name = field(row, ['kcmc']);
       course.code = field(row, ['kcdm']);
       course.teacher = field(row, ['dgjsmc', 'jsmc', 'skjs']);
-      course.lines = meetings(row, school);
+      course.lines = meetings(row);
       course.section = field(row, ['bjh', 'rwbh', 'jxbh', 'dgbjmc']);
-      course.key = field(row, ['rwh']);
-      if (school) {
-        course.key = course.key || field(row, ['rwid']) ||
-          JSON.stringify([course.code, course.name, course.teacher, course.section, course.lines.join(';')]);
-      } else {
-        // 只接受本次所选方式下的任务。id 用于选课，rwh 用于已选核对，两者不能互换。
-        const mode = field(row, ['xkfsdm', 'selectionModeID']) || pool;
-        if (!course.key || (pool && pool !== mode)) continue;
-        initRules?.apply(course, mode);
-        rules?.apply(course, mode);
-        if (pool && pool.toLowerCase() !== 'yixuan') {
-          course.selectionRequestID = field(row, ['id']);
-          course.selectionModeID = mode;
-        }
-      }
+      initRules?.apply(course, mode);
+      rules.apply(course, mode);
+      course.selectionRequestID = field(row, ['id']);
+      course.selectionModeID = mode;
       applyShenzhenCourseMetadata(course, row);
       if (!course.selectionModeName) course.selectionModeName = modeName;
       const credits = Number(field(row, ['xf']));

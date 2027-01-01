@@ -49,7 +49,7 @@ function scenario(base = EasCampusUrls.SHENZHEN_PROXY_BASE) {
   const term = parseShenzhenWebTerms('[{"xn":"2026-2027","xq":"2","xnxq":"2026-2027-2"}]')[0];
   const course = Catalog.parse(JSON.stringify({ kxrwList: [
     { kcmc: '示例课程', rwh: 'task', id: 'row+/=&', xkfsdm: 'mode+1' }
-  ] }), false, 1, 'mode+1').courses[0];
+  ] }), 1, 'mode+1').courses[0];
   const page = { yxkcList: { list: [], total: 0 }, xsxkPage: { p_dqxn: '2026-2027', p_dqxq: '1' } };
   const state = {
     session, term, course, page, active: true, calls: [], expired: 0, renewals: 0,
